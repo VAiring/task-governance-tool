@@ -73,6 +73,7 @@ def _validate_suffix(result, *, project_id, task_id, review_receipt_id, receipt_
         v.require(host["attempt"] == 0)
     for field, operation in (("binding_source", "dispatch_binding" if adapter_version == 1 else "reviewer_tracking"), ("answer_source", "answer_observation"), ("terminal_source", "terminal_observation")):
         v._source(host[field], operation)
+        v.require(host[field]["adapter"] == host["binding_source"]["adapter"], "identity")
         v.require(host[field]["version"] == adapter_version, "identity")
     for field in ("model", "skill", "methods"):
         v.require(host[field] == dict(state="unknown", value=None, source=None))

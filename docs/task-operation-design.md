@@ -35,6 +35,16 @@ one declaration member clears the other. A reason-only semantic edit participate
 in existing target invalidation even when the authority snapshot is reused.
 The selected Task/Packet carries the reason; Viewer keeps its existing allow-list.
 
+`verification_procedure.py` admits the closed inline or committed shared
+procedure using the existing Plan Draft and privacy validator. Shared files
+are resolved to bounded Git blob bytes in the preflight, checked against the
+declared content digest and verification criterion. Schema 39's
+`verification_procedure_repository.py` records the canonical draft and optional
+shared source reference inside the same Task writer, after capturing its
+authority and criterion. A basis-changing edit deactivates or replaces the
+record in that same savepoint. The stored steps are outside general Task,
+Packet, Viewer and evidence projections.
+
 Statuses are:
 
 ```text
@@ -433,7 +443,11 @@ A done Task accepts only the exact reopen edit:
 - one non-empty sanitized reopen reason; and
 - no other task, note, completion, review, or Contract input.
 
-The reopen writer checks review-generation overflow and sequential ordering,
+Canonical reopen takes the same Task fence as completion and marks the old
+review generation for reconciliation before entering the native writer. This
+includes a legacy done Task at generation zero. An unavailable marker leaves
+the original Task and completion history in place. The reopen writer rechecks
+the old generation, then checks review-generation overflow and sequential ordering,
 clears current completion evidence and review target/base, advances review
 generation, clears completion time and hold reasons, and appends
 `task_reopened`. It preserves prior events, receipts, findings, Contract
@@ -509,6 +523,10 @@ allocates the next revision under the writer, updates the pointer, resets all
 completion evidence, clears/advances any started review target, moves
 review-pending to in-progress, updates time, and appends a content-free
 `contract_revised` event atomically. Old Contracts and review history remain.
+Canonical edits that can change review authority use the same Task fence as
+reopen. The native writer marks the old generation when its checked update
+retires that generation. A semantic replay does not mark it. Plan source
+capture and publication remain outside the Task fence.
 
 Stored Contract projection has one narrow compatibility path for legacy
 operation counters: only `constraints_text` uses the bounded stored-text reader
@@ -678,6 +696,9 @@ It returns the one explicit repository; normal parsers and domain validators
 still validate shape, values, authority-dependent semantics and current gates.
 The first-position `--records-only` restriction is checked before project/state
 dispatch; it is not stored in the DB or passed as an approval attestation.
+Both registration forms reuse the same [post-commit folder preparation](#registration-adapter-and-partial-add-recovery)
+with or without this restriction. A new package still requires a reviewed
+proposal before its hook can approve that scope.
 
 `task_preapproval.py` owns bounded, transient PermissionRequest decoding,
 conservative literal PowerShell/POSIX parsing, physical-path binding, and
@@ -924,7 +945,19 @@ read-only before stdin consumption, reads the bounded binary input, then owns
 the existing initialized connection and outer commit/rollback. It returns the
 input-order index-to-Task mapping and one mutation outcome for maintenance.
 
-After the writer commits and closes, `cli.py` prepares one context for the
+Before opening the writer, retain the physical identity of the resolved
+project for folder preparation. After commit and close, `cli.py` supplies
+only the IDs in the writer results to [folder preparation](setup-state-design.md#task-work-folder-preparation)
+once with root creation disabled. It preserves the committed response and
+identifies unchecked destinations if the identity or service is unavailable.
+No database query, inventory scan or durable folder record is needed.
+
+For public detail and explicit starts or resumes, the CLI derives the
+relative path through the same pure ID mapping. The public detail also
+supplies both context forms. This leaves stored Task rows, internal review
+detail and the registration comparison below unchanged.
+
+Regardless of the folder outcome, `cli.py` prepares one context for the
 whole successful registration through `connect_initialized_readonly`, retaining
 ordinary operation-local admission, then calls the existing `handle_task_context` with
 fixed read-only arguments and that read connection. Its existing marker-2 show
@@ -997,8 +1030,10 @@ requires current explicit authority; unclear remainder or permission uses the
 one grouped question, and a confirmed unsplit remainder may be one revision-zero
 Task without changing successful additions.
 
-Registration changes governance state only. It grants no implementation,
-target-project, Git, network, or external-system permission.
+Registration can change governance state and prepare only the
+[new Tasks' work directories](task-operation-specification.md#registration-work-folders).
+It grants no implementation, other project mutation, Git write, network
+or external-system permission.
 
 ### Review Tier Resolver
 
@@ -1276,3 +1311,47 @@ must match the specification branch and actual stored effects; self-reported
 intent alone is insufficient. This matrix describes verification coverage;
 whether forward testing is required for a particular change follows its current
 Task Contract and the repository's existing validation rules.
+
+## Conditional Procedure Update
+
+For [R2](automatic-completion-redesign-plan.md#runner-storage), the existing
+edit coordinator derives the future eligible Task basis once. Under the
+short Task writer it checks ownership and expected versions, applies
+the [approval and invalidation rules](task-operation-specification.md#conditional-procedure-approval)
+and persists the requested selection through the same repository connection.
+A compare failure or rollback leaves every related change unapplied.
+No external call occurs inside the writer. The existing status, Contract
+and verification edit combinations remain restricted.
+
+Keep the candidate injectable only in isolated handlers until cutover.
+Reuse the Task edit coordinator’s effect fence for retirement and reopen,
+and its late reservation for completion. The candidate skips physical
+Plan publication. For approval or selection, read the Task, owner, full
+current Contract and addressed procedure together. Check the original
+status before resolving input. A cancelled Task admits only standalone
+detach among these operations. Enforce the isolated revision-zero
+activation rule while the selection action and Contract fields are both
+visible, before resolving a replacement. The locked comparison for
+combined edits includes the original Contract revision.
+Registration and edit share the input
+resolver and reject unresolved shared Git reads inside a transaction.
+
+Revalidate the selected Contract in the writer and compare the expected
+record and requested identity against the resulting basis. A plain
+Contract revision uses the locked Task and procedure for serialization
+and invalidation. An identical revision replays without a write. A change
+of approval content uses the same target retirement as a criterion edit.
+The Contract and ordinary edits both call `runner_procedure_store.update`
+inside their existing savepoints after the Task authority is known.
+Selection-only edits still check the locked owner and expected record.
+Build their complete result, including the ownership projection, inside
+the savepoint without inventing a Task event.
+Keep the current physical Plan coordinator on the active path until
+the replacement is ready.
+
+The reapproval path names a stored definition by its exact identity.
+Compare the reviewed legacy digest and future basis under the writer
+before replacing the old time fields with the fixed policy. Reject
+stale input without a partial update. Mark changed selection authority
+even for detach and later reselection of identical steps. Return only
+the bounded Task result and disposition. Do not expose the draft.

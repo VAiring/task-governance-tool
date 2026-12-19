@@ -1,0 +1,195 @@
+"""Select a new verification in the isolated candidate and describe known availability.
+
+The admission owner checks the target, conflicts and execution rights. This
+module compares the project grant and one Task's definition. Only an authorized
+initial capture may write, in the caller's transaction.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+import sqlite3
+
+from . import runner_procedure_store as store
+from . import setup_runner_choice as setup
+from .reviews import REVIEW_TARGET_KINDS
+from .state_paths import (
+    StatePathError, inspect_physical_directory, path_lexically_exists, read_physical_file_bounded,
+)
+from .storage import StorageError
+from .task_values import TaskValidationError, validation_error
+from .verification_runner import RUNNER_EXECUTION_SECONDS
+from .verification_runner_plan import PLAN_BLOB_UTF8_BYTE_LIMIT, PLAN_RELATIVE_PATH
+
+
+@dataclass(frozen=True)
+class ExecutionChoice:
+    project_id: str
+    task_id: str
+    target_kind: str
+    automatic: bool
+    case: str
+    action: str
+    reason: str | None
+    grant: setup.RunnerChoice | None
+    state: store.State | None = field(repr=False)
+    basis: tuple[int, str | None, str | None] | None
+
+
+# Manual action, automatic action, reason when held and permitted next step.
+_ROWS = {
+    "unknown": ("hold", "hold", "runner_state_unknown", "inspect_required_state"),
+    "inactive": ("receipt", "hold", "runner_inactive", "check_setup_permission"),
+    "invalidated": ("hold", "hold", "selection_invalidated", "confirm_reselection_or_detach"),
+    "stale": ("hold", "hold", "selection_stale", "inspect_procedure_binding"),
+    "legacy": ("hold", "hold", "reapproval_required", "confirm_procedure_approval"),
+    "absent": ("receipt", "hold", "approved_procedure_required", "confirm_procedure_approval"),
+    "initial": ("receipt", "bind_and_run", None, None),
+    "selected": ("run", "run", None, None),
+}
+
+
+def _case(grant, state, basis):
+    if grant is None or basis is None or basis[1] is None:
+        return "unknown"
+    if state is not None and state.approval == "approved" and state.basis != basis:
+        # The repository would reject this approval even with Runner OFF.
+        return "stale" if grant.enabled and state.selection == "selected" else "unknown"
+    if not grant.enabled:
+        return "inactive"
+    if state is None:
+        return "absent"
+    if state.selection == "invalidated":
+        return "invalidated"
+    if state.selection == "selected":
+        if state.basis != basis:
+            return "stale"
+        return "legacy" if state.approval == "pending" else "selected"
+    return "initial" if state.approval == "approved" else "absent"
+
+
+def select_execution(
+    db, project_id, task_id, *, repo, skill_root, target_kind, automatic, obstruction=None, published=False,
+) -> ExecutionChoice:
+    """Read only, before the writer. The physical Setup check can invoke Git.
+
+    For required verification only. The automatic commit route needs proof of
+    this Task's publication. The caller supplies any earlier refusal code.
+    """
+    try:
+        grant = setup.read_runner_choice(Path(repo), Path(skill_root))
+    except setup.RunnerChoiceUnavailable:
+        grant = None
+    try:
+        state, basis = store._lookup(db, project_id, task_id)
+    except (StorageError, TaskValidationError, sqlite3.Error):
+        state = basis = None
+    if target_kind not in REVIEW_TARGET_KINDS or (
+        automatic and target_kind != "git_snapshot" and not (target_kind == "git_commit" and published)
+    ):
+        obstruction = obstruction or "target_ineligible"
+    case = "unknown" if obstruction else _case(grant, state, basis)
+    manual, auto, reason, _ = _ROWS[case]
+    action = auto if automatic else manual
+    if action == "run" and target_kind not in ("git_snapshot", "git_commit"):
+        action = "receipt"
+    return ExecutionChoice(
+        project_id, task_id, target_kind, automatic, case, action,
+        (obstruction or reason) if action == "hold" else None, grant, state, basis,
+    )
+
+
+def _locked_grant(repo, skill_root):
+    """Recheck the version under the caller's existing Git-input and Setup fences."""
+    inspect_physical_directory(skill_root, root=repo)
+    path = skill_root / PLAN_RELATIVE_PATH
+    if path_lexically_exists(path.parent):
+        inspect_physical_directory(path.parent, root=skill_root)
+    if not path_lexically_exists(path):
+        return setup.RunnerChoice(None, None)
+    raw, _ = read_physical_file_bounded(path, root=skill_root, max_bytes=PLAN_BLOB_UTF8_BYTE_LIMIT)
+    if path.lstat().st_nlink != 1:
+        raise setup.RunnerChoiceUnavailable()
+    return setup._decode(raw)
+
+
+def recheck_execution(db, expected: ExecutionChoice, *, repo, skill_root, authenticated_capture=False):
+    """Compare the exact reservation before capture and the captured choice before launch.
+
+    The caller fences concurrent permission changes and rechecks Git inputs,
+    ownership, publication and deployment. No subprocess or commit here.
+    """
+    stale = validation_error("target_stale", "Runner permission or Task procedure changed")
+    if expected.action == "hold":
+        raise stale
+    try:
+        grant = _locked_grant(Path(repo), Path(skill_root))
+    except (OSError, StatePathError, ValueError, RecursionError):
+        raise stale from None
+    if grant != expected.grant:
+        raise stale
+    key = expected.project_id, expected.task_id
+    if expected.action == "bind_and_run":
+        if not authenticated_capture:
+            raise stale
+        # bind_initial reads and compares the entire approval and current basis.
+        bound = store.bind_initial(db, *key, expected=expected.state)
+        return replace(expected, case="selected", action="run", state=bound)
+    if store._lookup(db, *key) != (expected.state, expected.basis):
+        raise stale
+    return expected
+
+
+@dataclass(frozen=True)
+class Operation:
+    """Known availability and public reason/action codes from the operation owner."""
+
+    status: str
+    reason: str | None = None
+    next_action: str | None = None
+
+
+@dataclass(frozen=True)
+class Timeout:
+    """Only established step numbers, in execution order. None means unknown."""
+
+    completed: tuple[int, ...] | None
+    stopped: tuple[int, ...] | None
+    unstarted: tuple[int, ...] | None
+    cleanup: str | None
+
+
+def execution_guidance(
+    choice: ExecutionChoice, *, verification: Operation | None = None, review: Operation | None = None,
+    completion: Operation | None = None, timeout: Timeout | None = None,
+) -> dict:
+    """Project existing observations only. Never probe a host or expose command inputs."""
+    runner = "unknown" if choice.grant is None else {
+        True: "on", False: "off", None: "undecided",
+    }[choice.grant.enabled]
+    result = dict(runner=runner)
+    if timeout is not None:
+        result["timeout"] = dict(
+            limit_seconds=RUNNER_EXECUTION_SECONDS, completed=timeout.completed,
+            stopped=timeout.stopped, unstarted=timeout.unstarted, cleanup=timeout.cleanup,
+        )
+        next_action = ("inspect_incomplete_verification" if timeout.cleanup in ("complete", "unnecessary")
+                       else "reconcile_cleanup")
+        verification = Operation("unavailable", "execution_timeout", next_action)
+    elif choice.action == "hold":
+        verification = Operation("unavailable", choice.reason, _ROWS[choice.case][3])
+    elif choice.action == "receipt":
+        verification = Operation("unavailable", "manual_receipt_required", "record_manual_verification")
+
+    verification = verification or Operation("unknown")
+    if verification.status == "unavailable":
+        review = completion = Operation("unavailable")
+    elif review is not None and review.status == "unavailable":
+        completion = Operation("unavailable")
+    operations = verification, review or Operation("unknown"), completion or Operation("unknown")
+    result.update(zip(("verification", "review", "completion"), (op.status for op in operations)))
+    first = next((op for op in operations if op.status != "available"), None)
+    result["reason"] = (first.reason or "dependency_unknown") if first else None
+    result["next_action"] = (first.next_action or "check_prerequisites") if first else "continue_if_authorized"
+    return result

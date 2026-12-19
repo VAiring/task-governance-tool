@@ -12,12 +12,11 @@ their existing owners.
 ## Current Runner Plan Authoring And Control Contract
 
 This section is the current implementation contract for bounded Runner Plan
-authoring. Plan authoring adds no command leaf and uses only an
-explicit action option to the existing `task edit` leaf. This contract grants no
-config write, Task side effect, process launch, target mutation, or external
-operation without that invocation. `review target set` remains the sole Runner
-dispatch. Plan authoring adds no schema change, setup generation or alternate
-Runner, Evidence, Viewer or completion path. Task-associated actions also obey
+authoring. Explicit Plan authoring uses the action option to the existing
+`task edit` leaf. The separate [standard verification entry](runner-execution-specification.md#delegated-integrated-verification)
+may publish a missing Task entry under its own authenticated worker contract.
+Both routes reuse the same closed Plan format and physical publisher.
+Task-associated actions obey
 the current [session ownership contract](task-operation-specification.md#session-ownership-and-recovery).
 
 The separate explicit [Setup feature selection](setup-state-specification.md#optional-feature-selection)
@@ -277,3 +276,81 @@ target-plan/process/lifecycle/native/completion/Evidence/Viewer paths.
 Authoring adds no Skill trigger or normal Task-loop call.
 [Test coverage and contract synchronization](runner-plan-authoring-design.md#test-coverage-and-contract-synchronization)
 follow the current authoring responsibilities.
+
+## Conditional Runner Input
+
+In the [redesign candidate](automatic-completion-redesign-plan.md#runner-redesign),
+Task registration and editing accept a single procedure per Task. Keep the
+[inline and shared envelopes](task-operation-specification.md#approved-verification-procedure)
+and shared document version 1. Both forms require a draft with exactly
+`version` (integer 3) and `steps`. Each ordered step has the StepV2 members
+except `timeout_seconds` and `cpu_seconds`. Reject either time field.
+Keep the nullable Windows limits pair, fixed output limit, unique step IDs,
+entrypoint and directory grammar, full coverage and fixed no-shell,
+no-PATH execution. Preserve strict framing, duplicate rejection and the
+[privacy scan](#closed-draft-and-actions) on all recognized literal leaves
+before grammar checks.
+
+Use two inclusive UTF-8 byte limits. Reject overflow before mutation.
+
+- **Input document, 262,144 bytes.** Apply the existing registration
+  limit to each complete input, including whitespace, escapes and wrappers.
+  One registration batch shares this limit across all Tasks. Apply the
+  same bound separately to procedure edit stdin and to each referenced
+  shared document at HEAD, including its version and 1–64 criteria.
+  Preserve the path, digest, scope and membership checks.
+- **Resolved draft, 65,536 bytes per Task.** Count only the canonical
+  `{version, steps}` UTF-8 JSON, compact without ASCII escaping of Unicode.
+  Include delimiters, required escaping and every argument occurrence,
+  including empty strings. Preserve order and duplicates. Admit 1–16
+  steps and at most 4,096 UTF-8 bytes per literal argument. The draft
+  byte bound replaces the separate limit on the argument count.
+
+Keep the original physical Plan limit for legacy reads. Never wrap a
+new draft in a second size-limited project Plan.
+[Process admission](runner-execution-specification.md#run-limits-and-results)
+checks the final OS representation. There is no project-wide procedure byte
+or Task count limit.
+
+| Former operation | Candidate responsibility |
+|---|---|
+| Explicit replace | Approve and select one exact Task procedure in one DB edit with explicit authority for both effects. |
+| Explicit rebind | Require explicit approval for the new basis and exact retained steps. Reuse the stored definition once, subject to its approved scope. |
+| Explicit detach | Clear the addressed selection or its invalidation, preserving the procedure and history. Repeating an absent detach has no effect. |
+| Project disable | Use the [Setup choice](setup-state-specification.md#conditional-runner-choice). No Task edit changes project permission. |
+| First automatic append | Bind only on [authenticated capture](runner-execution-specification.md#selecting-a-new-verification). |
+| Publish, reserialize, confirm or repair a Plan file | Remove from the new Task path. Reconcile any outstanding legacy publication before migration. |
+
+These are dispositions of operations. Unsupported legacy syntax must
+explain its replacement without executing a broader action. Neither the
+first edit nor a retained definition implicitly enables the Runner.
+
+In the isolated candidate, use the existing structured registration input
+or `task edit --verification-procedure-from-stdin` to approve a procedure
+without selecting it. `--runner-plan-action replace` reads that same
+envelope and authorizes both approval and selection. Combining the two
+flags reads stdin once. A bare legacy draft cannot grant either permission.
+
+Validate every occurrence of `--runner-plan-action` before reading stdin or
+inspecting Task status. Repeated identical actions name a single choice.
+Different supported actions are incompatible in either order. Reject a
+retired `disable` with guidance to use `setup --runner off`, even alongside
+another action. No later action can override invalid input.
+
+`--runner-plan-action rebind` takes one closed JSON object on stdin.
+Use integer `version` 1, the exact `retained` binding digest from the
+selected Task, integer `contract_revision` and `criterion_digest` for the
+intended resulting basis. An unchanged basis can use the complete
+`data.runner_procedure.rebind` object from the candidate Task detail.
+For an authorized basis edit, identify its intended revision and criterion
+instead. Compare all fields and the saved scope before granting either
+effect. Missing, pending, changed or ambiguous material cannot qualify.
+`detach` takes no procedure input. Keep the existing action and
+`updated` or `unchanged` disposition in the edit response.
+
+The Task detail's `runner_procedure` is null for confirmed absence. Otherwise
+return `revision`, `approval`, `selection` and, for a retained non-pending
+definition with a verification criterion, the reference above. The reference
+identifies material, grants no authority and contains no steps or arguments.
+These candidate inputs and projections remain outside the active CLI until
+[activation](automatic-completion-redesign-plan.md#runner-redesign).

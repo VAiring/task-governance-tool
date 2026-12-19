@@ -47,14 +47,14 @@ def classify(fixture, *, only_dirty=False):
         for task in (A, B):
             profile = {"transitions": [{"order": row["source_order"], "value": asdict(Transition(**{field: row[field] for field in Transition.__dataclass_fields__}))}
                        for row in rows if row["task_id"] == task], "reviews": [], "endpoints": []}
-            reconcile_intervals(fixture.repository, core, connection, task, profile)
+            reconcile_intervals(fixture.repository, fixture.reader, connection, task, profile)
         turns = list(map(tuple, connection.execute(
             "SELECT thread_id,turn_id FROM usage_reconcile_input_turn_work ORDER BY rowid" if only_dirty else
             "SELECT thread_id,turn_id FROM usage_turns ORDER BY thread_id,started_at,turn_id")))
     from task_governance_tool.usage_reconciliation_inputs import stage_input_turn
     for thread, turn in turns:
-        with fixture.reader() as core, fixture.repository.connection(write=True) as connection:
-            stage_input_turn(fixture.repository, core, connection, thread, turn)
+        with fixture.repository.connection(write=True) as connection:
+            stage_input_turn(fixture.repository, fixture.reader, connection, thread, turn)
     fixture.replay()
     def drain(function):
         for _ in range(1000):

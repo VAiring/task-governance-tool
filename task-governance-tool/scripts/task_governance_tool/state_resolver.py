@@ -31,13 +31,17 @@ from task_governance_tool.state_paths import (
     EVIDENCE_BASELINE_MAX_BYTES,
     EVIDENCE_LOCK_FILENAME,
     EVIDENCE_MAX_BUNDLE_FILES,
+    PACKAGE_DEPLOYMENT_DIRECTORY_NAME,
     StatePathError,
     ValidatedFile,
     evidence_relative_file_kind,
     hash_physical_file,
     inspect_physical_directory,
     inspect_physical_file,
+    path_lexically_exists,
+    record_path_read_error,
 )
+from task_governance_tool.sqlite_connection import close_read_connection, is_confirmed_read_busy, record_sqlite_read_error
 from task_governance_tool.state_separation import (
     SeparationError,
     SeparationObservation,
@@ -146,6 +150,15 @@ class CanonicalStatePaths:
     legacy_projects: Path = field(repr=False)
 
     @property
+    def package_deployment_root(self) -> Path:
+        """Operational package publication data, outside recoverable state."""
+        return self.state_root / PACKAGE_DEPLOYMENT_DIRECTORY_NAME
+
+    @property
+    def package_deployment(self) -> Path:
+        return self.package_deployment_root / "pending"
+
+    @property
     def protection(self) -> Path:
         """Explicit captures, excluded from ordinary rotation and restoration."""
         return self.state_root / "protection"
@@ -185,6 +198,21 @@ class CanonicalStatePaths:
     def review_wait_root(self) -> Path:
         return self.fixed_root / "review-wait"
 
+    @property
+    def review_effects_root(self) -> Path:
+        return self.fixed_root / "review-effects"
+
+    def review_effect_task_prefix(self, project_id: str, task_id: str) -> Path:
+        from .task_values import validate_task_id
+
+        task_id = validate_task_id(task_id)
+        key = hashlib.sha256(f"{project_id}\0{task_id}".encode("ascii")).hexdigest()
+        return self.review_effects_root / key
+
+    def review_effect_restore_marker(self, project_id: str) -> Path:
+        key = hashlib.sha256(project_id.encode("ascii")).hexdigest()
+        return self.review_effects_root / f"restore-{key}.dirty"
+
     def review_wait_store(self, automation_id: str) -> Path:
         """One permanent association per reservation; caller text is never a path."""
         if (type(automation_id) is not str
@@ -210,10 +238,104 @@ class CanonicalStatePaths:
             raise ValueError("invalid_target_generation")
         return request.with_name("finalize-" + request.stem.removeprefix("request-") + f"-{generation}.sqlite")
 
+    def review_finalization_driver_lock(self, parent_id: str, task_id: str, generation: int) -> Path:
+        journal = self.review_finalization_store(parent_id, task_id, generation)
+        return journal.with_suffix(".driver.lock")
+
     def review_preparation_store(self, parent_id: str, task_id: str, generation: int) -> Path:
         """Ready physical handoff locations; never a caller-selected state path."""
         finalization = self.review_finalization_store(parent_id, task_id, generation)
         return finalization.with_name("preparation-" + finalization.name.removeprefix("finalize-"))
+
+    def review_commit_subject(self, binding_digest: str) -> Path:
+        """Immutable proposed subject for one exact parent, execution and staged target."""
+        if type(binding_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", binding_digest):
+            raise ValueError("invalid_subject_binding")
+        return self.review_wait_root / ("subject-" + binding_digest + ".json")
+
+    def delegated_verification_store(self, parent_id: str, task_id: str, generation: int) -> Path:
+        """One execution offer per original parent, Task and proposed target generation."""
+        finalization = self.review_finalization_store(parent_id, task_id, generation)
+        return finalization.with_name("verification-" + finalization.name.removeprefix("finalize-"))
+
+    def prior_delegated_verification_generations(self, parent_id: str, task_id: str, before: int, *,
+                                                include_sidecars: bool = False) -> tuple[int, ...]:
+        """Find earlier offers, optionally including evidence of an orphaned journal."""
+        offers, _, _ = self._prior_delegated_generations(parent_id, task_id, before, include_sidecars=include_sidecars)
+        return offers
+
+    def prior_delegated_operation_generations(self, parent_id: str, task_id: str, before: int, *, names=None):
+        """Find original offers and other retained operational state for the exact parent and Task."""
+        offers, related, _ = self.delegated_operation_inventory(parent_id, task_id, before, names=names)
+        return offers, related
+
+    def delegated_operation_inventory(self, parent_id: str, task_id: str, before: int, *, names=None,
+                                      include_boundary=False):
+        """Group selected offers, related generations and source journals from one name inventory."""
+        return self._prior_delegated_generations(parent_id, task_id, before, include_sidecars=True,
+                                                 include_related=True, names=names, include_boundary=include_boundary)
+
+    def _prior_delegated_generations(self, parent_id, task_id, before, *, include_sidecars, include_related=False,
+                                     names=None, include_boundary=False):
+        current = self.delegated_verification_store(parent_id, task_id, before)
+        last = before if include_boundary else before - 1
+        if last == 0:
+            return (), (), {}
+        family, _, _ = current.stem.rpartition("-")
+        suffix = r"(?:-(?:wal|shm|journal))?" if include_sidecars else ""
+        generation_pattern = r"-([1-9][0-9]{0,18})"
+        name = re.compile(re.escape(family) + generation_pattern + r"\.sqlite" + suffix)
+        related = None
+        if include_related:
+            key = re.escape(family.removeprefix("verification-"))
+            simple = r"(?:finalize|preparation|recovered-verification|continuation)-" + key + generation_pattern
+            scoped = r"(?:answers|review-launch)-" + key + generation_pattern + r"-[0-9a-f]{64}"
+            related = re.compile(r"(?:" + simple + "|" + scoped + r")\.sqlite" + suffix)
+        offers, other, sources = set(), set(), {}
+        for entry in self.review_wait_names() if names is None else names:
+            match = name.fullmatch(entry)
+            if match is not None and (generation := int(match[1])) <= last:
+                offers.add(generation)
+            if related is not None and (match := related.fullmatch(entry)) is not None:
+                if (generation := int(match[1] or match[2])) <= last:
+                    other.add(generation)
+                    if match[2] is not None:
+                        store = current.with_name(entry.partition(".sqlite")[0] + ".sqlite")
+                        sources.setdefault(generation, set()).add(store)
+        return tuple(sorted(offers, reverse=True)), tuple(sorted(other, reverse=True)), sources
+
+    def review_wait_names(self):
+        """Take only the names of the present operational directory, without creating it."""
+        directory = self.review_wait_root
+        if not path_lexically_exists(directory):
+            return ()
+        inspect_physical_directory(directory, root=self.fixed_root)
+        with os.scandir(directory) as entries:
+            return tuple(entry.name for entry in entries)
+
+    def delegated_review_recovery_store(self, parent_id: str, task_id: str, generation: int) -> Path:
+        original = self.delegated_verification_store(parent_id, task_id, generation)
+        return original.with_name("recovered-" + original.name)
+
+    def verification_entry_offer(self, call_digest: str) -> Path:
+        """A bounded correlation record for one completed Desktop command."""
+        if type(call_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", call_digest):
+            raise ValueError("invalid_entry_call")
+        return self.review_wait_root / ("entry-" + call_digest + ".json")
+
+    def verification_resume_observation(self, call_digest: str, *, terminal: bool) -> Path:
+        offer = self.verification_entry_offer(call_digest)
+        return offer.with_suffix(".result.json" if terminal else ".claim.json")
+
+    def delegated_worker_lease(self, parent_id: str, task_id: str, generation: int, *, recovered=False) -> Path:
+        locate = self.delegated_review_recovery_store if recovered else self.delegated_verification_store
+        store = locate(parent_id, task_id, generation)
+        return store.with_name("worker-" + store.name)
+
+    def worker_review_launch_store(self, parent_id: str, task_id: str, generation: int,
+                                  preparation_id: str) -> Path:
+        collection = self.review_answer_collection_store(parent_id, task_id, generation, preparation_id)
+        return collection.with_name("review-launch-" + collection.name.removeprefix("answers-"))
 
     def review_continuation_store(self, parent_id: str, task_id: str, generation: int) -> Path:
         """Explicit cross-store transition intent; no worker on read or restart."""
@@ -230,6 +352,14 @@ class CanonicalStatePaths:
             raise ValueError("invalid_review_collection_identity")
         digest = hashlib.sha256((preparation_id + ":" + (continuation_id or "initial")).encode("ascii")).hexdigest()
         return finalization.with_name("answers-" + finalization.stem.removeprefix("finalize-") + "-" + digest + ".sqlite")
+
+    def review_source_operation_inventory(self, parent_id: str, task_id: str, generation: int):
+        """Locate retained answer and launch journals, including orphan sidecars."""
+        finalization = self.review_finalization_store(parent_id, task_id, generation)
+        family = re.escape(finalization.stem.removeprefix("finalize-"))
+        name = re.compile(r"((?:answers|review-launch)-" + family + r"-[0-9a-f]{64}\.sqlite)(?:-(?:wal|shm|journal))?")
+        return {finalization.with_name(match[1]) for entry in self.review_wait_names()
+                if (match := name.fullmatch(entry)) is not None}
 
     def review_wait_dispatch_store(self, parent_id: str) -> Path:
         """Lock-only namespace shared by this project's same-parent senders."""
@@ -892,6 +1022,8 @@ def _error_resolution(
 
 
 def _storage_error_code(exc: StorageError) -> str:
+    if is_confirmed_read_busy(exc):
+        return "database_busy"
     if exc.code in {
         "database_busy",
         "migration_required",
@@ -915,6 +1047,7 @@ def _lstat(path: Path) -> os.stat_result | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
+        record_path_read_error(exc)
         raise _ResolverFailure("project_state_unreadable") from exc
 
 
@@ -1578,7 +1711,16 @@ def _inspect_database(
                 viewer_projection = read_state(connection, stored.project_id)
             if classify_recovery_content and content_proof is None:
                 try:
-                    if version == 37:
+                    if version == 40:
+                        from task_governance_tool.schema_collection_task_indexes import validate_storage
+                        validate_storage(connection, recovery=True)
+                    elif version == 39:
+                        from task_governance_tool.schema_verification_procedures import validate_storage
+                        validate_storage(connection, recovery=True)
+                    elif version == 38:
+                        from task_governance_tool.schema_integrated_subject import validate_storage
+                        validate_storage(connection, recovery=True)
+                    elif version == 37:
                         from task_governance_tool.schema_evidence_reference_index import validate_storage
                         validate_storage(connection, recovery=True)
                     elif version == 36:
@@ -1666,21 +1808,22 @@ def _inspect_database(
                         explicit_db=False,
                     ),
                 )
-        except _ResolverFailure:
-            if connection is not None:
-                connection.close()
+        except _ResolverFailure as exc:
+            busy = is_confirmed_read_busy(exc.__cause__)
+            close_read_connection(connection, busy=busy)
+            if busy and exc.code != "database_busy":
+                raise _ResolverFailure("database_busy") from exc
             raise
         except StatePathError as exc:
             if connection is not None:
                 connection.close()
             raise _ResolverFailure("project_state_unreadable") from exc
         except StorageError as exc:
-            if connection is not None:
-                connection.close()
+            close_read_connection(connection, busy=is_confirmed_read_busy(exc))
             raise _ResolverFailure(_storage_error_code(exc)) from exc
         except sqlite3.Error as exc:
-            if connection is not None:
-                connection.close()
+            record_sqlite_read_error(exc)
+            close_read_connection(connection, busy=is_confirmed_read_busy(exc))
             raise _ResolverFailure(
                 "database_busy"
                 if is_sqlite_busy_or_locked(exc)
@@ -1710,7 +1853,12 @@ def _inspect_database(
         keep_connection = retain_connection and (version == SCHEMA_VERSION or classify_recovery_content)
         retained_connection = connection if keep_connection else None
         if not keep_connection:
-            connection.close()
+            try:
+                connection.close()
+            except sqlite3.Error as exc:
+                if is_confirmed_read_busy(exc):
+                    raise _ResolverFailure("database_busy") from exc
+                raise
         if validation_reuse is not None and version == SCHEMA_VERSION:
             validation_reuse._record_success(after, fingerprint)
         return _DatabaseObservation(

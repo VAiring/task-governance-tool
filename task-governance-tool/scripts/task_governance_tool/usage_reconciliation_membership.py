@@ -9,6 +9,7 @@ from .usage_evidence import digest, encode
 from .usage_values import UsageError
 from .usage_response_repository import component_identity
 from .usage_reconciliation_owner_effects import TABLES as _OWNER_EFFECT_TABLES
+from . import usage_unknown_membership as unknown_membership
 
 
 TABLES = (*_OWNER_EFFECT_TABLES,
@@ -102,8 +103,7 @@ def replace_contribution(connection, kind, origin, *, owners=(), unknown=(), gap
     owners, unknown, gaps = set(map(tuple, owners)), set(map(tuple, unknown)), set(map(tuple, gaps))
     before_owners = set(map(tuple, connection.execute("SELECT provider,response_id,execution_id FROM usage_reconcile_membership "
                                                     "WHERE kind=? AND origin=?", (kind, origin))))
-    before_unknown = set(map(tuple, connection.execute("SELECT provider,response_id FROM usage_reconcile_unknown WHERE kind=? AND origin=?",
-                                                      (kind, origin))))
+    before_unknown = unknown_membership.responses_for_reason(connection, kind, origin)
     before_gaps = set(map(tuple, connection.execute("SELECT execution_id,code FROM usage_reconcile_gaps WHERE kind=? AND origin=?",
                                                    (kind, origin))))
     if (before_owners, before_unknown, before_gaps) == (owners, unknown, gaps):
@@ -126,12 +126,11 @@ def replace_contribution(connection, kind, origin, *, owners=(), unknown=(), gap
     # required empty pending component, even when no diagnostic was changed.
     executions = {row[2] for row in before_owners | owners} | {row[0] for row in before_gaps | gaps}
     connection.executemany("INSERT OR IGNORE INTO usage_reconcile_execution_work VALUES (?)", [(value,) for value in sorted(executions)])
-    for table, previous in (("usage_reconcile_membership", before_owners),
-                            ("usage_reconcile_unknown", before_unknown), ("usage_reconcile_gaps", before_gaps)):
+    for table, previous in (("usage_reconcile_membership", before_owners), ("usage_reconcile_gaps", before_gaps)):
         if previous:
             connection.execute("DELETE FROM " + table + " WHERE kind=? AND origin=?", (kind, origin))
     connection.executemany("INSERT INTO usage_reconcile_membership VALUES (?,?,?,?,?)", [(kind, origin, *row) for row in sorted(owners)])
-    connection.executemany("INSERT INTO usage_reconcile_unknown VALUES (?,?,?,?)", [(kind, origin, *row) for row in sorted(unknown)])
+    unknown_membership.replace(connection, kind, origin, before_unknown, unknown)
     connection.executemany("INSERT INTO usage_reconcile_gaps VALUES (?,?,?,?)", [(kind, origin, *row) for row in sorted(gaps)])
     return True
 
@@ -168,7 +167,7 @@ def reconcile_response(connection, provider, response):
     original = connection.execute("SELECT thread_id FROM usage_responses WHERE provider=? AND response_id=?", key).fetchone()
     exists = original is not None
     conflict = connection.execute("SELECT 1 FROM usage_conflicts WHERE provider=? AND response_id=?", key).fetchone() is not None
-    unknown = connection.execute("SELECT 1 FROM usage_reconcile_unknown WHERE provider=? AND response_id=? LIMIT 1", key).fetchone() is not None
+    unknown = unknown_membership.has_response(connection, *key)
     identity = None
     if exists and not conflict and owners:
         identity = _component(connection, "partial" if unknown else "exclusive" if len(owners) == 1 else "shared", owners)

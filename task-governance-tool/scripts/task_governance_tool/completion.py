@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,48 @@ class CompletionEvidenceError(Exception):
 
     def __str__(self) -> str:
         return self.message
+
+
+class GitCommitReadUnavailable(CompletionEvidenceError):
+    """The read-only Git command did not return a commit observation."""
+
+
+_git_read_failures = ContextVar("git_read_failures", default=None)
+
+
+@contextmanager
+def require_observed_git_reads():
+    """Keep a transport failure visible even when a gate or report sanitizes it."""
+    failures = []
+    parent = _git_read_failures.get()
+    token = _git_read_failures.set(failures)
+    try:
+        try:
+            yield
+        except Exception:
+            if not failures:
+                raise
+    finally:
+        _git_read_failures.reset(token)
+        if failures and parent is not None and not parent:
+            parent.append(failures[0])
+    if failures:
+        raise failures[0]
+
+
+def record_unavailable_git_read(error):
+    failures = _git_read_failures.get()
+    if failures is not None and not failures:
+        failures.append(error)
+    return error
+
+
+def call_git_reader(run, command, *, unavailable, **options):
+    """Classify only the read-only subprocess call, after path and argument preparation."""
+    try:
+        return run(command, **options)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise record_unavailable_git_read(unavailable) from exc
 
 
 @dataclass(frozen=True)
@@ -113,7 +157,7 @@ def resolve_git_commit(repo: Path, revision: str) -> str:
             "completion_revision",
         )
     try:
-        result = subprocess.run(
+        result = call_git_reader(subprocess.run,
             [
                 *safe_git_command(repo),
                 "rev-parse",
@@ -128,6 +172,8 @@ def resolve_git_commit(repo: Path, revision: str) -> str:
             check=False,
             timeout=15,
             env=safe_git_environment(),
+            unavailable=GitCommitReadUnavailable("git_commit_not_found_or_ambiguous",
+                "Git completion revision could not be verified as a commit", "completion_revision"),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise evidence_error(

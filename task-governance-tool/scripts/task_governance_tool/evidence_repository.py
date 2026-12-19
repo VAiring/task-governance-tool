@@ -14,6 +14,8 @@ import sqlite3
 from collections.abc import Collection
 from typing import Any
 
+from .schema_integrated_subject import MIGRATED_GIT_CAPTURE
+
 
 def _criterion_id_for_text_locked(
     connection: sqlite3.Connection,
@@ -375,6 +377,7 @@ def _validate_artifact_manifest_storage(
     snapshots: dict[str, sqlite3.Row],
     links: dict[str, dict[str, str]],
     manifest_ids: set[str] | None = None,
+    retain_entries: bool = False,
 ) -> tuple[
     dict[str, _storage._ValidatedManifestRecord],
     dict[tuple[str, str, str, str, str, int], _storage._ValidatedManifestRecord],
@@ -455,6 +458,13 @@ def _validate_artifact_manifest_storage(
         for stored in stored_manifests:
             row = dict(stored)
             manifest_id = row["artifact_manifest_id"]
+            subject_reference = row.get("integrated_subject_reference")
+            if subject_reference is not None and (
+                row["state"] != "complete_git" or row["target_kind"] != "git_snapshot"
+                or type(subject_reference) is not str
+                or (subject_reference != MIGRATED_GIT_CAPTURE and re.fullmatch(r"[0-9a-f]{128}", subject_reference) is None)
+            ):
+                raise evidence_ledger_inconsistent()
             if (
                 type(manifest_id) is not str
                 or re.fullmatch(
@@ -634,6 +644,7 @@ def _validate_artifact_manifest_storage(
                 binding=binding,
                 source=source,
                 contract_revision=snapshot["contract_revision"],
+                entries=entries if retain_entries else None,
             )
             target_key = _artifact_manifest_target_key(
                 project_id=row["project_id"],
@@ -1161,11 +1172,29 @@ def _criterion_link_relation_valid(
     )
 
 
+def read_manifest_subject_reference(connection, basis):
+    """Read the immutable subject reference of this Task's still-current manifest."""
+    from task_governance_tool.storage import evidence_ledger_inconsistent
+    row = connection.execute(
+        """SELECT manifest.integrated_subject_reference
+             FROM tasks AS task JOIN artifact_manifests AS manifest
+               ON manifest.artifact_manifest_id = task.review_target_artifact_manifest_id
+              AND manifest.project_id = task.project_id AND manifest.task_id = task.task_id
+            WHERE task.project_id = ? AND task.task_id = ? AND manifest.artifact_manifest_id = ?
+              AND manifest.target_generation = ?""",
+        (basis["project_id"], basis["task_id"], basis["artifact_manifest_id"], basis["target_generation"]),
+    ).fetchone()
+    if row is None:
+        raise evidence_ledger_inconsistent()
+    return row[0]
+
+
 def persist_artifact_manifest_locked(
     connection: sqlite3.Connection,
     *,
     manifest: dict[str, Any],
     entries: tuple[dict[str, Any], ...],
+    integrated_subject_reference: str | None = None,
 ) -> dict[str, Any]:
     """Persist one already-normalized manifest; derivation remains service-owned."""
 
@@ -1181,6 +1210,9 @@ def persist_artifact_manifest_locked(
     ))
     if set(manifest) != set(manifest_fields):
         raise evidence_ledger_inconsistent()
+    if integrated_subject_reference is not None:
+        manifest = {**manifest, "integrated_subject_reference": integrated_subject_reference}
+        manifest_fields += ("integrated_subject_reference",)
     entry_fields = tuple(sorted(
         _EVIDENCE_LEDGER_REQUIRED_COLUMNS["artifact_manifest_entries"]
     ))

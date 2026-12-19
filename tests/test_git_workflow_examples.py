@@ -45,12 +45,8 @@ class GitWorkflowExampleTests(PreparationFixture):
         return subprocess.run(["git", *args], cwd=self.root, capture_output=True,
                               text=True, check=True)
 
-    def command(self, heading, *, paths="sample.txt", task=None, directory="reviews/g1", manual=True):
+    def command(self, heading, *, paths="sample.txt", task=None, directory="reviews/g1"):
         code = example(heading, self.language)
-        if manual:
-            # The documented conditional substitution selects parent-managed
-            # registration before target capture; the examples default integrated.
-            code = code.replace(" prepare-finalization ", " prepare ")
         code = code.replace("<intended-project-paths>", paths)
         code = code.replace("<task-id>", task or self.task_id)
         code = code.replace("<project-approved message>", "reviewed fixture")
@@ -168,10 +164,10 @@ class GitWorkflowExampleTests(PreparationFixture):
         self.assertIn(b"review_target_mismatch", result.stdout)
         self.assertEqual(self.show()["task"]["status"], "in_progress")
 
-    def test_default_target_example_prepares_only_integrated_continuation(self):
-        target = self.target(manual=False)
+    def test_manual_target_example_prepares_submission_without_finalization(self):
+        target = self.target()
         self.assertEqual(target["source"]["review_target"]["generation"], 1)
-        self.assertEqual(target["handoff"]["finalization"]["status"], "prepared")
-        self.assertIn("finalization_command", target["handoff"])
-        self.assertNotIn("submit_command", target["handoff"])
+        self.assertEqual(target["handoff"]["preparation"]["route"], "manual")
+        self.assertIn("submit_command", target["handoff"])
+        self.assertNotIn("finalization_command", target["handoff"])
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.base)

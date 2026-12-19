@@ -36,14 +36,36 @@ def request_commands(request):
     return read, save.removeprefix("'@ | ").removesuffix(" <<'TASKGOV_REVIEW_RESULT'")
 
 
+LEGACY_INTEGRATED_FIXTURE = r'''
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from task_governance_tool import review_handoff, review_handoff_preparation
+from task_governance_tool.delegated_verification import prepare_offer
+from task_governance_tool.session_identity import capture_caller_identity
+
+def prepare(repo, args):
+    if args.source_operation == "delegate":
+        return prepare_offer(repo, args, capture_caller_identity())
+    return review_handoff_preparation._prepare_packet_handoff(repo, args)
+
+review_handoff_preparation.prepare = prepare
+raise SystemExit(review_handoff.main(sys.argv[2:]))
+'''
+
+
 class PreparationFixture(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, source_schema=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.install = make_physical_install(Path(temporary.name).resolve(), git_managed=True)
         self.root = self.install.project_root
         with (self.root / ".gitignore").open("a", encoding="utf-8") as target:
             target.write("/reviews/\n/-reviews/\n")
+        if source_schema is not None:
+            from tests.test_setup import _switch_physical_fixture_schema
+            from task_governance_tool.storage import SCHEMA_VERSION
+            _switch_physical_fixture_schema(self.install, SCHEMA_VERSION, source_schema)
         self.cli("setup")
         self.helper = self.install.skill_root / "scripts/review_handoff.py"
 
@@ -69,6 +91,13 @@ class PreparationFixture(unittest.TestCase):
                               input=raw, capture_output=True, cwd=self.root, check=False,
                               env=None if reviewer is None else self.review_environment(reviewer))
 
+    def invoke_legacy_integrated(self, *args, raw=None, reviewer=None):
+        """Seed retained pre-upgrade state inside the physical test install."""
+        return subprocess.run([sys.executable, "-I", "-S", "-B", "-c", LEGACY_INTEGRATED_FIXTURE,
+                               str(self.helper.parent), *args], input=raw, capture_output=True,
+                              cwd=self.root, check=False,
+                              env=None if reviewer is None else self.review_environment(reviewer))
+
     def prepare(self, task, action="target", options=None, directory="reviews/g1", raw=None):
         options = options if options is not None else ["--kind", "diff_fingerprint", "--revision", FINGERPRINT]
         completed = self.invoke("prepare", "--repo", str(self.root), "--directory=" + directory,
@@ -77,6 +106,31 @@ class PreparationFixture(unittest.TestCase):
 
 
 class ReviewRequestLayoutTests(unittest.TestCase):
+    def test_export_guidance_depends_on_issued_packet_and_survives_recovery(self):
+        from task_governance_tool.review_packet import SNAPSHOT_EXPORT_FOCUS, snapshot_export_packet_digest
+        args = SimpleNamespace(directory="reviews/assigned", reviewers=2, task_id="tg_task_0123456789abcdef")
+        path = args.directory + "/packet.json"
+        digest = hashlib.sha256(b"immutable packet bytes").hexdigest()
+        def requests(**kwargs):
+            return preparation._requests(Path.cwd(), args, path, **kwargs)["review_requests"]
+
+        for kind in ("git_snapshot", "git_commit", "diff_fingerprint", "external_revision"):
+            for focus in (["old focus"], [SNAPSHOT_EXPORT_FOCUS]):
+                packet = {"review_target": {"kind": kind}, "review_focus": focus}
+                enabled = kind == "git_snapshot" and SNAPSHOT_EXPORT_FOCUS in focus
+                selected = snapshot_export_packet_digest(packet, digest)
+                for protocol in (True, False):
+                    with self.subTest(kind=kind, enabled=enabled, collected=protocol):
+                        issued = requests(collected=protocol, export_packet_digest=selected)
+                        for row in issued:
+                            self.assertEqual("material.json" in row["request"], enabled)
+                            self.assertEqual(digest in row["request"], enabled)
+                            self.assertEqual("Save command:" in row["request"], not protocol)
+                        if protocol:
+                            saved = "sha256:" + hashlib.sha256(issued[0]["request"].encode()).hexdigest()
+                            self.assertEqual(requests(collected=True, export_packet_digest=digest,
+                                                      issued_request_digest=saved), issued)
+
     def test_initial_parent_guidance_uses_returned_handles_before_extra_contact(self):
         from task_governance_tool.review_wait_runtime.project_server import ProjectReviewWaitSession
         args = SimpleNamespace(directory="reviews/reading", reviewers=2,
@@ -209,7 +263,103 @@ class ReviewRequestLayoutTests(unittest.TestCase):
             self.assertIn(rule, prefixes[0])
 
 
+class ConfigIncludeInventoryTests(unittest.TestCase):
+    def test_inventory_requires_complete_native_records_and_success(self):
+        from task_governance_tool import review_handoff_git_inputs as git_inputs
+
+        root = Path.cwd()
+        complete = b"file:.git/config\0includeif.onbranch:fixture.path\nleaf.config\0"
+
+        def observe(chunks, status):
+            def emit(_repo, _arguments, consume):
+                for chunk in chunks:
+                    consume(chunk)
+                return status
+
+            with mock.patch.object(git_inputs, "_stream_git_output", side_effect=emit):
+                return git_inputs._config_includes(root, root)
+
+        self.assertEqual(observe((), 1), (set(), set(), False))
+        self.assertEqual(observe((complete[:6], complete[6:37], complete[37:] + complete), 0),
+                         ({root / ".git/config"}, {root / ".git/leaf.config"}, True))
+        key_only = b"file:.git/local.config\0includeif.onbranch:later.path\0"
+        explicit_empty = b"file:.git/include.config\0includeif.gitdir:/other/.path\n\0"
+        self.assertEqual(observe((key_only, explicit_empty), 0),
+                         ({root / ".git/local.config", root / ".git/include.config"}, set(), True))
+        for chunks, status in (((complete[:-1],), 0), ((b"file:.git/config\0",), 0),
+                               ((b"file:.git/config\0unrelated.key\nleaf.config\0",), 0),
+                               ((b"file:.git/config\0include.path\0",), 0),
+                               ((b"file:.git/config\0includeif.path\0",), 0),
+                               ((key_only,), 128),
+                               ((complete,), 1), ((complete,), 128)):
+            with self.subTest(chunks=chunks, status=status), self.assertRaises(git_inputs.GitInputsUnavailable):
+                observe(chunks, status)
+
+
 class InstalledPreparationTests(PreparationFixture):
+    def test_delegate_reports_admission_refusals_without_reserving_or_launching(self):
+        from tests.test_m242_runner_service import git, row_counts
+
+        config = self.root / ".codex"
+        config.mkdir(exist_ok=True)
+        (config / "config.toml").write_text('[mcp_servers.taskgov_review_wait]\ncommand="fixture-only"\n',
+                                           encoding="utf-8")
+        with (self.root / ".gitignore").open("a", encoding="utf-8") as ignore:
+            ignore.write("/.agents/\n/.codex/\n")
+        script = self.root / "check.py"
+        script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        git(self.root, "add", "--", ".gitignore", "check.py")
+        git(self.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture base")
+        script.write_text("raise SystemExit(0)\n", encoding="utf-8")
+        git(self.root, "add", "--", "check.py")
+        directory = "reviews/offer"
+
+        def refused(task, expected, *, reviewer=0):
+            before = self.install.state_snapshot()
+            completed = self.invoke_legacy_integrated("prepare-finalization", "--repo", str(self.root), "--directory", directory,
+                                    "--commit-message", "Verify the staged fixture", "delegate", task, reviewer=reviewer)
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual(completed.stderr, b"")
+            response = json.loads(completed.stdout)
+            self.assertEqual(set(response), {"ok", "code", "message"})
+            self.assertFalse(response["ok"])
+            self.assertEqual(response["code"], expected)
+            self.assertNotIn(str(self.root), response["message"])
+            self.assertEqual(self.install.state_snapshot(), before)
+            self.assertFalse((self.root / directory).exists())
+            self.assertFalse(any(row_counts(self.install.db_path).values()))
+
+        # PhysicalInstall.run copies this mapping for each child. Replacing the
+        # mapping preserves native empty environment values used by Git on Windows.
+        parent_environment = self.review_environment()
+        with mock.patch.object(os, "environ", parent_environment):
+            selected = self.cli("setup", "--review-wait", "on", "--verification-runner", "on")
+            self.assertEqual(selected["optional_features"]["features"]["verification_runner"]["effective"], "on")
+            task = self.cli("task", "add", "--title", "Delegated admission", "--verification", "Run the fixed check",
+                            "--contract-scope", "Verify the fixed change",
+                            "--contract-acceptance", "Record the actual result")["task"]["task_id"]
+            refused("tg_task_" + "0" * 16, "not_found")
+            refused(task, "task_not_owned")
+            self.cli("task", "edit", task, "--status", "in_progress")
+            refused(task, "task_not_owned", reviewer=1)
+            plan = self.install.skill_root / "config/verification-runner.json"
+            self.assertEqual(json.loads(plan.read_bytes())["entries"], [])
+            refused(task, "delegated_runner_unavailable")
+            step = {"step_id": "check", "mode": "script", "entrypoint": "check.py", "argv": [], "cwd": ".",
+                    "timeout_seconds": 20, "cpu_seconds": 10, "windows_limits": {"memory_mib": 192, "process_limit": 2},
+                    "output_byte_limit": 1048576}
+            edited = subprocess.run([sys.executable, "-I", "-S", str(self.install.entrypoint), "task", "edit", task,
+                                     "--repo", str(self.root), "--runner-plan-action", "replace", "--json"],
+                                    input=json.dumps({"version": 2, "steps": [step]}).encode("utf-8"),
+                                    cwd=self.root, env=parent_environment, capture_output=True, check=False)
+            self.assertEqual(edited.returncode, 0, edited.stdout or edited.stderr)
+            self.cli("setup", "--verification-runner", "off")
+            disabled_plan = json.loads(plan.read_bytes())
+            self.assertFalse(disabled_plan["trusted_local"])
+            self.assertEqual([entry["task_id"] for entry in disabled_plan["entries"]], [task])
+            refused(task, "delegated_runner_unavailable")
+
     def test_review_prepare_skips_unrelated_command_imports_in_fresh_process(self):
         task = self.task()
         completed, prepared = self.prepare(task)
@@ -470,6 +620,136 @@ class InstalledPreparationTests(PreparationFixture):
                 self.assertFalse(any("review" in call.args[0] and "result" in call.args[0]
                                      for call in calls.call_args_list), calls.call_args_list)
                 self.assertEqual((self.root / result_path).read_bytes(), encode(original))
+
+
+class DelegatedPreparationTests(unittest.TestCase):
+    def test_missing_execution_ownership_refuses_before_reserving_an_attempt(self):
+        from task_governance_tool import delegated_verification as delegated
+        from task_governance_tool import verification_entry
+        from task_governance_tool import verification_runner_service as runner
+
+        args = ["prepare-finalization", "--repo", str(Path.cwd()), "--directory", "reviews/new",
+                "--commit-message", "Update the staged fixture", "target", "tg_task_0123456789abcdef",
+                "--kind", "git_snapshot"]
+        parent = handoff.CallerIdentity("11111111-1111-4111-8111-111111111111")
+        with (redirect_stdout(io.StringIO()) as stdout,
+              mock.patch.object(preparation.session_identity, "capture_caller_identity", return_value=parent),
+              mock.patch.dict(os.environ, {"CODEX_TOOL_CALL_ID": "call_fixture"}),
+              mock.patch.object(verification_entry, "resolve"),
+              mock.patch("task_governance_tool.review_answer_hook_setup.setup_verification_entry_hook", return_value=("on", False)),
+              mock.patch.object(delegated, "read_choices", return_value=(None, {"review_wait": True})),
+              mock.patch.object(delegated, "answer_collection_allowed", return_value=True),
+              mock.patch.object(delegated, "resolve"),
+              mock.patch.object(runner, "connect_initialized_readonly"),
+              mock.patch.object(runner, "read_review_target_authority_basis", return_value=SimpleNamespace(ownership=None)),
+              mock.patch.object(runner, "new_delegated_runner_attempt_id") as reserve,
+              mock.patch.object(runner, "run_delegated_verification") as launch):
+            self.assertEqual(handoff.main(args), 1)
+            self.assertEqual(json.loads(stdout.getvalue())["code"], "delegated_runner_unavailable")
+            reserve.assert_not_called()
+            launch.assert_not_called()
+
+    def test_expected_offer_errors_expose_only_the_sanitized_code(self):
+        from task_governance_tool.git_snapshot import GitSnapshotError
+        from task_governance_tool.sqlite_connection import StorageError
+        from task_governance_tool.state_paths import StatePathError
+        from task_governance_tool.verification_runner_service import VerificationRunnerServiceError
+
+        args = ["prepare-finalization", "--repo", str(Path.cwd()), "--directory", "reviews/new",
+                "--commit-message", "Update the staged fixture", "target", "tg_task_0123456789abcdef",
+                "--kind", "git_snapshot"]
+        detail = "private exception detail"
+        for failure, code in (
+            (StorageError("database_busy", detail), "database_busy"),
+            (GitSnapshotError("git_command_failed", detail, "private field"), "git_command_failed"),
+            (StatePathError("state_path_invalid", detail), "state_path_invalid"),
+            (VerificationRunnerServiceError(detail, detail), "handoff_state_unavailable"),
+        ):
+            with (self.subTest(code=code), redirect_stdout(io.StringIO()) as stdout,
+                  mock.patch("task_governance_tool.verification_entry.reserve", side_effect=failure)):
+                self.assertEqual(handoff.main(args), 1)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual((result["ok"], result["code"]), (False, code))
+                self.assertNotIn("private", stdout.getvalue())
+
+    def test_only_standard_integrated_target_can_offer_a_new_attempt(self):
+        args = ["prepare-finalization", "--repo", str(Path.cwd()), "--directory", "reviews/new",
+                "--commit-message", "Update the staged fixture"]
+        task = "tg_task_0123456789abcdef"
+        standard = [*args, "target", task, "--kind", "git_snapshot"]
+        parent = handoff.CallerIdentity("11111111-1111-4111-8111-111111111111")
+        with mock.patch("task_governance_tool.verification_entry.reserve",
+                        return_value={"ok": True, "status": "awaiting_host_hook", "parent_may_end": False}) as offer, \
+             mock.patch.object(preparation.session_identity, "capture_caller_identity", return_value=parent), \
+             mock.patch.object(preparation, "_capture") as source_command, redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff.main(standard), 0)
+            repo, request, caller = offer.call_args.args
+            self.assertEqual((repo, request.operation, request.source_operation, caller),
+                             (Path.cwd(), "prepare-finalization", "target", parent))
+            self.assertEqual(handoff.main(["--records-only", *standard]), 1)
+            self.assertEqual(handoff.main([*args, "delegate", task, "--launch-reviewers", "--auto-finalize"]), 1)
+            self.assertEqual(offer.call_count, 1)
+            source_command.assert_not_called()
+
+    def test_publish_uses_exact_bound_runner_pass_and_structural_locator(self):
+        from task_governance_tool import review_finalization_git, review_packet, review_wait_basis
+        from task_governance_tool.delegated_verification_repository import Offer
+        from task_governance_tool.verification_runner_service import DelegatedRunnerBasis
+        caller = handoff.CallerIdentity("11111111-1111-4111-8111-111111111111")
+        digest = "sha256:" + "c" * 64
+        basis = DelegatedRunnerBasis("project", "tg_task_0123456789abcdef", "tg_execution_0123456789abcdef",
+            4, 2, 3, "sha256:" + "a" * 64, "b" * 40, digest, digest, digest, digest)
+        offer = Offer(basis, caller.require(), "f" * 64, 1, "reviews/test", 2, "refs/heads/fixture",
+            "tg_verification_runner_attempt_" + "a" * 16, "22222222-2222-4222-8222-222222222222",
+            commit_message="Keep the original staged subject")
+        target = SimpleNamespace(project=SimpleNamespace(project_id=basis.project_id),
+                                 binding_path_hash=offer.project_path_hash, binding_generation=1)
+        snapshot = {"kind": "git_snapshot", "value": basis.target_value, "generation": 3,
+                    "base_revision": basis.target_base_revision}
+        observed = {"ok": True, "basis": {"project_id": "project", "task_id": basis.task_id,
+            "parent_thread_id": caller.require(), "ownership_generation": 4, "execution_id": basis.execution_id,
+            "project_path_hash": offer.project_path_hash, "project_binding_generation": 1,
+            "contract_revision": 2, **{"target_" + k: v for k, v in snapshot.items()}}}
+        packet = {"review_target": snapshot, "contract": {"revision": 2},
+                  "review_session_context": {"version": 1, "project_id": "project", "execution_id": basis.execution_id},
+                  "verification_evidence": {"source_kind": "runner_observation", "gate": {"satisfied": True}}}
+        binding = "sha256:" + "d" * 64
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(review_finalization_git, "require_no_pending_merge"))
+            match = stack.enter_context(mock.patch.object(review_finalization_git, "matching_snapshot"))
+            stack.enter_context(mock.patch.object(review_wait_basis, "wait_basis", return_value=observed))
+            prepare = stack.enter_context(mock.patch.object(review_packet, "prepare_review_packet", return_value=packet))
+            stack.enter_context(mock.patch.object(preparation, "_packet", return_value=b"validated"))
+            stack.enter_context(mock.patch.object(preparation, "_publication_paths", return_value=()))
+            publish = stack.enter_context(mock.patch.object(preparation, "_publish_packet", return_value={
+                "preparation": {"preparation_id": "prepared", "route": "integrated"}}))
+            command = stack.enter_context(mock.patch.object(preparation, "_capture"))
+            begin = mock.Mock(return_value=True)
+            reply = preparation.publish_pass_handoff(Path.cwd(), offer, target=target, caller=caller,
+                                                     preparation_binding=binding, begin_publication=begin)
+            self.assertEqual(reply, {"preparation_id": "prepared", "packet_digest": hashlib.sha256(b"validated").hexdigest()})
+            prepare.assert_called_once_with(target, basis.task_id, expected_binding=binding, require_observed_git=True)
+            match.assert_called_once_with(Path.cwd(), base=basis.target_base_revision, fingerprint=basis.target_value,
+                                          expected_branch=offer.branch)
+            self.assertEqual(publish.call_args.kwargs["expected_basis"], observed["basis"])
+            self.assertEqual(publish.call_args.kwargs["expected_branch"], offer.branch)
+            self.assertEqual(publish.call_args.args[1].commit_message, offer.commit_message)
+            begin.return_value = False
+            self.assertIsNone(preparation.publish_pass_handoff(Path.cwd(), offer, target=target, caller=caller,
+                preparation_binding=binding, begin_publication=begin))
+            self.assertEqual(begin.call_count, 2)
+            for source, satisfied in (("caller_attestation", True), ("not_required", True), ("unavailable", False)):
+                packet["verification_evidence"] = {"source_kind": source, "gate": {"satisfied": satisfied}}
+                with self.subTest(source=source), self.assertRaises(handoff_transport.HandoffError):
+                    preparation.publish_pass_handoff(Path.cwd(), offer, target=target, caller=caller,
+                                                     preparation_binding=binding, begin_publication=begin)
+            observed["basis"]["ownership_generation"] += 1
+            with self.assertRaises(handoff_transport.HandoffError):
+                preparation.publish_pass_handoff(Path.cwd(), offer, target=target, caller=caller,
+                                                 preparation_binding=binding, begin_publication=begin)
+            self.assertEqual(begin.call_count, 2)
+            self.assertEqual(publish.call_count, 1)
+            command.assert_not_called()
 
 
 class RunnerPreparationOutcomeTests(unittest.TestCase):
@@ -814,6 +1094,66 @@ class ReviewerMaterialTests(PreparationFixture):
         self.git("add", "--", ".gitignore", "source.py", "AGENTS.md", "SPEC.md")
         self.git("commit", "--quiet", "-m", "Fixture basis")
         return self.git("rev-parse", "HEAD").decode().strip()
+
+    def test_first_snapshot_request_locates_fixed_material_without_live_git(self):
+        base = self.committed_fixture()
+        (self.root / "source.py").write_bytes(b"value = 2\n")
+        self.git("add", "--", "source.py")
+        (self.root / "source.py").write_bytes(b"private unstaged text\n")
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000001"}):
+            task = self.task()
+            completed, prepared = self.prepare(task, options=["--kind", "git_snapshot"])
+        self.assertEqual(completed.returncode, 0, completed.stdout)
+        handoff = prepared["handoff"]
+        packet_path = self.root / handoff["packet_path"]
+        packet = json.loads(packet_path.read_bytes())
+        index_path = packet_path.parent.parent / "material.json"
+        self.assertFalse(index_path.exists())
+        fixed = {"task_id": task, "target": packet["review_target"], "base": base,
+                 "commit": self.git("cat-file", "commit", base).hex(),
+                 "tree": self.git("cat-file", "tree", base + "^{tree}").hex(),
+                 "index": self.git("ls-files", "--stage", "-z").hex(),
+                 "diff": self.git("diff", "--cached", base).decode(),
+                 "source": self.git("show", ":source.py").decode(),
+                 "rules": self.git("show", ":SPEC.md").decode()}
+        index_path.write_bytes(encode(fixed))
+        def git_object_id(kind, body):
+            algorithm = "sha1" if len(base) == 40 else "sha256"
+            return hashlib.new(algorithm, kind + b" " + str(len(body)).encode() + b"\0" + body).hexdigest()
+
+        for row in handoff["review_requests"]:
+            request = row["request"].split("\n\nRead command:", 1)[0]
+            fields = dict(line.split(": ", 1) for line in request.splitlines()
+                          if line.startswith(("Saved Packet: ", "Expected Packet SHA-256: ", "Owner-supplied snapshot index ")))
+            # The reviewer has only the text of the initial assignment and file reads.
+            received = Path(fields["Saved Packet"]).read_bytes()
+            self.assertEqual(hashlib.sha256(received).hexdigest(), fields["Expected Packet SHA-256"])
+            material = json.loads(Path(fields["Owner-supplied snapshot index (if provided)"]).read_bytes())
+            assigned = json.loads(received)
+            self.assertEqual(material["task_id"], assigned["task"]["task_id"])
+            self.assertEqual(material["target"], assigned["review_target"])
+            commit = bytes.fromhex(material["commit"])
+            self.assertEqual(git_object_id(b"commit", commit), assigned["review_target"]["base_revision"])
+            self.assertEqual(commit.splitlines()[0], b"tree " + git_object_id(b"tree", bytes.fromhex(material["tree"])).encode())
+            manifest = bytearray(b"taskgov-git-snapshot-v1\0" + material["base"].encode() + b"\0")
+            blobs = {}
+            for entry in bytes.fromhex(material["index"]).split(b"\0")[:-1]:
+                header, path = entry.split(b"\t", 1)
+                mode, oid, stage = header.split()
+                self.assertEqual(stage, b"0")
+                manifest.extend(b"\0".join((mode, oid, path, b"")))
+                blobs[path.decode()] = oid.decode()
+            self.assertEqual("sha256:" + hashlib.sha256(manifest).hexdigest(), material["target"]["value"])
+            self.assertEqual(assigned["changed_paths"], ["source.py"])
+            self.assertEqual(git_object_id(b"blob", material["source"].encode()), blobs["source.py"])
+            self.assertEqual(git_object_id(b"blob", material["rules"].encode()), blobs["SPEC.md"])
+            self.assertIn("+value = 2", material["diff"])
+            self.assertNotIn("private unstaged", material["diff"])
+            self.assertEqual(material["rules"].splitlines(), ["The value must be 2."])
+            self.assertNotEqual(git_object_id(b"blob", b"changed export"), blobs["source.py"])
+            self.assertNotEqual(hashlib.sha256(received + b" ").hexdigest(), fields["Expected Packet SHA-256"])
+            self.assertNotEqual(dict(material["target"], generation=0), assigned["review_target"])
+            self.assertIn("missing required proof or unreadable material prevents PASS", request)
 
     def displayed(self, packet, *, details=False):
         options = ["--material-details"] if details else []
@@ -2403,7 +2743,9 @@ class PreparationFailureTests(PreparationFixture):
             if len(count) == 1:
                 return write(descriptor, raw[:8])
             raise OSError("private error")
-        with mock.patch.object(handoff_transport.os, "write", side_effect=partial):
+        transport_os = SimpleNamespace(**vars(os))
+        transport_os.write = partial
+        with mock.patch.object(handoff_transport, "os", transport_os):
             _, result, capture = self.run_injected(directory="reviews/partial")
         self.assertEqual(result["operation_status"], "succeeded")
         self.assertNotIn("review_requests", result["handoff"])
@@ -2420,6 +2762,760 @@ class PreparationFailureTests(PreparationFixture):
         self.assertEqual(json.loads(output.getvalue())["operation_status"], "succeeded")
         self.assertFalse((self.root / "reviews/raced/packet.json").exists())
         capture.assert_called_once()
+
+    def own_current_target(self):
+        key = "CODEX_THREAD_ID"
+        previous = os.environ.get(key)
+
+        def restore():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+        self.addCleanup(restore)
+        os.environ[key] = self.review_environment(10)[key]
+        self.task_id = self.task()
+        completed = self.install.run("review", "target", "set", self.task_id, "--kind", "diff_fingerprint",
+                                     "--revision", FINGERPRINT, "--json")
+        self.assertEqual(completed.returncode, 0, completed.stdout)
+        self.response = json.loads(completed.stdout)
+
+    def assert_locator_preserves_the_prior_pointer_when_ignore_is_withdrawn(self, *, mapped=False, large=False):
+        from contextlib import contextmanager
+        from task_governance_tool.physical_read_guards import observe_path_identity
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        ignore = self.root / ".gitignore"
+        if large:
+            ignore.write_bytes(ignore.read_bytes() + b"# existing ignored entries\n" * 3200)
+            self.assertGreater(ignore.stat().st_size, 64 * 1024)
+        _, original, _ = self.run_injected(directory="reviews/original")
+        locator = original["handoff"]["preparation"]
+        ownership = self.cli("task", "show", self.task_id)["task"]["ownership"]
+        self.assertTrue(ownership["is_completion_owner"])
+        owner = ownership["completion_session_id"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        repository = PreparationRepository(paths.review_preparation_store(owner, self.task_id, 1))
+        before = repository.read_current()
+        acquire = PreparationRepository._lease
+        packet = self.root / "reviews/replacement/packet.json"
+        observed = []
+
+        @contextmanager
+        def revoke(repo, *args, **options):
+            with acquire(repo, *args, **options) as lease:
+                if repo.path == repository.path and packet.is_file() and not observed:
+                    withdraw()
+                yield lease
+
+        def withdraw():
+            command = ["git", "check-ignore", "--quiet", "--", "reviews/replacement/packet.json"]
+            observed.append(subprocess.run(command, cwd=self.root).returncode)
+            initial = ignore.stat()
+            identity = observe_path_identity(ignore)
+            if mapped:
+                from task_governance_tool.review_handoff_git_inputs import observe_rule_contents
+
+                config = self.root / ".git" / "fixture-config"
+                config.write_bytes(b"#" * (64 * 1024))
+                bodies = observe_rule_contents(((config, observe_path_identity(config)), (ignore, identity)))
+                self.assertEqual({path for path, _size, _digest in bodies}, {ignore, config})
+                writer = (
+                    "import mmap\nfrom pathlib import Path\np=Path('.gitignore')\n"
+                    "with p.open('r+b') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as view:\n"
+                    "    view[:]=bytes(view).replace(b'/reviews/', b'/blocked/')\n    view.flush()\n"
+                )
+            else:
+                writer = (
+                    "import os; from pathlib import Path; p=Path('.gitignore'); s=p.stat(); "
+                    "p.write_bytes(p.read_bytes().replace(b'/reviews/', b'/blocked/')); "
+                    "os.utime(p,ns=(s.st_atime_ns,s.st_mtime_ns))"
+                )
+            subprocess.run([sys.executable, "-I", "-S", "-B", "-c", writer], cwd=self.root, check=True)
+            changed = ignore.stat()
+            self.assertTrue(os.path.samestat(initial, changed))
+            self.assertEqual((initial.st_size, initial.st_mtime_ns), (changed.st_size, changed.st_mtime_ns))
+            if mapped:
+                self.assertEqual(observe_path_identity(ignore), identity)
+            observed.append(subprocess.run(command, cwd=self.root).returncode)
+
+        with mock.patch.object(PreparationRepository, "_lease", revoke):
+            _, result, _ = self.run_injected(directory="reviews/replacement")
+        self.assertEqual(observed, [0, 1])
+        self.assertEqual([error["code"] for error in result["errors"]], ["handoff_ignore_required"])
+        self.assertNotIn("review_requests", result["handoff"])
+        self.assertTrue(packet.is_file())
+        self.assertEqual(repository.read_current(), before)
+        self.assertEqual(before.preparation_id, locator["preparation_id"])
+
+    def test_locator_preserves_the_prior_pointer_when_ignore_is_withdrawn(self):
+        self.assert_locator_preserves_the_prior_pointer_when_ignore_is_withdrawn()
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows mapped-write observation")
+    def test_locator_preserves_the_prior_pointer_when_mapped_ignore_is_withdrawn(self):
+        self.assert_locator_preserves_the_prior_pointer_when_ignore_is_withdrawn(mapped=True)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows mapped-write observation")
+    def test_locator_preserves_the_prior_pointer_when_large_mapped_ignore_is_withdrawn(self):
+        self.assert_locator_preserves_the_prior_pointer_when_ignore_is_withdrawn(mapped=True, large=True)
+
+    def test_preparation_accepts_large_unchanged_configuration_with_nested_includes(self):
+        from contextlib import contextmanager
+        from task_governance_tool.review_effect_scope import task_effect_is_held
+        from task_governance_tool.review_handoff_git_inputs import observe_git_ignore_inputs
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        config = self.root / ".git/config"
+        nested = config.with_name("nested-include.config")
+        nested.write_bytes(b"[taskgovreviewdiagnostic]\n")
+        included = config.with_name("extra-include.config")
+        included.write_text("[include]\npath = nested-include.config\n", encoding="ascii")
+        late_include = config.with_name("late-include.config")
+        late_include.write_bytes(b"[core]\nexcludesFile = .git/late-allow.rules\n")
+        allow = config.with_name("late-allow.rules")
+        allow.write_bytes(b"/late-include-reviews/\n")
+        config.with_name("late-revoke.rules").write_bytes(b"/unrelated-directory/\n")
+        branch = subprocess.check_output(["git", "symbolic-ref", "--short", "HEAD"], cwd=self.root).strip()
+        with config.open("ab") as stream:
+            stream.write(b'\n[includeIf "onbranch:' + branch + b'"]\npath = extra-include.config\n'
+                         b'[taskgovreviewdiagnostic]\n')
+            for index in range(5100):
+                stream.write(f"    testsetting{index:05d}{'a' * 36} = true\n".encode("ascii"))
+            stream.write(b'\n[includeIf "gitdir:/unmatched-taskgov-review-fixture/**"]\n'
+                         b'path = ~taskgov_review_unknown_user/optional.gitconfig\n'
+                         b'path = hidden<include\n')
+            for index in range(1500):
+                stream.write((f'\n[includeIf "gitdir:/separate-projects/{index:04d}/{"x" * 95}/**"]\n'
+                              '    path = never-applied.config\n').encode("ascii"))
+            stream.write(b'\n[includeIf "onbranch:' + branch + b'"]\npath = late-include.config\n')
+        inventory = subprocess.run(["git", "config", "--null", "--includes", "--show-origin", "--name-only", "--list"],
+                                   cwd=self.root, capture_output=True, check=True)
+        self.assertGreater(len(inventory.stdout), 262144)
+        include_inventory = subprocess.run(["git", "config", "--null", "--includes", "--show-origin", "--get-regexp",
+                                           r"^(include\.path|includeif\..*\.path)$"],
+                                           cwd=self.root, capture_output=True, check=True).stdout
+        self.assertGreater(len(include_inventory), 262144)
+        self.assertTrue(include_inventory.endswith(b"late-include.config\0"))
+        self.assertEqual(subprocess.run(["git", "check-ignore", "--quiet", "--", "reviews/large/packet.json"],
+                                       cwd=self.root).returncode, 0)
+
+        packet = self.root / "reviews/large/packet.json"
+        observed = observe_git_ignore_inputs(self.root, (packet,))
+        self.assertTrue({config, included, nested, late_include, allow} <= {path for path, _ in observed.inputs})
+        self.assertEqual({path for path, _ in observed.conditional_inputs if path.name == "never-applied.config"},
+                         {config.with_name("never-applied.config")})
+        exit_code, result, _ = self.run_injected(directory="reviews/large")
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["handoff"]["status"], "ready")
+        self.assertEqual(len(result["handoff"]["review_requests"]), 2)
+        self.assertTrue(packet.is_file())
+
+        owner = self.cli("task", "show", self.task_id)["task"]["ownership"]["completion_session_id"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        locator = PreparationRepository(paths.review_preparation_store(owner, self.task_id, 1))
+        before = locator.read_current()
+        lease = PreparationRepository._lease
+        prepare_packet = self.root / "late-include-reviews/change/packet.json"
+        probe = ["git", "check-ignore", "--quiet", "--", prepare_packet.relative_to(self.root).as_posix()]
+        observed_permission = []
+        held_git = []
+        popen = subprocess.Popen
+
+        def observe_git(command, *args, **kwargs):
+            if command[0] == "git" and "--get-regexp" in command:
+                held_git.append(task_effect_is_held())
+            return popen(command, *args, **kwargs)
+
+        @contextmanager
+        def revoke(repository, **kwargs):
+            with lease(repository, **kwargs) as active:
+                if repository.path == locator.path and prepare_packet.is_file() and not observed_permission:
+                    observed_permission.append(subprocess.run(probe, cwd=self.root).returncode)
+                    late_include.write_bytes(b"[core]\nexcludesFile = .git/late-revoke.rules\n")
+                    observed_permission.append(subprocess.run(probe, cwd=self.root).returncode)
+                yield active
+
+        with (mock.patch.object(PreparationRepository, "_lease", revoke),
+              mock.patch.object(subprocess, "Popen", side_effect=observe_git)):
+            exit_code, refused, _ = self.run_injected(directory="late-include-reviews/change")
+        self.assertEqual(observed_permission, [0, 1], refused)
+        self.assertTrue(held_git)
+        self.assertFalse(any(held_git))
+        self.assertEqual(exit_code, 1, refused)
+        self.assertEqual([item["code"] for item in refused["errors"]], ["handoff_ignore_required"])
+        self.assertNotIn("review_requests", refused["handoff"])
+        self.assertTrue(prepare_packet.is_file())
+        self.assertEqual(locator.read_current(), before)
+
+    def test_preparation_retains_native_config_permissions_without_location_variables(self):
+        from contextlib import contextmanager
+        from task_governance_tool import review_handoff_git_inputs as git_inputs
+        from task_governance_tool.review_effect_scope import task_effect_is_held
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        home = self.root / "fixture-home"
+        xdg = home / ".config"
+        fallback = xdg / "git/ignore"
+        fallback.parent.mkdir(parents=True)
+        fallback.write_bytes(b"/system-reviews/\n")
+        prefix = self.root / "portable-git"
+        system = prefix / "etc/gitconfig"
+        system.parent.mkdir(parents=True)
+        system.write_bytes(b"[fixture]\n" + b"    anunrelatedbutlongsettingname = true\n" * 5000)
+        if os.name == "nt":
+            from task_governance_tool.physical_read_guards import _open_windows
+
+            unused_system = prefix / "mingw64/etc/gitconfig"
+            unused_system.parent.mkdir(parents=True)
+            unused_system.write_bytes(b"# Not read by Git for Windows\n")
+            handle, close = _open_windows(unused_system, 0x80000000, 0, 0x00200000)
+            self.addCleanup(close, handle)
+        rules = self.root / "nonmatching.rules"
+        rules.write_bytes(b"/another-directory/\n")
+        environment = {**git_inputs.safe_git_environment(), "HOME": str(home), "XDG_CONFIG_HOME": str(xdg),
+                       "GIT_CONFIG_SYSTEM": str(system)}
+        variables = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}
+        run, popen = subprocess.run, subprocess.Popen
+        git_prefix = prefix / "mingw64" if os.name == "nt" else prefix
+        helper_path = git_prefix / "libexec/git-core"
+        lease = PreparationRepository._lease
+        owner = self.cli("task", "show", self.task_id)["task"]["ownership"]["completion_session_id"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        locator_path = paths.review_preparation_store(owner, self.task_id, 1)
+        observations, held_commands, var_calls, prefix_calls, exec_calls = [], [], [], [], []
+        state = dict(emulate=False, literal=False, relative_helpers=False, mode=None, directory=None)
+
+        def git_run(command, *args, **kwargs):
+            if command[-2:-1] == ["var"] and command[-1] in variables:
+                var_calls.append(command[-1])
+                if state["emulate"]:
+                    return subprocess.CompletedProcess(command, 129, stdout=b"",
+                        stderr=b"usage: git var (-l | <variable>)\n")
+            if "taskgov.observedpath=%(prefix)/etc/gitconfig" in command:
+                held_commands.append(task_effect_is_held())
+                prefix_calls.append(state["literal"])
+                configured = "%(prefix)/etc/gitconfig" if state["literal"] else str(git_prefix / "etc/gitconfig")
+                return subprocess.CompletedProcess(command, 0, stdout=os.fsencode(configured) + b"\0")
+            if command[-1] == "--exec-path":
+                held_commands.append(task_effect_is_held())
+                exec_calls.append(command[-1])
+                reported = Path("relative/libexec/git-core") if state["relative_helpers"] else helper_path
+                return subprocess.CompletedProcess(command, 0, stdout=os.fsencode(reported) + b"\n")
+            return run(command, *args, **kwargs)
+
+        def git_process(command, *args, **kwargs):
+            if command[0] == "git":
+                if kwargs.get("env") is not environment:
+                    held_commands.append(task_effect_is_held())
+                kwargs["env"] = {**(kwargs.get("env") or environment),
+                                 **{key: environment[key] for key in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_SYSTEM")}}
+            return popen(command, *args, **kwargs)
+
+        @contextmanager
+        def change_system(repository, **kwargs):
+            with lease(repository, **kwargs) as active:
+                if repository.path == locator_path and state["mode"] and not observations:
+                    directory = state["directory"]
+                    packet = self.root / directory / "packet.json"
+                    self.assertTrue(packet.is_file())
+                    command = ["git", "check-ignore", "--quiet", "--", packet.relative_to(self.root).as_posix()]
+                    before = run(command, cwd=self.root, env=environment).returncode
+                    system.write_text(f"[core]\nexcludesFile = {rules.as_posix()}\n", encoding="utf-8")
+                    after = run(command, cwd=self.root, env=environment).returncode
+                    observations.append((before, after))
+                yield active
+
+        # Legacy home expansion needs the same HOME/XDG as native decisions.
+        safe_env = git_inputs.safe_git_environment
+        def config_environment():
+            return {**safe_env(), "HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}
+
+        with (mock.patch.object(subprocess, "run", side_effect=git_run),
+              mock.patch.object(subprocess, "Popen", side_effect=git_process),
+              mock.patch.object(git_inputs, "safe_git_environment", side_effect=config_environment),
+              mock.patch.object(PreparationRepository, "_lease", change_system)):
+            cli = ["git", "config", "--system", "--no-includes", "--show-origin", "--null", "--name-only", "--list"]
+            self.assertGreater(len(run(cli, cwd=self.root, env=environment, capture_output=True, check=True).stdout),
+                               262144)
+            for mode in ("native", "legacy", "legacy-comments", "legacy-literal"):
+                state["emulate"] = mode != "native"
+                state["literal"] = mode == "legacy-literal"
+                if mode in ("legacy-comments", "legacy-literal"):
+                    system.write_bytes(b"# Existing empty system scope\n")
+                var_calls.clear()
+                prefix_calls.clear()
+                exec_calls.clear()
+                code, response, _ = self.run_injected(directory=f"reviews/{mode}")
+                self.assertEqual((code, response["handoff"]["status"]), (0, "ready"), response)
+                self.assertEqual(len(response["handoff"]["review_requests"]), 2)
+                self.assertEqual(set(var_calls), variables)
+                self.assertEqual(set(prefix_calls), {state["literal"]} if mode.startswith("legacy-") else set())
+                self.assertEqual(bool(exec_calls), state["literal"])
+            locator = PreparationRepository(locator_path)
+            before = locator.read_current()
+            for mode in ("absent", "comments_only", "literal"):
+                with self.subTest(mode=mode):
+                    state.update(mode=mode, literal=mode == "literal", directory="system-reviews/" + mode)
+                    observations.clear()
+                    prefix_calls.clear()
+                    exec_calls.clear()
+                    if mode == "absent":
+                        system.unlink()
+                    else:
+                        system.write_bytes(b"# Existing empty system scope\n")
+                    code, response, _ = self.run_injected(directory=state["directory"])
+                    self.assertEqual(observations, [(0, 1)], response)
+                    self.assertEqual(code, 1, response)
+                    self.assertEqual([error["code"] for error in response["errors"]], ["handoff_ignore_required"])
+                    self.assertNotIn("review_requests", response["handoff"])
+                    self.assertTrue((self.root / state["directory"] / "packet.json").is_file())
+                    self.assertEqual(locator.read_current(), before)
+                    self.assertEqual(set(prefix_calls), {state["literal"]} if mode != "absent" else set())
+                    self.assertEqual(bool(exec_calls), state["literal"])
+
+            state["relative_helpers"] = True
+            with self.assertRaises(git_inputs.GitInputsUnavailable):
+                git_inputs._legacy_standard_system_config(self.root)
+
+        self.assertTrue(held_commands)
+        self.assertFalse(any(held_commands))
+
+    def test_preparation_accepts_valueless_conditions_only_when_git_does(self):
+        from task_governance_tool.review_handoff_git_inputs import observe_git_ignore_inputs
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        config = self.root / ".git/config"
+        base = config.read_bytes()
+        branch = "fixture-later-invalid-include"
+        branch_key = b"includeif.onbranch:fixture-later-invalid-include.path"
+        directory_key = b"includeif.gitdir:/unrelated-fixture/.path"
+
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], cwd=self.root, capture_output=True)
+
+        head = git("symbolic-ref", "HEAD")
+        self.assertEqual(head.returncode, 0, head.stderr)
+        self.assertNotEqual(head.stdout.strip(), b"refs/heads/" + branch.encode("ascii"))
+
+        def configure(suffix):
+            setting = b"    path" + suffix + b"\n"
+            config.write_bytes(base + f'\n[includeIf "onbranch:{branch}"]\n'.encode("ascii") + setting
+                               + b'\n[includeIf "gitdir:/unrelated-fixture/"]\n' + setting)
+
+        def inventory():
+            return git("config", "--null", "--includes", "--show-origin", "--get-regexp",
+                       r"^(include\.path|includeif\..*\.path)$")
+
+        for suffix, tag in ((b"", "missing"), (b" =", "empty")):
+            with self.subTest(tag=tag):
+                configure(suffix)
+                native = inventory()
+                self.assertEqual(native.returncode, 0, native.stderr)
+                delimiter = b"\n" if suffix else b""
+                for key in (branch_key, directory_key):
+                    self.assertIn(key + delimiter, native.stdout.split(b"\0"))
+                directory = "reviews/conditional-" + tag
+                name = directory + "/packet.json"
+                self.assertEqual(git("check-ignore", "--quiet", "--", name).returncode, 0)
+                code, response, _ = self.run_injected(directory=directory)
+                self.assertEqual((code, response["handoff"]["status"]), (0, "ready"), response)
+                self.assertEqual(len(response["handoff"]["review_requests"]), 2)
+                self.assertTrue((self.root / name).is_file())
+
+        owner = self.cli("task", "show", self.task_id)["task"]["ownership"]["completion_session_id"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        locator = PreparationRepository(paths.review_preparation_store(owner, self.task_id, 1))
+        prior = locator.read_current()
+
+        def refuse(directory):
+            name = directory + "/packet.json"
+            self.assertEqual(inventory().returncode, 128)
+            self.assertEqual(git("check-ignore", "--quiet", "--", name).returncode, 128)
+            code, response, _ = self.run_injected(directory=directory)
+            self.assertEqual((code, response["operation_status"], response["handoff"]["status"]),
+                             (1, "not_started", "failed"), response)
+            self.assertEqual([error["code"] for error in response["errors"]], ["handoff_ignore_required"])
+            self.assertNotIn("review_requests", response["handoff"])
+            self.assertFalse((self.root / name).exists())
+            self.assertEqual(locator.read_current(), prior)
+
+        configure(b"")
+        observed = observe_git_ignore_inputs(self.root, (self.root / "reviews/conditional-active/packet.json",))
+        self.assertTrue(observed.unchanged())
+        self.assertEqual(git("symbolic-ref", "HEAD", "refs/heads/" + branch).returncode, 0)
+        self.assertFalse(observed.unchanged())
+        refuse("reviews/conditional-active")
+        config.write_bytes(base)
+        self.assertEqual(git("symbolic-ref", "HEAD", os.fsdecode(head.stdout.strip())).returncode, 0)
+        config.write_bytes(base + b"\n[include]\n    path\n")
+        refuse("reviews/unconditional")
+
+    def test_preparation_uses_only_the_effective_exclude_file_and_rechecks_its_selection(self):
+        from contextlib import contextmanager
+        from task_governance_tool.review_handoff_git_inputs import observe_git_ignore_inputs
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        xdg = self.root / ".git/fixture-xdg"
+        fallback = xdg / "git/ignore"
+        fallback.parent.mkdir(parents=True)
+        fallback.write_bytes(b"/default-packets/\n")
+        xdg_key = "XDG_CONFIG_HOME"
+        existing_xdg = os.environ.get(xdg_key)
+        if existing_xdg is None:
+            self.addCleanup(os.environ.pop, xdg_key, None)
+        else:
+            self.addCleanup(os.environ.__setitem__, xdg_key, existing_xdg)
+        os.environ[xdg_key] = str(xdg)
+        active_name = ".git/taskgov-active.rules"
+        active = self.root / active_name
+        alternate_name = ".git/taskgov-alternate.rules"
+        (self.root / alternate_name).write_bytes(b"/unrelated-packets/\n")
+        rules = b"/excluded-packets/\n"
+        active.write_bytes(rules)
+        inactive_name = "unused<exclude"
+        configuration = self.root / ".git/config"
+        active_source = configuration.with_name("taskgov-effective.config")
+        active_source.write_text(f"[core]\nexcludesFile = {active_name}\n", encoding="ascii")
+
+        def config(*arguments):
+            subprocess.run(["git", "config", *arguments], cwd=self.root, check=True)
+
+        def select_excludes(name):
+            with configuration.open("ab") as source:
+                source.write(f"\n[core]\nexcludesFile = {name}\n".encode("ascii"))
+
+        default_output = self.root / "default-packets/review.json"
+
+        def check_default():
+            command = ["git", "check-ignore", "--quiet", "--", "default-packets/review.json"]
+            return subprocess.run(command, cwd=self.root).returncode
+
+        self.assertEqual(check_default(), 0)
+        self.assertIn(fallback, dict(observe_git_ignore_inputs(self.root, (default_output,)).inputs))
+        config("--add", "core.excludesFile", inactive_name)
+        branch = subprocess.check_output(["git", "symbolic-ref", "--short", "HEAD"], cwd=self.root).strip()
+        with configuration.open("ab") as source:
+            source.write(b'\n[includeIf "onbranch:' + branch + b'"]\npath = taskgov-effective.config\n')
+        status, prepared, _ = self.run_injected(directory="excluded-packets/original")
+        self.assertEqual(status, 0, prepared)
+        original = self.root / "excluded-packets/original/packet.json"
+        self.assertTrue(original.is_file())
+        self.assertEqual(len(prepared["handoff"]["review_requests"]), 2)
+        observed = observe_git_ignore_inputs(self.root, (original,))
+        inputs = dict(observed.inputs)
+        self.assertIn(active, inputs)
+        self.assertIn(configuration, inputs)
+        self.assertIn(active_source, inputs)
+        self.assertNotIn(self.root / inactive_name, inputs)
+        self.assertNotIn(fallback, inputs)
+        self.assertEqual(check_default(), 1)
+
+        task = self.cli("task", "show", self.task_id)["task"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        key = task["ownership"]["completion_session_id"], self.task_id, task["review_target_generation"]
+        repository = PreparationRepository(paths.review_preparation_store(*key))
+        prior = repository.read_current()
+        lease = PreparationRepository._lease
+
+        for change in ("rules", "selection"):
+            with self.subTest(change=change):
+                directory = f"excluded-packets/{change}"
+                packet = self.root / directory / "packet.json"
+                git_statuses = []
+
+                @contextmanager
+                def revoke(candidate, *args, **kwargs):
+                    with lease(candidate, *args, **kwargs) as admitted:
+                        if candidate.path == repository.path and packet.is_file() and not git_statuses:
+                            command = ["git", "check-ignore", "--quiet", "--", f"{directory}/packet.json"]
+                            git_statuses.append(subprocess.run(command, cwd=self.root).returncode)
+                            if change == "rules":
+                                active.write_bytes(b"/different-packets/\n")
+                            else:
+                                select_excludes(alternate_name)
+                            git_statuses.append(subprocess.run(command, cwd=self.root).returncode)
+                        yield admitted
+
+                with mock.patch.object(PreparationRepository, "_lease", revoke):
+                    code, result, _ = self.run_injected(directory=directory)
+                self.assertNotEqual(code, 0, result)
+                self.assertEqual(git_statuses, [0, 1], result)
+                self.assertEqual([item["code"] for item in result["errors"]], ["handoff_ignore_required"])
+                self.assertNotIn("review_requests", result["handoff"])
+                self.assertTrue(packet.is_file())
+                self.assertEqual(repository.read_current(), prior)
+                active.write_bytes(rules)
+
+        select_excludes("")
+        self.assertEqual(check_default(), 1)
+        no_excludes = dict(observe_git_ignore_inputs(self.root, (default_output,)).inputs)
+        self.assertNotIn(fallback, no_excludes)
+        self.assertNotIn(active, no_excludes)
+        self.assertNotIn(self.root / alternate_name, no_excludes)
+
+    @unittest.skipUnless(os.name == "nt", "requires a name rejected by Windows Git file access")
+    def test_preparation_uses_other_rules_when_git_skips_an_unreadable_standard_exclude(self):
+        from contextlib import contextmanager
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+
+        def select_exclude(name):
+            subprocess.run(["git", "config", "core.excludesFile", name], cwd=self.root, check=True)
+
+        def git_checks(directory):
+            return [subprocess.run(
+                ["git", "check-ignore", "--quiet", "--", f"{directory}/{name}"],
+                cwd=self.root, capture_output=True,
+            ) for name in ("", "packet.json", "review-1.json", "review-2.json")]
+
+        original = "reviews/unreadable-exclude"
+        unusable = "unused<exclude"
+        select_exclude(unusable)
+        self.assertFalse(os.access(self.root / unusable, os.R_OK))
+        native_checks = git_checks(original)
+        self.assertEqual([result.returncode for result in native_checks], [0] * 4)
+        self.assertTrue(all(result.stderr for result in native_checks))
+        completed, ready = self.prepare(self.task_id, directory=original)
+        self.assertEqual(completed.returncode, 0, ready)
+        self.assertEqual(ready["handoff"]["status"], "ready")
+        self.assertEqual(len(ready["handoff"]["review_requests"]), 2)
+        self.assertTrue((self.root / original / "packet.json").is_file())
+
+        task = self.cli("task", "show", self.task_id)["task"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        key = task["ownership"]["completion_session_id"], self.task_id, task["review_target_generation"]
+        repository = PreparationRepository(paths.review_preparation_store(*key))
+        prior = repository.read_current()
+        self.assertEqual(prior.preparation_id, ready["handoff"]["preparation"]["preparation_id"])
+
+        readable = ".git/taskgov-readable-exclude"
+        exclude = self.root / readable
+        exclude.write_bytes(b"/unrelated-directory/\n")
+        select_exclude(readable)
+        directory = "reviews/lost-exclude"
+        packet = self.root / directory / "packet.json"
+        lease = PreparationRepository._lease
+        statuses = []
+
+        @contextmanager
+        def remove_readable(candidate, *args, **kwargs):
+            with lease(candidate, *args, **kwargs) as admitted:
+                if candidate.path == repository.path and packet.is_file() and not statuses:
+                    statuses.append([result.returncode for result in git_checks(directory)])
+                    exclude.unlink()
+                    statuses.append([result.returncode for result in git_checks(directory)])
+                yield admitted
+
+        installed_scripts = self.install.skill_root / "scripts/task_governance_tool"
+        output = io.StringIO()
+        with mock.patch.object(PreparationRepository, "_lease", remove_readable), \
+             mock.patch.object(preparation, "__file__", str(installed_scripts / "review_handoff_preparation.py")), \
+             mock.patch.object(handoff_scope, "__file__", str(installed_scripts / "review_handoff_scope.py")), \
+             redirect_stdout(output):
+            code = handoff.main(["prepare", "--repo", str(self.root), "--directory", directory,
+                                 "recover", self.task_id, "--expected-binding", ready["source"]["preparation_binding"]])
+        failed = json.loads(output.getvalue())
+        self.assertEqual(failed["operation_status"], "succeeded", failed)
+        self.assertEqual(statuses, [[0] * 4, [0] * 4], failed)
+        self.assertNotEqual(code, 0, failed)
+        self.assertEqual([item["code"] for item in failed["errors"]], ["handoff_ignore_required"])
+        self.assertNotIn("review_requests", failed["handoff"])
+        self.assertTrue(packet.is_file())
+        self.assertEqual(repository.read_current(), prior)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows read sharing")
+    def test_preparation_observes_worktree_config_only_when_git_activates_it(self):
+        from task_governance_tool.physical_read_guards import _open_windows
+        from task_governance_tool.review_handoff_git_inputs import observe_git_ignore_inputs
+
+        self.own_current_target()
+        config = self.root / ".git/config.worktree"
+        config.write_text("[core]\nexcludesFile = .git/worktree.rules\n", encoding="ascii")
+        (self.root / ".git/worktree.rules").write_bytes(b"/worktree-reviews/\n")
+        unused = "reviews/inactive-worktree-config"
+        common_exclude = self.root / ".git/info/exclude"
+        common_exclude.write_bytes(common_exclude.read_bytes() + b"\n/reviews/\n")
+        handle, close = _open_windows(config, 0x80000000, 0, 0x00200000)
+        try:
+            for filename in ("", "packet.json", "review-1.json", "review-2.json"):
+                native = subprocess.run(["git", "check-ignore", "--quiet", "--", f"{unused}/{filename}"],
+                                        cwd=self.root, capture_output=True)
+                self.assertEqual((native.returncode, native.stderr), (0, b""))
+            completed, ready = self.prepare(self.task_id, directory=unused)
+            self.assertEqual(completed.returncode, 0, ready)
+            self.assertEqual(len(ready["handoff"]["review_requests"]), 2)
+            self.assertTrue((self.root / unused / "packet.json").is_file())
+            self.assertNotIn(config, dict(observe_git_ignore_inputs(self.root, (self.root / unused / "packet.json",)).inputs))
+        finally:
+            close(handle)
+
+        def enable(value):
+            subprocess.run(["git", "config", "--local", "extensions.worktreeConfig", value], cwd=self.root, check=True)
+
+        enable("true")
+        active = "worktree-reviews/active/packet.json"
+        command = ["git", "check-ignore", "--quiet", "--", active]
+        self.assertEqual(subprocess.run(command, cwd=self.root).returncode, 0)
+        observed = observe_git_ignore_inputs(self.root, (self.root / active,))
+        self.assertIn(config, dict(observed.inputs))
+        self.assertTrue(observed.unchanged())
+        enable("false")
+        self.assertEqual(subprocess.run(command, cwd=self.root).returncode, 1)
+        self.assertFalse(observed.unchanged())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows read sharing")
+    def test_preparation_binds_only_the_per_directory_rules_git_can_use(self):
+        from contextlib import contextmanager
+        from task_governance_tool.physical_read_guards import _open_windows
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import canonical_state_paths
+
+        self.own_current_target()
+        root_ignore = self.root / ".gitignore"
+        common_exclude = self.root / ".git/info/exclude"
+        common_exclude.write_bytes(common_exclude.read_bytes() + b"\n" + root_ignore.read_bytes())
+        root_ignore.write_bytes(b"# Other worktree rules\n/index-reviews/\n")
+        nested = self.root / "reviews/zone/.gitignore"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"!/probe/\n")
+
+        def git_checks(directory):
+            return [subprocess.run(
+                ["git", "check-ignore", "--verbose", "--", f"{directory}/{name}"],
+                cwd=self.root, capture_output=True,
+            ) for name in ("", "packet.json", "review-1.json", "review-2.json")]
+
+        @contextmanager
+        def obstruct(path):
+            handle, close = _open_windows(path, 0x80000000, 0, 0x00200000)
+            try:
+                yield
+            finally:
+                close(handle)
+
+        for rule, directory, warned in ((root_ignore, "reviews/open-skips", True),
+                                        (nested, "reviews/zone/probe", False)):
+            with self.subTest(rule=rule.name, pruned=not warned), obstruct(rule):
+                native = git_checks(directory)
+                self.assertEqual([result.returncode for result in native], [0] * 4)
+                self.assertTrue(all(b".git/info/exclude:" in result.stdout for result in native))
+                self.assertEqual([bool(result.stderr) for result in native], [warned] * 4)
+                completed, ready = self.prepare(self.task_id, directory=directory)
+                self.assertEqual(completed.returncode, 0, ready)
+                self.assertEqual(len(ready["handoff"]["review_requests"]), 2)
+                self.assertTrue((self.root / directory / "packet.json").is_file())
+
+        task = self.cli("task", "show", self.task_id)["task"]
+        paths = canonical_state_paths(self.install.skill_root, repo=self.root)
+        key = task["ownership"]["completion_session_id"], self.task_id, task["review_target_generation"]
+        repository = PreparationRepository(paths.review_preparation_store(*key))
+        prior = repository.read_current()
+        self.assertEqual(prior.preparation_id, ready["handoff"]["preparation"]["preparation_id"])
+        directory = "reviews/zone/withdrawal"
+        packet = self.root / directory / "packet.json"
+        lease = PreparationRepository._lease
+        statuses = []
+
+        @contextmanager
+        def withdraw(candidate, *args, **kwargs):
+            with lease(candidate, *args, **kwargs) as admitted:
+                if candidate.path == repository.path and packet.is_file() and not statuses:
+                    statuses.append([result.returncode for result in git_checks(directory)])
+                    rules = common_exclude.read_bytes()
+                    self.assertIn(b"/reviews/", rules)
+                    common_exclude.write_bytes(rules.replace(b"/reviews/", b"/other/"))
+                    statuses.append([result.returncode for result in git_checks(directory)])
+                yield admitted
+
+        installed_scripts = self.install.skill_root / "scripts/task_governance_tool"
+        output = io.StringIO()
+        with obstruct(nested), mock.patch.object(PreparationRepository, "_lease", withdraw), \
+             mock.patch.object(preparation, "__file__", str(installed_scripts / "review_handoff_preparation.py")), \
+             mock.patch.object(handoff_scope, "__file__", str(installed_scripts / "review_handoff_scope.py")), \
+             redirect_stdout(output):
+            code = handoff.main(["prepare", "--repo", str(self.root), "--directory", directory,
+                                 "recover", self.task_id, "--expected-binding", ready["source"]["preparation_binding"]])
+        failed = json.loads(output.getvalue())
+        self.assertEqual((failed["operation_status"], statuses), ("succeeded", [[0] * 4, [1] * 4]), failed)
+        self.assertNotEqual(code, 0, failed)
+        self.assertEqual([item["code"] for item in failed["errors"]], ["handoff_ignore_required"])
+        self.assertNotIn("review_requests", failed["handoff"])
+        self.assertTrue(packet.is_file())
+        self.assertEqual(repository.read_current(), prior)
+
+        subprocess.run(["git", "add", "--", ".gitignore"], cwd=self.root, check=True)
+        subprocess.run(["git", "update-index", "--skip-worktree", "--", ".gitignore"], cwd=self.root, check=True)
+        with obstruct(root_ignore):
+            fallback = "index-reviews/probe"
+            native = git_checks(fallback)
+            self.assertEqual([result.returncode for result in native], [0] * 4)
+            self.assertTrue(all(result.stdout.startswith(b".gitignore:") for result in native))
+            completed, ready = self.prepare(self.task_id, directory=fallback)
+            self.assertEqual(completed.returncode, 0, ready)
+            self.assertEqual(len(ready["handoff"]["review_requests"]), 2)
+
+    def test_packet_is_not_written_if_the_observed_index_changes(self):
+        from contextlib import contextmanager
+
+        self.own_current_target()
+        admission = preparation._packet_file_admission
+        name = "reviews/index-change/packet.json"
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"Fixture\n", cwd=self.root,
+                              capture_output=True, check=True).stdout.decode("ascii").strip()
+        observed = []
+
+        @contextmanager
+        def track(*args, **options):
+            with admission(*args, **options):
+                if options.get("check_verification"):
+                    command = ["git", "check-ignore", "--quiet", "--", name]
+                    observed.append(subprocess.run(command, cwd=self.root).returncode)
+                    subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}"],
+                                   cwd=self.root, check=True)
+                    observed.append(subprocess.run(command, cwd=self.root).returncode)
+                yield
+
+        with mock.patch.object(preparation, "_packet_file_admission", track):
+            _, result, _ = self.run_injected(directory="reviews/index-change")
+        self.assertEqual(observed, [0, 1])
+        self.assertFalse((self.root / name).exists())
+        self.assertEqual([error["code"] for error in result["errors"]], ["handoff_ignore_required"])
+        self.assertNotIn("review_requests", result["handoff"])
+
+    def test_prepare_keeps_public_ignore_errors_before_source_dispatch(self):
+        run = subprocess.run
+        for outcome, expected in (
+            (1, "handoff_ignore_required"),
+            (128, "handoff_ignore_required"),
+            (subprocess.TimeoutExpired("git", 2), "handoff_io_or_input_failed"),
+            (PermissionError(), "handoff_io_or_input_failed"),
+        ):
+            def check_ignore(args, **kwargs):
+                if "check-ignore" in args and args[-1] == "reviews/g1/review-2.json":
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return subprocess.CompletedProcess(args, outcome)
+                return run(args, **kwargs)
+
+            with self.subTest(outcome=outcome), mock.patch.object(subprocess, "run", side_effect=check_ignore):
+                code, result, capture = self.run_injected()
+                self.assertEqual((code, result["operation_status"], result["errors"][0]["code"]),
+                                 (1, "not_started", expected))
+                capture.assert_not_called()
+                self.assertFalse((self.root / "reviews/g1").exists())
 
     def test_changed_packet_readback_and_preflight_ignore_failure_do_not_dispatch(self):
         read = handoff_transport.read_bounded
@@ -2680,3 +3776,7 @@ class LegacyPacketPreparationTests(unittest.TestCase):
                 self.assertEqual(transported, packet)
                 self.assertEqual(transported["contract"]["constraints"], constraints)
                 self.assertFalse(transported["verification_evidence"]["gate"]["satisfied"])
+
+
+if __name__ == "__main__":
+    unittest.main()

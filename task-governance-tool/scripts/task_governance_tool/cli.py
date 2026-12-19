@@ -8,7 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Sequence
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ from task_governance_tool.cli_output import (
 )
 from task_governance_tool.cli_parser import CommandLineError, EXIT_TOOL_ERROR, EXIT_USAGE
 from task_governance_tool.cli_text import (
+    registration_folders_text,
     task_add_text,
     task_list_text,
     task_next_text,
@@ -87,8 +88,11 @@ from task_governance_tool.project_scope import (
     PREFLIGHT_MESSAGES,
     PROJECT_STATE_MESSAGES,
     STRUCTURAL_CODES,
+    TASK_WORK_ROOT,
     inspect_project_scope,
+    task_folder_path,
 )
+from task_governance_tool.state_paths import StatePathError, ValidatedDirectory, inspect_physical_directory
 from task_governance_tool.state_resolver import (
     consumer_error_code,
     resolve_project_state,
@@ -477,8 +481,9 @@ def cli_script_path() -> Path:
     return _CLI_SCRIPT_PATH
 
 
-def handle_setup(context: CommandContext) -> CommandResult:
+def handle_setup(context: CommandContext, *, runner_candidate=False) -> CommandResult:
     from task_governance_tool.setup import run_setup
+    from task_governance_tool.setup_feature_config import FEATURES, CANDIDATE_FEATURES
 
     service_result = run_setup(
         repo=context.repo,
@@ -500,10 +505,9 @@ def handle_setup(context: CommandContext) -> CommandResult:
             "confirm_relocation",
             None,
         ),
-        feature_selections={name: value == "on" for name in (
-            "usage_collection", "verification_runner", "effort_advisory", "viewer_reload", "review_wait",
-            "review_answer_collection", "review_answer_correction")
+        feature_selections={name: value == "on" for name in (CANDIDATE_FEATURES if runner_candidate else FEATURES)
             if (value := getattr(context.args, name, None)) is not None},
+        **({"runner_candidate": True} if runner_candidate else {}),
     )
     return CommandResult(
         ok=service_result.ok,
@@ -621,7 +625,22 @@ def registration_context_projection(entry: dict[str, Any], selected: dict[str, A
     return result
 
 
-def handle_task_add(context: CommandContext) -> CommandResult:
+def prepare_registered_folders(project: ValidatedDirectory | None, task_ids: tuple[str, ...]) -> dict:
+    """Only the committed set may use the pre-existing work root."""
+    if project is not None:
+        try:
+            from task_governance_tool.task_work_folders import prepare_task_folders
+            return prepare_task_folders(project, task_ids, read_only=False, prepare_root=False)
+        except Exception:
+            # Never disguise a successful registration as a failed write.
+            pass
+    return dict(status="incomplete", root=TASK_WORK_ROOT, root_status="not_checked",
+                error="folder_unavailable", tasks=[
+                    dict(task_id=key, path=task_folder_path(key), status="not_checked") for key in task_ids
+                ])
+
+
+def handle_task_add(context: CommandContext, *, runner_candidate=False) -> CommandResult:
     target = resolve_context_target(context)
     if context.read_only:
         return CommandResult(
@@ -648,10 +667,16 @@ def handle_task_add(context: CommandContext) -> CommandResult:
             task_inputs = decode_task_registration(raw)
         else:
             task_input = task_add_input(context.args)
+        # Retain only the identity across the writer. Recheck it before folder work.
+        try:
+            project = inspect_physical_directory(target.project.canonical_repo)
+        except StatePathError:
+            project = None
         with closing(connect_initialized(target, operation_local=True)) as connection:
             with connection:
                 if batch:
                     results = add_tasks(connection, target.project, task_inputs=task_inputs,
+                                        runner_candidate=runner_candidate,
                                         effort_profile=effort_profile, database_target=target, caller=context.caller)
                 else:
                     result = add_task(
@@ -711,13 +736,14 @@ def handle_task_add(context: CommandContext) -> CommandResult:
             data["contract_write"] = result.contract_write
     # Registration is committed and its writer is closed. Preparation failure
     # must not turn a durable registration into an apparent failed write.
+    original_entries = entries if batch else [data]
+    folders = prepare_registered_folders(project, tuple(entry["task"]["task_id"] for entry in original_entries))
     prepared = prepare_registered_task_context(context, target)
     data["context_preparation"] = {
         "status": "ready" if prepared.ok else "failed",
         "context": prepared.data if prepared.ok else None,
         "errors": prepared.errors,
     }
-    original_entries = entries if batch else [data]
     selected = prepared.data["selected"] if prepared.ok else None
     projected = [registration_context_projection(entry, selected) for entry in original_entries]
     text = "\n".join((f"Input {entry['input_index']}:\n" if batch else "") + task_add_text(
@@ -728,6 +754,8 @@ def handle_task_add(context: CommandContext) -> CommandResult:
         data["tasks"] = projected
     else:
         data = projected[0]
+    data["task_folders"] = folders
+    text += "\n" + registration_folders_text(folders)
     text += "\nContext preparation: " + ("ready\n" + prepared.text if prepared.ok else
         "failed; registration committed. Retry task context, not task add.\n" +
         "\n".join(f"{error['code']}: {error['message']}" for error in prepared.errors))
@@ -1288,9 +1316,10 @@ def handle_task_show(context: CommandContext, *, current_checkpoint: tuple[sqlit
         selected_task_read=selected_task_read, public_display=True)
 
 
-def read_task_detail(context: CommandContext, *, current_checkpoint: tuple[sqlite3.Connection, str, dict[str, Any] | None] | None = None, selected_task_read: ValidatedTaskRead | None = None, public_display: bool = False) -> CommandResult:
+def read_task_detail(context: CommandContext, *, current_checkpoint: tuple[sqlite3.Connection, str, dict[str, Any] | None] | None = None, selected_task_read: ValidatedTaskRead | None = None, public_display: bool = False, runner_selector=None, open_initial=None, runner_candidate=False) -> CommandResult:
     """Shared validated detail; internal finalization does not consume usage/display."""
     from task_governance_tool import review_answer_audit
+    from task_governance_tool.review_wait_runtime.review_wait_repository import review_read
     target = resolve_context_target(context)
     audit = bool(getattr(context.args, "audit", False))
     if public_display and audit:
@@ -1298,68 +1327,66 @@ def read_task_detail(context: CommandContext, *, current_checkpoint: tuple[sqlit
     try:
         collection_selectors = review_answer_audit.selection(context.args)
         task_id = validate_task_id(getattr(context.args, "task_id", ""))
-        runner_selection_required = False
-        try:
-            initial_manager = (
-                nullcontext(context.read_connection_override)
-                if context.read_connection_override is not None
-                else closing(connect_initialized_task_readonly(target))
-            )
-            with initial_manager as connection:
-                if selected_task_read is not None:
-                    observed_row = inspect_validated_task_read(
-                        selected_task_read, connection, target.project.project_id, task_id,
-                    )
-                    observed_read = selected_task_read
-                else:
-                    observed_row = fetch_validated_current_task_row(
-                        connection, project_id=target.project.project_id, task_id=task_id,
-                    )
-                    observed_read = (
-                        retain_validated_task_read(connection, observed_row)
-                        if observed_row is not None and connection.in_transaction else None
-                    )
-                if observed_row is None:
-                    raise TaskRepositoryError("not_found", "task was not found")
-                observed_task = row_to_internal_task(observed_row)
-                runner_selection_required = (
-                    str(observed_task.get("status", "")) != "done"
-                    and observed_task.get(
-                        "review_target_runner_basis_version", 0
-                    )
-                    == 2
+        initial = context.read_connection_override
+        if initial is None:
+            initial = (open_initial or connect_initialized_task_readonly)(target)
+        with review_read(initial) as connection:
+            if selected_task_read is not None:
+                observed_row = inspect_validated_task_read(
+                    selected_task_read, connection, target.project.project_id, task_id,
                 )
-                if not runner_selection_required:
-                    result = show_task(
-                        connection,
-                        target.project,
-                        task_id,
-                        include_current_context=not audit,
-                        caller=context.caller,
-                        validated_task_read=observed_read,
-                        checkpoint_read=((current_checkpoint[2],) if selected_task_read is not None
-                            and current_checkpoint is not None
-                            and current_checkpoint[0] is connection and connection.in_transaction
-                            and current_checkpoint[1] == task_id else None),
-                    )
-                    if public_display and audit:
-                        usage = read_task_usage(target, connection, task_id, audit=audit)
-                    collection_registration = review_answer_audit.read(connection, target.project.project_id,
-                        task_id, collection_selectors)
-        finally:
-            if context.read_connection_override is not None:
-                context.read_connection_override.close()
+                observed_read = selected_task_read
+            else:
+                observed_row = fetch_validated_current_task_row(
+                    connection, project_id=target.project.project_id, task_id=task_id,
+                )
+                observed_read = (
+                    retain_validated_task_read(connection, observed_row)
+                    if observed_row is not None and connection.in_transaction else None
+                )
+            if observed_row is None:
+                raise TaskRepositoryError("not_found", "task was not found")
+            observed_task = row_to_internal_task(observed_row)
+            if runner_candidate:
+                from .runner_procedure_edit import describe
+                procedure = describe(connection, observed_task)
+            runner_selection_required = (
+                str(observed_task.get("status", "")) != "done"
+                and observed_task.get(
+                    "review_target_runner_basis_version", 0
+                )
+                == 2
+            )
+            if not runner_selection_required:
+                result = show_task(
+                    connection,
+                    target.project,
+                    task_id,
+                    include_current_context=not audit,
+                    caller=context.caller,
+                    validated_task_read=observed_read,
+                    checkpoint_read=((current_checkpoint[2],) if selected_task_read is not None
+                        and current_checkpoint is not None
+                        and current_checkpoint[0] is connection and connection.in_transaction
+                        and current_checkpoint[1] == task_id else None),
+                )
+                if public_display and audit:
+                    usage = read_task_usage(target, connection, task_id, audit=audit)
+                collection_registration = review_answer_audit.read(connection, target.project.project_id,
+                    task_id, collection_selectors)
 
         if runner_selection_required:
-            runner_selection = select_current_verification_runner_basis(
+            runner_selection = (runner_selector or select_current_verification_runner_basis)(
                 target,
                 task=observed_task,
             )
-            with closing(connect_initialized_task_readonly(target)) as connection:
+            with review_read(connect_initialized_task_readonly(target)) as connection:
                 current_row = fetch_validated_current_task_row(
                     connection, project_id=target.project.project_id, task_id=task_id,
                 )
                 current_task = row_to_internal_task(current_row) if current_row is not None else None
+                if runner_candidate and current_task is not None:
+                    procedure = describe(connection, current_task)
                 current_read = (
                     retain_validated_task_read(connection, current_row)
                     if current_row is not None and connection.in_transaction else None
@@ -1448,11 +1475,14 @@ def read_task_detail(context: CommandContext, *, current_checkpoint: tuple[sqlit
         )
 
     data = build_task_show_data(result, audit=audit)
+    if runner_candidate:
+        data["runner_procedure"] = procedure
     if collection_selectors is not None:
         data["collection_registration"] = collection_registration
     if not public_display:
         return CommandResult(ok=True, command=context.command,
             project_id=target.project.project_id, data=data, text="", exit_code=EXIT_SUCCESS)
+    data["task_folder_path"] = task_folder_path(result.task["task_id"])
     if audit:
         data["usage"] = usage
     effort_profile = load_effort_profile(skill_root_from_script(cli_script_path()))
@@ -1484,6 +1514,7 @@ def read_task_detail(context: CommandContext, *, current_checkpoint: tuple[sqlit
             result.completion_history,
             result.completion_history_latest_summary,
             audit=audit,
+            folder_path=data["task_folder_path"],
         ),
         exit_code=EXIT_SUCCESS,
     )
@@ -1809,12 +1840,14 @@ def task_edit_input(args: argparse.Namespace) -> dict[str, Any]:
     return {field: getattr(args, field) for field in EDIT_ARGUMENT_FIELDS if hasattr(args, field)}
 
 
-def read_runner_plan_draft_stdin() -> bytes:
+def read_runner_plan_draft_stdin(*, limit: int | None = None) -> bytes:
     from task_governance_tool.verification_runner_plan_edit import (
         PLAN_BLOB_UTF8_BYTE_LIMIT,
         VerificationRunnerPlanError,
     )
 
+    if limit is None:
+        limit = PLAN_BLOB_UTF8_BYTE_LIMIT
     stream = getattr(sys.stdin, "buffer", None)
     if stream is None:
         raise VerificationRunnerPlanError(
@@ -1822,13 +1855,13 @@ def read_runner_plan_draft_stdin() -> bytes:
             message="arguments are invalid",
         )
     try:
-        payload = stream.read(PLAN_BLOB_UTF8_BYTE_LIMIT + 1)
+        payload = stream.read(limit + 1)
     except (OSError, TypeError, ValueError) as exc:
         raise VerificationRunnerPlanError(
             code="invalid_argument",
             message="arguments are invalid",
         ) from exc
-    if type(payload) is not bytes or len(payload) > PLAN_BLOB_UTF8_BYTE_LIMIT:
+    if type(payload) is not bytes or len(payload) > limit:
         raise VerificationRunnerPlanError(
             code="invalid_argument",
             message="arguments are invalid",
@@ -1865,7 +1898,22 @@ def write_task_projection(task: dict[str, Any], changed_fields: list[str]) -> di
     }
 
 
-def handle_task_edit(context: CommandContext) -> CommandResult:
+def _candidate_procedure_input(action: str | None, approval: bool) -> dict:
+    from .verification_procedure import PROCEDURE_DOCUMENT_LIMIT, decode_procedure_document
+
+    if approval and action not in (None, "replace"):
+        raise TaskValidationError("invalid_argument", "only replace can select a new procedure")
+    if not approval and action not in ("replace", "rebind"):
+        return {}
+    if action == "rebind" and sys.stdin.isatty():
+        raise TaskValidationError("invalid_argument", "rebind requires the retained reference on stdin")
+    raw = read_runner_plan_draft_stdin(limit=PROCEDURE_DOCUMENT_LIMIT)
+    if action == "rebind" and not raw.strip():
+        raise TaskValidationError("invalid_argument", "supply the task show rebind reference on stdin")
+    return {"verification_procedure": decode_procedure_document(raw)}
+
+
+def handle_task_edit(context: CommandContext, *, runner_candidate=False) -> CommandResult:
     from task_governance_tool.verification_runner_plan_edit import (
         RUNNER_PLAN_ACTIONS,
         VerificationRunnerPlanError,
@@ -1886,11 +1934,20 @@ def handle_task_edit(context: CommandContext) -> CommandResult:
     runner_plan_action = getattr(context.args, "runner_plan_action", None)
     edit_input = task_edit_input(context.args)
     try:
-        if runner_plan_action in RUNNER_PLAN_ACTIONS:
+        procedure_stdin = getattr(context.args, "verification_procedure_from_stdin", False)
+        if runner_candidate:
+            edit_input.update(_candidate_procedure_input(runner_plan_action, procedure_stdin))
+        elif procedure_stdin:
+            from task_governance_tool.verification_procedure import decode_verification_procedure_input
+
+            if runner_plan_action is not None:
+                raise TaskValidationError("invalid_argument", "a verification procedure and a Runner Plan action need separate operations")
+            edit_input["verification_procedure"] = decode_verification_procedure_input(read_runner_plan_draft_stdin())
+        if not runner_candidate and runner_plan_action in RUNNER_PLAN_ACTIONS:
             validate_runner_plan_action_options(edit_input)
         runner_plan_draft_blob = (
             read_runner_plan_draft_stdin()
-            if runner_plan_action == "replace"
+            if not runner_candidate and runner_plan_action == "replace"
             else None
         )
     except (TaskValidationError, VerificationRunnerPlanError) as exc:
@@ -1913,7 +1970,7 @@ def handle_task_edit(context: CommandContext) -> CommandResult:
                 )
             )
         )
-        if runner_plan_action is None and target.canonical_fixed is not True:
+        if not runner_candidate and runner_plan_action is None and target.canonical_fixed is not True:
             with closing(connect_initialized(
                 target,
                 operation_local=True,
@@ -1943,6 +2000,7 @@ def handle_task_edit(context: CommandContext) -> CommandResult:
                 effort_profile=effort_profile,
                 runner_selector=runner_selector,
                 caller=context.caller,
+                **({"runner_candidate": True} if runner_candidate else {}),
                 **edit_input,
             )
             result = coordinated.edit_result
@@ -2022,11 +2080,14 @@ def handle_task_edit(context: CommandContext) -> CommandResult:
     if result.contract_write is not None:
         data["contract_write"] = result.contract_write
     warnings: list[dict[str, str]] = []
+    if result.task["status"] == "in_progress" and "status" in edit_input:
+        data["task_folder_path"] = task_folder_path(result.task["task_id"])
     text = task_edit_text(
         result.task,
         result.changed_fields,
         result.event,
         result.contract_write,
+        folder_path=data.get("task_folder_path"),
     )
     if runner_plan_update is not None:
         data["runner_plan_update"] = {
@@ -2172,7 +2233,8 @@ def completion_domain_error_result(
     )
 
 
-def handle_task_complete(context: CommandContext, *, finalization_basis=None, git_validation=None) -> CommandResult:
+def handle_task_complete(context: CommandContext, *, finalization_basis=None, git_validation=None,
+                         completion_write_scope=None) -> CommandResult:
     from task_governance_tool.completion_workflow import (
         COMPLETION_BLOCKING_CODES,
         check_completion_request,
@@ -2280,6 +2342,7 @@ def handle_task_complete(context: CommandContext, *, finalization_basis=None, gi
             caller=context.caller,
             finalization_basis=finalization_basis,
             git_validation=git_validation,
+            completion_write_scope=completion_write_scope,
             runner_selector=lambda task, completion_revision: (
                 select_current_verification_runner_basis(
                     target,
@@ -2490,9 +2553,56 @@ def read_review_results_stdin():
     return decode_submission(raw)
 
 
+def _open_review_command_writer(target, task_id, before_registration_write):
+    if before_registration_write is not None:
+        before_registration_write()
+    return closing(connect_initialized(target, operation_local=True, review_task_id=task_id))
+
+
+@contextmanager
+def _review_command_effect(target, task_id, finding_ids):
+    from task_governance_tool.review_effect_scope import generation_effect, task_effect
+    from task_governance_tool.reviews import read_finding_effect_basis
+
+    if target.canonical_fixed and finding_ids:
+        def read_facts():
+            with closing(connect_initialized_readonly(target, operation_local=True, review_task_id=task_id)) as connection:
+                return tuple(read_finding_effect_basis(connection, target.project.project_id, finding_id)
+                             for finding_id in finding_ids)
+
+        observed = read_facts()
+        task_id = task_id if task_id is not None else observed[0][0]
+        if any(owner != task_id for owner, _ in observed):
+            raise ReviewEvidenceError("invalid_review_evidence", "review finding belongs to a different Task")
+        with task_effect(target, task_id) as effect:
+            if read_facts() != observed:
+                raise ReviewEvidenceError("invalid_review_evidence", "review finding owner changed")
+            for generation in sorted({generation for _, generation in observed}):
+                effect.mark(generation)
+            yield task_id
+    elif task_id is not None:
+        with generation_effect(target, task_id):
+            yield task_id
+    else:
+        yield None
+
+
+def _runner_guidance_text(guidance):
+    line = "Runner " + " · ".join(f"{key}={value}" for key, value in guidance.items() if key != "timeout")
+    if "timeout" in guidance:
+        limit = guidance["timeout"]
+        line += f"\n{limit['limit_seconds'] // 60}-minute execution limit reached"
+        for key in ("completed", "stopped", "unstarted", "cleanup"):
+            value = limit[key]
+            line += f" · {key}={value if value is not None else 'unknown'}"
+    return line
+
+
 def handle_review_command(context: CommandContext, *, submission=None, finalization_basis=None,
-                          registration_recovery=None) -> CommandResult:
+                          registration_recovery=None, before_registration_write=None,
+                          registration_write_scope=None, runner_admission=None) -> CommandResult:
     from task_governance_tool.review_answer_transport import CollectedSubmission
+    from task_governance_tool.runner_execution_choice import ExecutionValidationError
     from task_governance_tool.verification_runner_service import (
         VerificationRunnerServiceError,
         set_review_target_with_optional_runner,
@@ -2534,6 +2644,7 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
                 revision=getattr(context.args, "revision", None),
                 caller=context.caller,
                 **({"allow_runner": False} if getattr(context.args, "records_only", False) else {}),
+                **({"admission": runner_admission} if runner_admission is not None else {}),
             )
             data = {
                 "task": write_task_projection(result.task, result.changed_fields),
@@ -2542,19 +2653,39 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
                 "verification_route": result.verification_route,
                 "blocking_code": result.blocking_code,
             }
+            if runner_admission is not None and result.guidance is not None:
+                data["runner_guidance"] = result.guidance
         elif context.command == "review.result.add" and type(payload) is CollectedSubmission:
             from task_governance_tool.review_answer_registration import register
             data, collection_warnings = register(context, target, payload, finalization_basis=finalization_basis,
-                registration_recovery=registration_recovery)
+                registration_recovery=registration_recovery,
+                **({"write_scope": registration_write_scope} if registration_write_scope is not None else {}),
+                **({"before_registration_write": before_registration_write}
+                   if before_registration_write is not None else {}))
         else:
             selected_task_id = payload["task_id"] if finding_batch else getattr(context.args, "task_id", None)
             if selected_task_id is not None:
                 selected_task_id = validate_task_id(selected_task_id)
-            with closing(connect_initialized(target, operation_local=True, review_task_id=selected_task_id)) as connection:
+            worker_admission = nullcontext()
+            if context.command == "review.result.add":
+                if finalization_basis is not None:
+                    finalization_basis.require_target(target)
+                if payload.continuation is not None:
+                    from task_governance_tool.review_handoff_continuation import legacy_worker_registration
+                    worker_admission = legacy_worker_registration(context.repo, target, selected_task_id,
+                        context.caller, payload, integrated=finalization_basis is not None)
+            finding_ids = ()
+            if context.command == "review.finding.resolve":
+                finding_ids = (tuple(item["finding_id"] for item in payload["resolutions"]) if finding_batch
+                               else (getattr(context.args, "finding_id", ""),))
+            with (_review_command_effect(target, selected_task_id, finding_ids) as effect_task_id,
+                  worker_admission as worker_checked_sessions,
+                  _open_review_command_writer(target, effect_task_id, before_registration_write) as connection):
                 with connection:
                     if context.command == "review.result.add":
                         if finalization_basis is not None:
-                            finalization_basis.require_target(target)
+                            from task_governance_tool.review_resume import confirm_registration
+                            confirm_registration()
                         data = add_review_results(
                             connection,
                             target.project,
@@ -2568,6 +2699,7 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
                             continuation_identity=payload.continuation,
                             retained_receipt_ids=payload.retained_receipt_ids,
                             retained_originals=payload.retained_originals,
+                            worker_checked_sessions=worker_checked_sessions,
                         )
                     elif context.command == "review.receipt.add":
                         result = add_review_receipt(
@@ -2658,6 +2790,18 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
                             reassessment_receipt=getattr(context.args, "reassessment_receipt", None),
                         )
                         data = {"finding": result.finding, "event": result.event}
+    except (ExecutionValidationError, VerificationRunnerServiceError) as exc:
+        failure = review_failure_result(
+            context,
+            project_id=project_id,
+            code=exc.code,
+            message=exc.message,
+            exit_code=EXIT_USAGE if isinstance(exc, ExecutionValidationError) else EXIT_TOOL_ERROR,
+        )
+        if runner_admission is not None and context.command == "review.target.set" and exc.guidance is not None:
+            failure.data["runner_guidance"] = exc.guidance
+            failure = replace(failure, text=exc.message + "\n" + _runner_guidance_text(exc.guidance))
+        return failure
     except (TaskValidationError, ReviewEvidenceError) as exc:
         return review_failure_result(
             context,
@@ -2674,14 +2818,6 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
             code=exc.code,
             message=exc.message,
             exit_code=EXIT_TOOL_ERROR if exc.code == "internal_error" else EXIT_USAGE,
-        )
-    except VerificationRunnerServiceError as exc:
-        return review_failure_result(
-            context,
-            project_id=project_id,
-            code=exc.code,
-            message=exc.message,
-            exit_code=EXIT_TOOL_ERROR,
         )
     except StorageError as exc:
         return review_failure_result(
@@ -2743,6 +2879,8 @@ def handle_review_command(context: CommandContext, *, submission=None, finalizat
                     "code": exc.code, "message": exc.message,
                 }])
         text = review_text(context.command, data)
+        if "runner_guidance" in data:
+            text += "\n" + _runner_guidance_text(data["runner_guidance"])
         if context.command == "review.target.set":
             text += f"\nReview preparation: {preparation['status']}"
             if packet_text is not None:
@@ -2845,7 +2983,41 @@ def _verification_receipt_presentation(
     return text
 
 
+def _observe_receipt_runner_inputs(target):
+    from task_governance_tool.verification_runner_service import (
+        VerificationRunnerServiceError, _observe_runner_launch_inputs,
+    )
+
+    def stale():
+        return VerificationReceiptError("evidence_basis_stale", "current evidence basis must be captured again")
+
+    try:
+        observe_git, confirm_package = _observe_runner_launch_inputs(target)
+    except VerificationRunnerServiceError as exc:
+        raise stale() from exc
+
+    def finish():
+        try:
+            confirm_git = observe_git()
+        except VerificationRunnerServiceError as exc:
+            raise stale() from exc
+
+        def confirm():
+            try:
+                confirm_git()
+            except VerificationRunnerServiceError as exc:
+                raise stale() from exc
+            if not confirm_package():
+                raise stale()
+
+        return confirm
+
+    return finish
+
+
 def handle_verification_receipt_add(context: CommandContext) -> CommandResult:
+    from task_governance_tool.review_effect_scope import task_effect
+
     target = resolve_context_target(context)
     project_id = target.project.project_id
     if context.read_only:
@@ -2880,22 +3052,19 @@ def handle_verification_receipt_add(context: CommandContext) -> CommandResult:
                 )
             }
         selected_task_id = validate_task_id(getattr(context.args, "task_id", ""))
-        with closing(connect_initialized(target, operation_local=True, review_task_id=selected_task_id)) as connection:
-            with connection:
-                result = add_verification_receipt(
-                    connection,
-                    target.project,
-                    getattr(context.args, "task_id", ""),
-                    **values,
-                    database_target=target,
-                    caller=context.caller,
-                    runner_selector=lambda task: (
-                        select_current_verification_runner_basis(
-                            target,
-                            task=task,
-                        )
-                    ),
-                )
+        with closing(connect_initialized(target, operation_local=True, review_task_id=selected_task_id,
+                                         no_wait=target.canonical_fixed)) as connection:
+            result = add_verification_receipt(
+                connection,
+                target.project,
+                selected_task_id,
+                **values,
+                database_target=target,
+                caller=context.caller,
+                runner_selector=lambda task: select_current_verification_runner_basis(target, task=task),
+                runner_inputs_observer=lambda: _observe_receipt_runner_inputs(target),
+                write_scope=lambda: task_effect(target, selected_task_id),
+            )
     except (TaskValidationError, VerificationReceiptError) as exc:
         invalid_stored_receipt = (
             isinstance(exc, VerificationReceiptError)

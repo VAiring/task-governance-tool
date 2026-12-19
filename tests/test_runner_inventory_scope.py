@@ -33,6 +33,37 @@ class RunnerInventoryScopeTests(unittest.TestCase):
                 connection.execute('UPDATE verification_runner_sandbox_events SET terminal_observation_id=NULL')
                 repository._validate_runner_inventory_edges(connection, 'project')
 
+    def batch_fixture(self):
+        connection = self.fixture(terminal=True)
+        for table in ('resolutions', 'attempts', 'observations', 'sandbox_events'):
+            name = 'verification_runner_' + table
+            row = dict(connection.execute('SELECT * FROM ' + name).fetchone())
+            row['target_generation'] = 2
+            for field in row:
+                if field not in ('project_id', 'task_id', 'target_generation') and row[field] is not None:
+                    row[field] += '-second'
+            connection.execute('INSERT INTO ' + name + ' VALUES (' + ','.join('?' for _ in row) + ')',
+                               tuple(row.values()))
+        return connection
+
+    def test_batch_reads_each_selected_generation_without_merging_its_identity(self):
+        connection = self.batch_fixture()
+        keys = (('project', 'task', 1), ('project', 'task', 2))
+        selected = repository._selected_runner_rows(connection, keys[0], selected_generations=keys)
+        self.assertEqual(len(selected), 4)
+        for rows in selected:
+            self.assertEqual(sorted(row['target_generation'] for row in rows), [1, 2])
+
+    def test_batch_reverse_arms_retain_a_foreign_second_generation_endpoint(self):
+        keys = (('project', 'task', 1), ('project', 'task', 2))
+        for table in ('resolutions', 'attempts', 'observations', 'sandbox_events'):
+            for field, value in (('project_id', 'foreign'), ('task_id', 'foreign'), ('target_generation', 3)):
+                with self.subTest(table=table, field=field), closing(self.batch_fixture()) as connection:
+                    connection.execute(f'UPDATE verification_runner_{table} SET {field}=? WHERE target_generation=2',
+                                       (value,))
+                    with self.assertRaises(storage.StorageError):
+                        repository._selected_runner_rows(connection, keys[0], selected_generations=keys)
+
     def test_missing_or_conflicting_edges_never_prove_absence(self):
         mutations = (
             'DELETE FROM verification_runner_resolutions',

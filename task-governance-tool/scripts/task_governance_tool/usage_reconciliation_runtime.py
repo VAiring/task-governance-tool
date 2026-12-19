@@ -51,11 +51,12 @@ def _exists(connection, table):
     return connection.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone() is not None
 
 
-def _profile(repository, core, connection, task):
+def _profile(repository, page, connection, task):
     value = _decode(connection.execute("SELECT document,digest FROM usage_reconcile_core_inputs WHERE task_id=?", (task,)).fetchone())
     if value is None:
-        if core.execute("SELECT 1 FROM tasks WHERE project_id=? AND task_id=?", (repository.basis[0], task)).fetchone():
-            raise UsageError("usage_schema_invalid")
+        with page.selected_read() as core:
+            if core.execute("SELECT 1 FROM tasks WHERE project_id=? AND task_id=?", (repository.basis[0], task)).fetchone():
+                raise UsageError("usage_schema_invalid")
         return {"transitions": [], "periods": [], "reviews": [], "endpoints": [], "participants": []}
     return value
 
@@ -66,10 +67,9 @@ def _resolve_one(repository, page, connection):
         work = connection.execute("SELECT task_id FROM usage_reconcile_task_work ORDER BY rowid LIMIT 1").fetchone()
     if work is None:
         return None
-    core = page.read()
     task = work[0]
-    profile = _profile(repository, core, connection, task)
-    reconcile_task(repository, core, connection, task,
+    profile = _profile(repository, page, connection, task)
+    reconcile_task(repository, page.selected_read, connection, task,
                    [(value["order"], Transition(**value["value"])) for value in profile["transitions"]])
     connection.execute("INSERT OR IGNORE INTO usage_reconcile_relation_task_work VALUES (?)", (task,))
     connection.execute("DELETE FROM usage_reconcile_core_work WHERE task_id=?", (task,))
@@ -103,7 +103,7 @@ def advance_initial(repository, core_reader, *, committed_phases=()):
         current, previous = revision(core, repository.basis[0]), cursor(connection)
         if (previous is None or previous["identity"] != current.identity() or previous["through"] != current.generation
                 or not previous["complete"]):
-            return {"phase": "core", **sync_page(repository, core, connection)}
+            return {"phase": "core", **sync_page(repository, page, connection)}
         page.release([current.identity(), current.generation])
         baseline = connection.execute("SELECT complete FROM usage_reconcile_baseline WHERE singleton=1").fetchone()
         if baseline is None or not baseline[0]:
@@ -123,14 +123,13 @@ def advance_initial(repository, core_reader, *, committed_phases=()):
                 lambda: _participant_one(connection), started, committed_phases)
         work = connection.execute("SELECT task_id FROM usage_reconcile_relation_task_work ORDER BY rowid LIMIT 1").fetchone()
         if work is not None:
-            core = page.read()
-            changed = reconcile_intervals(repository, core, connection, work[0], _profile(repository, core, connection, work[0]))
+            changed = reconcile_intervals(repository, page.selected_read, connection, work[0],
+                                          _profile(repository, page, connection, work[0]))
             return {"phase": "intervals", "task_id": work[0], "changed": changed}
         if _exists(connection, "usage_reconcile_input_turn_work"):
-            core = page.read()
-            staged = stage_one(repository, core, connection)
+            staged = stage_one(repository, page.selected_read, connection)
             return _phase_page(repository, "turn_inputs", staged,
-                lambda: stage_one(repository, core, connection), started, committed_phases)
+                lambda: stage_one(repository, page.selected_read, connection), started, committed_phases)
         def execution_task(execution):
             rows = tuple(connection.execute("SELECT DISTINCT task_id FROM usage_reconcile_events WHERE execution_id=? LIMIT 2", (execution,)))
             if len(rows) != 1:

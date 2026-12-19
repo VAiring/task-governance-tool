@@ -4,7 +4,6 @@ Old Packets remain byte-for-byte unchanged. The immutable preparation owns the
 answer protocol and request digest; an inspection never upgrades an old request.
 """
 
-from contextlib import closing
 from hashlib import sha256
 import json
 
@@ -12,6 +11,7 @@ from . import review_handoff_transport as files
 from .review_handoff_scope import resolve
 from .review_preparation_repository import PreparationRepository
 from .review_wait_basis_repository import read_review_basis, read_wait_basis
+from .review_wait_runtime.review_wait_repository import review_read
 from .storage import connect_initialized_readonly, current_schema_version
 from .state_paths import path_lexically_exists
 from .task_values import validate_task_id
@@ -29,7 +29,7 @@ INSTRUCTIONS = (
 )
 
 
-def answer_request(read_command, task_id):
+def answer_request(read_command, task_id, *, material_guidance=""):
     arguments = json.dumps({"task_id": validate_task_id(task_id)}, separators=(",", ":"))
     return ("You are assigned an independent review of the complete exact target under current project authority. "
         "Allow enough output capacity in both execution and outer return for up to 100000 response bytes; token limits are not byte limits. One response per call without batching or echoing. "
@@ -41,7 +41,8 @@ def answer_request(read_command, task_id):
         "Do not retry, reconnect, change settings, call collection, or request another parent message for this step. "
         "Do not repeat it when rereading material. "
         "Run the fixed read below and follow its supplied material and verification guidance. "
-        "Follow explicit section/page/range commands until required content is complete.\n\nRead command:\n"
+        "Follow explicit section/page/range commands until required content is complete."
+        + material_guidance + "\n\nRead command:\n"
         + read_command + "\n\nFinal answer:\n" + "\n".join(INSTRUCTIONS))
 
 
@@ -53,7 +54,7 @@ def selected(repo, packet):
     if (packet["task"]["review_tier"] == 0
         or packet.get("review_session_context", {}).get("execution_id") is None):
         return False
-    with closing(connect_initialized_readonly(resolution.target, operation_local=True)) as connection:
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True)) as connection:
         if current_schema_version(connection) < 30:
             files.fail("setup_required")
     return True
@@ -64,7 +65,7 @@ def locate(repo, packet_path, packet_raw, packet):
     if packet.get("review_session_context", {}).get("execution_id") is None:
         return None
     resolution = resolve(repo, writing=False)
-    with closing(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
         if current_schema_version(connection) < 30:
             return None
         locator = read_wait_basis(connection, project_id=resolution.target.project.project_id,
@@ -87,7 +88,7 @@ def locate(repo, packet_path, packet_raw, packet):
         files.fail("review_continuation_conflict")
     if not matches or matches[0].version == 1:
         return None
-    with closing(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
         basis = read_review_basis(connection, project_id=resolution.target.project.project_id,
             task_id=packet["task"]["task_id"])
     record = matches[0]

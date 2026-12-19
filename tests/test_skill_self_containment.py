@@ -564,12 +564,18 @@ class SkillSelfContainmentTests(unittest.TestCase):
                 return payload["data"]
 
             run("setup")
-            task = run("task", "add", "--title", "Installed detail fixture")["task"]
+            added = run("task", "add", "--title", "Installed detail fixture")
+            task = added["task"]
+            path = added["task_folders"]["tasks"][0]["path"]
+            self.assertEqual(path, f"task-work/{task['task_id']}")
+            self.assertEqual(added["context_preparation"]["context"]["selected"]["task_folder_path"], path)
             before = tree_snapshot(install.project_root)
             normal = run("task", "show", task["task_id"], "--read-only")
             audit = run("task", "show", task["task_id"], "--audit", "--read-only")
             self.assertEqual(tree_snapshot(install.project_root), before)
             self.assertEqual(normal["task"], audit["task"])
+            self.assertEqual(normal["task_folder_path"], path)
+            self.assertEqual(audit["task_folder_path"], path)
             self.assertEqual(normal["contract"], audit["contract"])
             self.assertEqual(normal["latest_checkpoint"], audit["latest_checkpoint"])
             self.assertEqual(normal["verification_evidence"]["gate"], audit["verification_evidence"]["gate"])
@@ -683,6 +689,9 @@ class SkillSelfContainmentTests(unittest.TestCase):
         self.assertIsNotNone(setup_example_match)
         setup_example = json.loads(setup_example_match.group(1))
         self.assertEqual(setup_example["schema_to"], SCHEMA_VERSION)
+        self.assertEqual(setup_example["task_folders"], {
+            "status": "ready", "root": "task-work", "root_status": "created", "error": None, "tasks": [],
+        })
         self.assertIn(f"`schema_to={SCHEMA_VERSION}`", setup_section)
 
         from types import SimpleNamespace
@@ -697,7 +706,7 @@ class SkillSelfContainmentTests(unittest.TestCase):
         self.assertIn(f"`schema_to` is {usage_schema}", usage_contract)
         self.assertIn(f"exact schema 1 through {usage_schema - 1} to {usage_schema}", usage_contract)
         setup_owner = (ROOT / "docs/setup-state-specification.md").read_text(encoding="utf-8")
-        self.assertIn(f"Existing schema{usage_schema} is required", setup_owner)
+        self.assertIn(f"Existing schema {usage_schema} is required", setup_owner)
 
         doctor_example_match = re.search(
             r"A ready result has this structure:\s*```json\s*(.*?)\s*```",
@@ -2214,11 +2223,12 @@ print(json.dumps(results, ensure_ascii=False))
         self.assertNotIn("### Batch Task Registration", single)
         for field in ("--title", "--contract-scope", "--contract-acceptance",
                       "--verification", "--verification-not-required",
-                      "data.task.task_id", "context_preparation", "context.selected.task.task_id"):
+                      "data.task.task_id", "context_preparation", "context.selected.task.task_id",
+                      "data.task_folders", "folder_unavailable", "task-work/"):
             self.assertIn(field, single)
         self.assertNotIn("--from-stdin", single)
         self.assertNotIn('"common"', single)
-        for field in ("--from-stdin", '"common"', '"tasks"', "data.tasks[].input_index"):
+        for field in ("--from-stdin", '"common"', '"tasks"', "data.tasks[].input_index", "task_folders"):
             self.assertIn(field, batch)
         _, common = self.linked_output(source, batch, "task-add")
         self.assertEqual(common, single)
@@ -2278,11 +2288,11 @@ print(json.dumps(results, ensure_ascii=False))
         continuation = self.reader().read_reference(
             f"{cli}#explicit-integrated-continuation", SKILL_ROOT)
         for field in ("finalization_command", "--task-id", "--target-generation", "--check",
-                      "status=completed", "not_recorded"):
+                      "read-only", "cannot register, publish, complete or send"):
             self.assertIn(field, continuation)
-        for fragment in ("choose-the-completion-route", "continue-after-reviews",
-                         "recover-integrated-finalization"):
-            self.linked_output(cli, continuation, fragment)
+        integrated = self.reader().read_reference(f"{cli}#integrated-review-finalization", SKILL_ROOT)
+        for fragment in ("continue-after-reviews", "recover-integrated-finalization"):
+            self.linked_output(cli, integrated, fragment)
 
     def test_review_transports_share_gates_but_not_transport_subtrees(self):
         source = "references/task_workflow.md"
@@ -2343,18 +2353,21 @@ print(json.dumps(results, ensure_ascii=False))
             self.assertTrue(self.reader().read_reference(
                 "references/cli_contracts.md#review-prepare", package))
             _, choice = self.linked_output(source, loop, "choose-the-completion-route", package)
-            for operation in ("prepare-finalization", "prepare", "submit_command", "finalization_command"):
-                self.assertIn(f"`{operation}`", choice)
+            self.assertIn("`prepare`", choice)
+            _, automatic = self.linked_output(source, choice, "delegate-verification-through-completion", package)
+            self.assertIn("prepare-finalization", automatic)
+            _, manual = self.linked_output(source, choice, "manual-completion", package)
+            self.assertIn("submit_command", manual)
 
     def test_skill_entry_keeps_direct_condition_links_and_known_preapproval_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             package = copy_skill_to(Path(tmp))
             skill = (package / "SKILL.md").read_text(encoding="utf-8")
-            for fragment in ("bounded-operating-loop", "choose-the-completion-route",
+            for fragment in ("bounded-operating-loop", "delegate-verification-through-completion",
                              "continue-after-reviews", "normal-wait", "failures-stop-and-diagnosis",
                              "optional-task-preapproval", "configured-preapproval-invocation"):
                 self.linked_output("SKILL.md", skill, fragment, package)
-            for field in ("Python/package/repo/shell", "-I -S -B", "--records-only",
+            for field in ("Python/package/repo/shell", "-I -S -B", "--records-only", "task_folder_path",
                           "status=completed", "not_recorded"):
                 self.assertIn(field, skill)
             source, invocation = self.linked_output(
@@ -2370,9 +2383,9 @@ print(json.dumps(results, ensure_ascii=False))
         for source, section in (
             ('references/task_workflow.md', 'prepare-and-record-reviews'),
             ('references/task_workflow.md', 'complete-work'),
+            ('references/task_workflow.md', 'delegate-verification-through-completion'),
             ('references/review_wait.md', 'normal-wait'),
             ('references/cli_contracts.md', 'integrated-review-finalization'),
-            ('references/cli_contracts.md', 'explicit-integrated-continuation'),
         ):
             entry = self.reader().read_reference(source + '#' + section, SKILL_ROOT)
             _, linked = self.linked_output(source, entry, 'continue-after-reviews')
@@ -2391,52 +2404,73 @@ print(json.dumps(results, ensure_ascii=False))
         # Tool descriptions must lead to real shipped responsibilities; test
         # retrieval, not copies of natural-language procedure in each surface.
         targets = re.findall(r'references/[a-z_]+\.md#[a-z-]+', description)
-        self.assertEqual(set(targets), {'references/review_wait.md#normal-wait',
-                                       'references/task_workflow.md#continue-after-reviews'})
+        self.assertEqual(set(targets), {'references/review_wait.md#normal-wait'})
         for target in targets:
             self.assertTrue(self.reader().read_reference(target, SKILL_ROOT))
 
     def test_preparation_entries_route_to_choice_before_examples(self):
         source = 'references/task_workflow.md'
         choice = self.reader().read_reference(source + '#choose-the-completion-route', SKILL_ROOT)
-        for file, fragment in ((source, 'bounded-operating-loop'), (source, 'set-the-review-target'),
+        entry = self.reader().read_reference(source + '#bounded-operating-loop', SKILL_ROOT)
+        _, linked = self.linked_output(source, entry, 'choose-the-completion-route')
+        self.assertEqual(linked, choice)
+        for file, fragment in ((source, 'set-the-review-target'),
                                ('references/cli_contracts.md', 'prepare-review-handoff')):
             entry = self.reader().read_reference(file + '#' + fragment, SKILL_ROOT)
-            _, linked = self.linked_output(file, entry, 'choose-the-completion-route')
-            self.assertEqual(linked, choice)
+            self.assertIn("review_handoff.py prepare --repo", entry)
+            self.assertNotIn("review_handoff.py prepare-finalization ", entry)
         _, manual = self.linked_output(source, choice, 'manual-completion')
         normal = self.reader().read_reference(source + '#review-and-completion', SKILL_ROOT)
         self.assertNotIn('## Manual Completion', normal)
         self.assertIn('--completion-revision', manual)
 
+    def test_normal_delegated_route_retrieves_the_standard_shell_entry_and_hook(self):
+        from argparse import ArgumentParser
+        from task_governance_tool.review_handoff_preparation import add_parser
+        import shlex
+        from task_governance_tool.review_wait_runtime.project_server import ProjectReviewWaitSession
+        source = "references/task_workflow.md"
+        with tempfile.TemporaryDirectory() as tmp:
+            package = copy_skill_to(Path(tmp))
+            skill = (package / "SKILL.md").read_text(encoding="utf-8")
+            _, guide = self.linked_output("SKILL.md", skill, "delegate-verification-through-completion", package)
+            command, = re.findall(r"^python \S+/review_handoff\.py (.+)$", guide, re.MULTILINE)
+            parser = ArgumentParser()
+            add_parser(parser.add_subparsers(dest="operation"), "prepare-finalization")
+            args = parser.parse_args(shlex.split(command))
+            self.assertEqual(args.commit_message, "<change-summary>")
+            self.assertEqual((args.operation, args.source_operation, args.reviewers, args.kind),
+                             ("prepare-finalization", "target", 2, "git_snapshot"))
+            control, = (row for row in ProjectReviewWaitSession.catalogue()
+                        if row["name"] == "review_verification_entry")
+            self.assertEqual(set(control["inputSchema"]["required"]), {"event", "session_id", "turn_id", "tool_use_id"})
+            for field in ("PostToolUse", "awaiting_host_hook", "parent_may_end=true"):
+                self.assertIn(field, guide)
+            self.assertNotIn("review_wait_delegate_verification", guide)
+            self.linked_output(source, guide, "continue-after-reviews", package)
+            self.linked_output(source, guide, "recover-integrated-finalization", package)
+
     def test_completion_priority_retains_exceptions_and_bound_recovery_in_package_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             package = copy_skill_to(Path(tmp))
             skill = (package / 'SKILL.md').read_text(encoding='utf-8')
-            source, choice = self.linked_output(
-                'SKILL.md', skill, 'choose-the-completion-route', package)
-            for condition in ('prepare-finalization', 'enabled and available',
-                              'confirmed readiness', 'waiting OFF/unavailable',
-                              'reviews already ended', 'parent-managed waiting',
-                              'hooks/signing', 'Detached HEAD', 'nested project',
-                              'Missing permission remains required'):
+            source, loop = self.linked_output('SKILL.md', skill, 'bounded-operating-loop', package)
+            _, choice = self.linked_output(source, loop, 'choose-the-completion-route', package)
+            for condition in ('automatic completion by default', 'explicit manual selection',
+                              'unavailable permissions', 'eligible Plan', 'resolving retained effects'):
                 self.assertIn(condition, choice)
-            wait_source, waiting = self.linked_output(source, choice, 'normal-wait', package)
+            wait_source, waiting = self.linked_output('SKILL.md', skill, 'normal-wait', package)
             for condition in ('still need waiting', 'explicit', 'all reviewers ended',
                               'ok=true,status=waiting,parent_may_end=true'):
                 self.assertIn(condition, waiting)
             _, continuation = self.linked_output(
                 wait_source, waiting, 'continue-after-reviews', package)
-            self.assertIn('waiting was unnecessary', continuation)
             self.assertIn('finalization_command', continuation)
             self.assertIn('preserves every successful stage', continuation)
-            _, retained_choice = self.linked_output(
-                source, continuation, 'choose-the-completion-route', package)
-            self.assertEqual(retained_choice, choice)
             _, recovery = self.linked_output(
                 source, continuation, 'recover-integrated-finalization', package)
-            for condition in ('--check', 'not a normal', 'saved candidate',
-                              'Successful completion is not repeated'):
+            for condition in ('resume <task-id>', 'confirmed registration', 'published candidate',
+                              'unknown registration', 'read-only command'):
                 self.assertIn(condition, recovery)
             self.linked_output(source, choice, 'manual-completion', package)
             self.linked_output(source, choice, 'direct-review-transport', package)
@@ -2518,10 +2552,10 @@ print(json.dumps(results, ensure_ascii=False))
                           "host_mutation=not_dispatched", "does not settle prior effects",
                           "preserves every successful stage"):
             self.assertIn(condition, continuation)
-        _, choice = self.linked_output(
-            continuation_source, continuation, "choose-the-completion-route")
-        self.assertIn("waiting OFF/unavailable", choice)
-        self.assertIn("does not itself require switching an integrated intent", choice)
+        _, recovery = self.linked_output(
+            continuation_source, continuation, "recover-integrated-finalization")
+        self.assertIn("original Task and generation", recovery)
+        self.assertIn("confirmed registration", recovery)
         self.assertIn("ok=true,status=waiting,parent_may_end=true", normal)
         self.assertNotIn("review_wait_inspect(task_id)", normal)
 

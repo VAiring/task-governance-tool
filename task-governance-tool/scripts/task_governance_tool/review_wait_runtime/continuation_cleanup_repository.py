@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from task_governance_tool.state_paths import path_lexically_exists
 from .request_repository import RequestRepository, HistoricalRequestProof, request_identity_digest, creation_origin
 from .review_wait_repository import ReviewWaitRepository
-from .review_wait_direct_repository import DirectRepository, marker_exists
+from .review_wait_direct_repository import DirectRepository, marker_exists, marker_path
 
 
 @dataclass(frozen=True)
@@ -17,20 +17,27 @@ class CleanupObservation:
     worker_stop_identity: str | None = None
 
 
+def _read_bound_controller(path, parent_id, task_id, request):
+    from .managed_wait import basis_digest
+    from .review_wait_repository import RepositoryError
+    controller = ReviewWaitRepository.open_existing(path).read().controller
+    if (basis_digest(controller.binding) != request.basis_digest
+        or tuple(sorted((row.reviewer_id, row.turn_id) for row in controller.reviewers)) != request.reviewers
+        or controller.binding.parent_thread_id != parent_id or controller.binding.task_id != task_id
+        or controller.reservation.timer_id != request.automation_id
+        or controller.reservation.parent_thread_id != parent_id):
+        raise RepositoryError("review_continuation_conflict")
+    return controller
+
+
 def _read_bound_state(paths, parent_id, task_id, request):
     """Validate a direct marker against its actual immutable request identity."""
-    from .managed_wait import basis_digest
     from .review_wait_direct import binding_digest
     from .review_wait_repository import RepositoryError
     path = paths.review_wait_store(request.automation_id)
     direct = DirectRepository.for_wait(path).read()
-    controller = ReviewWaitRepository.open_existing(path).read().controller
-    if (basis_digest(controller.binding) != request.basis_digest
-        or tuple(sorted((row.reviewer_id, row.turn_id) for row in controller.reviewers)) != request.reviewers
-        or binding_digest(controller) != direct.binding_digest
-        or controller.binding.parent_thread_id != parent_id or controller.binding.task_id != task_id
-        or controller.reservation.timer_id != request.automation_id
-        or controller.reservation.parent_thread_id != parent_id
+    controller = _read_bound_controller(path, parent_id, task_id, request)
+    if (binding_digest(controller) != direct.binding_digest
         or request.parent_turn != direct.original_parent_turn
         or (direct.timer_store_digest is not None or request.creation_origin is not None)
         and request.creation_origin != creation_origin(direct.timer_store_digest, direct.timer_created_at,
@@ -60,6 +67,16 @@ def _settled_effects(controller, direct, *, owner=None):
     if direct.timer_phase not in ("paused", "deleted", "config_absent"):
         return CleanupObservation("unknown", "review_continuation_effect_unknown")
     return CleanupObservation("settled", None, direct.worker_stop_identity)
+
+
+def _repository_artifacts(path):
+    from task_governance_tool.review_handoff_transport import record_handoff_entry
+
+    # The durable writer lease precedes the first write and survives cleanup.
+    entries = tuple(path.with_name(path.name + suffix) for suffix in ("", ".lock", "-journal", "-wal", "-shm"))
+    for entry in entries:
+        record_handoff_entry(entry)
+    return any(path_lexically_exists(entry) for entry in entries)
 
 
 def observe_generation_cleanup(paths, parent_id, task_id, sequence, request, binding, *, owner=None):
@@ -120,6 +137,16 @@ def observe_cleanup(paths, parent_id, task_id, record, *, historical=None, owner
             sequence, previous = RequestRepository(path).read()
         else:
             sequence, previous = 0, None
+        return observe_retained_cleanup(paths, parent_id, task_id, record, sequence, previous,
+                                        historical=historical, owner=owner)
+    except Exception as exc:
+        return CleanupObservation("unknown", "review_continuation_conflict" if getattr(exc, "code", None) == "review_continuation_conflict"
+            else "review_continuation_effect_unknown")
+
+
+def observe_retained_cleanup(paths, parent_id, task_id, record, sequence, previous, *, historical=None, owner=None):
+    """Check cleanup of the exact attempt selected by a validated journal read."""
+    try:
         if sequence != record.expected_attempt:
             return CleanupObservation("unknown", "review_continuation_conflict")
         if previous is None:
@@ -152,6 +179,39 @@ def observe_cleanup(paths, parent_id, task_id, record, *, historical=None, owner
     except Exception as exc:
         return CleanupObservation("unknown", "review_continuation_conflict" if getattr(exc, "code", None) == "review_continuation_conflict"
             else "review_continuation_effect_unknown")
+
+
+def observe_closed_occurrence(paths, parent_id, task_id, request, *, expected_placement,
+                              require_historical_binding=None, preworker_bases=()):
+    """Prove a retained round occurrence ended with settled worker, timer and send effects."""
+    if request.phase not in ("prepared", "started", "failed", "closed") or request.automation_id is None:
+        return CleanupObservation("unknown", "review_continuation_effect_unknown")
+    try:
+        wait_path = paths.review_wait_store(request.automation_id)
+        if not marker_exists(wait_path):
+            if request.phase != "closed" or _repository_artifacts(marker_path(wait_path)):
+                return CleanupObservation("unknown", "review_continuation_worker_exit_unknown")
+            # The request writer confirmed cleanup. Without a direct record
+            # or lease, arming and worker start could not have been attempted.
+            binding = (_read_bound_controller(wait_path, parent_id, task_id, request).binding
+                       if _repository_artifacts(wait_path) else None)
+            if request.basis_digest in preworker_bases:
+                return CleanupObservation("settled", None)
+            if binding is None or require_historical_binding is None:
+                return CleanupObservation("unknown", "review_continuation_worker_exit_unknown")
+            result = CleanupObservation("settled", None)
+        else:
+            controller, direct = _read_bound_state(paths, parent_id, task_id, request)
+            binding = controller.binding
+            placement = binding.project_id, binding.project_path_hash, binding.project_binding_generation
+            if placement != expected_placement and require_historical_binding is None:
+                return CleanupObservation("unknown", "review_continuation_conflict")
+            result = _settled_effects(controller, direct)
+    except Exception:
+        return CleanupObservation("unknown", "review_continuation_effect_unknown")
+    if result.state == "settled" and require_historical_binding is not None:
+        require_historical_binding(binding)
+    return result
 
 
 def observe_latest_cleanup(paths, parent_id, task_id, sequence, request, *, owner=None):

@@ -33,6 +33,7 @@ from task_governance_tool.git_snapshot import (
     GIT_COMMAND_TIMEOUT_SECONDS,
     GitSnapshotEntry,
     GitSnapshotError,
+    GitSnapshotMismatch,
     parse_commit_tree_and_parents,
     run_git_bytes,
     run_git_stream,
@@ -115,6 +116,13 @@ def _stale() -> VerificationRunnerGitError:
         code="target_stale",
         message=TARGET_STALE_MESSAGE,
     )
+
+
+class VerificationRunnerGitUnavailable(VerificationRunnerGitError):
+    """Current Git material could not be observed; its identity is undetermined."""
+
+    def __init__(self):
+        super().__init__(code="target_stale", message=TARGET_STALE_MESSAGE)
 
 
 def _materialization_error() -> VerificationRunnerGitError:
@@ -432,17 +440,14 @@ def _commit_tree_id(repo: Path, artifact: ArtifactObservation) -> str:
         field="target",
         message=TARGET_STALE_MESSAGE,
     )
-    try:
-        tree_id, _parents = parse_commit_tree_and_parents(
-            payload,
-            code="target_stale",
-            field="target",
-            message=TARGET_STALE_MESSAGE,
-        )
-    except GitSnapshotError as exc:
-        raise _stale() from exc
+    tree_id, _parents = parse_commit_tree_and_parents(
+        payload,
+        code="target_stale",
+        field="target",
+        message=TARGET_STALE_MESSAGE,
+    )
     if len(tree_id) != _object_id_length(artifact.object_format or ""):
-        raise _stale()
+        raise VerificationRunnerGitUnavailable()
     return tree_id
 
 
@@ -483,7 +488,7 @@ def _translate_observation_error(exc: Exception) -> VerificationRunnerGitError:
         if exc.code == "artifact_manifest_path_unsafe":
             return _unsupported()
         if exc.code == "artifact_manifest_stale":
-            return _stale()
+            return _stale() if isinstance(exc.__cause__, GitSnapshotMismatch) else VerificationRunnerGitUnavailable()
     if isinstance(exc, GitSnapshotError):
         if (
             exc.code == "invalid_review_evidence"
@@ -491,26 +496,28 @@ def _translate_observation_error(exc: Exception) -> VerificationRunnerGitError:
             == "Git snapshot does not support sparse-directory index entries"
         ):
             return _unsupported()
-        return _stale()
+        return _stale() if isinstance(exc, GitSnapshotMismatch) else VerificationRunnerGitUnavailable()
     if isinstance(exc, (OSError, subprocess.SubprocessError)):
-        return _stale()
+        return VerificationRunnerGitUnavailable()
     return _target_error()
 
 
-def observe_staged_runner_target(repo: Path) -> RunnerTargetObservation:
+def observe_staged_runner_target(
+    repo: Path, *, expected: ArtifactObservation | None = None,
+) -> RunnerTargetObservation:
     """Capture one complete, stable stage-zero index target."""
 
     try:
         repo = Path(repo)
-        artifact_before = observe_staged_git_manifest(repo)
+        artifact_before = observe_staged_git_manifest(repo, expected=expected)
         entries_before, stream_before = _capture_staged_entries(repo, artifact_before)
         try:
-            artifact_after = observe_staged_git_manifest(repo)
+            artifact_after = observe_staged_git_manifest(repo, expected=artifact_before)
             entries_after, stream_after = _capture_staged_entries(
                 repo, artifact_after
             )
         except Exception as exc:
-            raise _stale() from exc
+            raise _recapture_error(exc) from exc
         if (
             artifact_before != artifact_after
             or entries_before != entries_after
@@ -539,20 +546,22 @@ def observe_staged_runner_target(repo: Path) -> RunnerTargetObservation:
 def observe_commit_runner_target(
     repo: Path,
     revision: str,
+    *,
+    expected: ArtifactObservation | None = None,
 ) -> RunnerTargetObservation:
     """Capture one complete, stable exact-commit tree target."""
 
     try:
         repo = Path(repo)
-        artifact_before = observe_git_commit_manifest(repo, revision)
+        artifact_before = observe_git_commit_manifest(repo, revision, expected=expected)
         entries_before, stream_before = _capture_commit_entries(repo, artifact_before)
         try:
-            artifact_after = observe_git_commit_manifest(repo, revision)
+            artifact_after = observe_git_commit_manifest(repo, revision, expected=artifact_before)
             entries_after, stream_after = _capture_commit_entries(
                 repo, artifact_after
             )
         except Exception as exc:
-            raise _stale() from exc
+            raise _recapture_error(exc) from exc
         if (
             artifact_before != artifact_after
             or entries_before != entries_after
@@ -578,19 +587,32 @@ def observe_commit_runner_target(
         raise translated from exc
 
 
+def _recapture_error(exc: Exception) -> VerificationRunnerGitError:
+    error = _translate_observation_error(exc)
+    if not isinstance(error, VerificationRunnerGitUnavailable) and error.code in {
+        "target_stale", "target_unsupported", "target_too_large", "object_drift",
+    }:
+        return _stale()
+    return VerificationRunnerGitUnavailable()
+
+
 def _recapture_target(
     repo: Path,
     target: RunnerTargetObservation,
 ) -> RunnerTargetObservation:
     try:
         if target.artifact.target_kind == "git_snapshot":
-            observed = observe_staged_runner_target(repo)
+            observed = observe_staged_runner_target(repo, expected=target.artifact)
         elif target.artifact.target_kind == "git_commit":
-            observed = observe_commit_runner_target(repo, target.artifact.target_value)
+            observed = observe_commit_runner_target(
+                repo, target.artifact.target_value, expected=target.artifact,
+            )
         else:
             raise _target_error()
+    except VerificationRunnerGitUnavailable:
+        raise
     except VerificationRunnerGitError as exc:
-        raise _stale() from exc
+        raise _recapture_error(exc) from exc
     if observed != target:
         raise _stale()
     return observed
@@ -622,33 +644,33 @@ def _batch_object_sizes(
             env=safe_git_environment(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise _stale() from exc
+        raise VerificationRunnerGitUnavailable() from exc
     if (
         result.returncode != 0
         or len(result.stdout) > _BATCH_OUTPUT_BYTE_LIMIT
         or not result.stdout.endswith(b"\n")
     ):
-        raise _stale()
+        raise VerificationRunnerGitUnavailable()
     records = result.stdout[:-1].split(b"\n")
     if len(records) != len(object_ids):
-        raise _stale()
+        raise VerificationRunnerGitUnavailable()
 
     sizes: list[tuple[str, int]] = []
     for expected_object_id, record in zip(object_ids, records):
         match = _BATCH_CHECK_RECORD.fullmatch(record)
         if match is None:
-            raise _stale()
+            raise VerificationRunnerGitUnavailable()
         try:
             observed_object_id = match.group("object_id").decode(
                 "ascii", errors="strict"
             )
             object_size = int(match.group("object_size"))
         except (UnicodeDecodeError, ValueError) as exc:
-            raise _stale() from exc
+            raise VerificationRunnerGitUnavailable() from exc
         if (
             observed_object_id != expected_object_id
         ):
-            raise _stale()
+            raise VerificationRunnerGitUnavailable()
         if object_size > TARGET_TOTAL_BYTE_LIMIT:
             raise _too_large()
         sizes.append((expected_object_id, object_size))
@@ -1156,7 +1178,7 @@ def materialize_runner_target(
     except VerificationRunnerGitError:
         raise
     except (ArtifactManifestError, GitSnapshotError) as exc:
-        raise _stale() from exc
+        raise _recapture_error(exc) from exc
     except (OSError, StatePathError, subprocess.SubprocessError) as exc:
         raise _materialization_error() from exc
     except Exception as exc:

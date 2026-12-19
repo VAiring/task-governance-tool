@@ -9,10 +9,11 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest import mock
 
+from tests import evidence_reader_oracle as evidence_reader
 from tests.m14_test_support import (
     _copy_current_skill as _copy_skill,
     refresh_test_manifest,
@@ -29,6 +30,7 @@ from task_governance_tool import completion_workflow
 from task_governance_tool import cli as cli_module
 from task_governance_tool import storage as storage_module
 from task_governance_tool import evidence_validation_repository as evidence_validation_repo
+from task_governance_tool.evidence_ledger import EvidenceLedgerError, EvidenceSource
 from task_governance_tool import verification_runner_repository as runner_repository
 from task_governance_tool import tasks as tasks_module
 from task_governance_tool import task_show_projection
@@ -38,6 +40,7 @@ from task_governance_tool.storage import utc_now
 from task_governance_tool.session_identity import capture_caller_identity
 from task_governance_tool.verification_runner import (
     RUNNER_POLICY_DIGEST, RUNNER_POSIX_POLICY_DIGEST,
+    runner_observation_source_projection,
 )
 
 
@@ -265,6 +268,13 @@ def _corrupt_completion_finding_digest_type(db: Path, *, task_id: str) -> None:
         connection.commit()
 
 
+def _add_runner_receipt(fixture: RunnerServiceFixture):
+    # The storage-only CLI helper has no package root. Keep the Runner's
+    # original target so the receipt writer can recheck its physical inputs.
+    with mock.patch("tests.m14_test_support.resolve_database_target", return_value=fixture.target):
+        return add_receipt(fixture.db, fixture.repo, fixture.task_id, 1)
+
+
 def _complete_with_matching_commit(
     fixture: RunnerServiceFixture,
     *,
@@ -365,6 +375,126 @@ def _show_task_through_task_local_connection(
 
 
 class M243CRunnerGateTests(unittest.TestCase):
+    def test_original_attempt_keeps_restart_cleanup_separate_from_verdict(self):
+        from uuid import uuid4
+        from task_governance_tool import delegated_runner_history as history
+        from task_governance_tool import task_ownership
+        from task_governance_tool.delegated_verification_repository import Offer, Progress
+        from task_governance_tool.project_binding_repository import read_project_binding_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = RunnerServiceFixture(Path(directory))
+            _, intent = _launch(fixture)
+            r = intent.resolution
+            key = (r.project_id, r.task_id, r.target_generation)
+            def counts():
+                tables = ("verification_runner_attempts", "verification_runner_observations", "review_receipts",
+                          "verification_receipts", "task_completion_cycles", "verification_runner_sandbox_events")
+                with closing(sqlite3.connect(fixture.db)) as db:
+                    return tuple(db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables), git(
+                        fixture.repo, "rev-parse", "HEAD").stdout
+            def read(progress):
+                with closing(storage_module.connect_initialized_readonly(fixture.target)) as db:
+                    return history.observe_original_runner(db, *key, progress=progress)
+            with closing(storage_module.connect_initialized_readonly(fixture.target)) as db:
+                owner = task_ownership.read_basis(db, project_id=r.project_id, task_id=r.task_id)
+                location = read_project_binding_state(db)
+                self.assertEqual(history.original_generations(db, *key, 10, operational_generations=(4, 14)), (1, 4))
+            basis = service.DelegatedRunnerBasis(r.project_id, r.task_id, owner.execution_id, owner.generation,
+                r.contract_revision, r.target_generation, r.target_value, r.target_base_revision, r.selected_entry_digest,
+                r.plan_raw_digest, r.runner_implementation_digest, r.runner_policy_digest)
+            offer = Offer(basis, owner.owner_session_id, location.canonical_path_hash, location.binding_generation,
+                          "reviews/old", 2, "refs/heads/work", intent.attempt.verification_runner_attempt_id, str(uuid4()))
+            def accepted(value):
+                return Progress(value).advance("claim", str(uuid4())).advance("accepted", "sha256:" + "b" * 64)
+            progress = accepted(offer)
+            candidate = replace(offer, basis=replace(basis, target_generation=key[2] + 1))
+            claimed = Progress(candidate).advance("claim", str(uuid4()))
+            with closing(storage_module.connect_initialized_readonly(fixture.target)) as db:
+                def unstarted(state):
+                    return history.observe_original_runner(db, key[0], key[1], key[2] + 1, progress=state)
+                self.assertEqual(unstarted(claimed).state, "unresolved")
+                refused = unstarted(claimed.advance("failed", "target_unavailable"))
+                self.assertEqual((refused.state, refused.reason), ("not_admitted", "target_unavailable"))
+                self.assertEqual(unstarted(accepted(candidate).advance("failed", "target_unavailable")).state,
+                                 "unresolved")
+                for reason in ("target_changed", "handoff_unavailable"):
+                    with self.subTest(reason=reason):
+                        self.assertEqual(unstarted(accepted(candidate).advance("failed", reason)).state, "unresolved")
+                        ambiguous = unstarted(claimed.advance("failed", reason))
+                        self.assertEqual((ambiguous.state, ambiguous.reason), ("unresolved", "missing_capture"))
+            before = counts()
+            self.assertEqual((read(progress).reason, read(None).reason), ("cleanup_pending", "cleanup_pending"))
+            self.assertEqual(counts(), before)
+            service._persist_cleanup_only(fixture.target, intent.attempt)
+            before = counts()
+            settled = read(progress)
+            self.assertEqual((settled.state, settled.reason, settled.attempt_id, settled.outcome),
+                ("settled", "restart_cleaned", offer.attempt_id, None))
+            self.assertEqual(settled.origin_evidence, "delegated_offer")
+            for reason in ("target_changed", "handoff_unavailable"):
+                with self.subTest(reason=reason):
+                    lost_ack = Progress(offer).advance("claim", str(uuid4())).advance("failed", reason)
+                    self.assertEqual(read(lost_ack), settled)
+            detached = read(None)
+            self.assertEqual((detached.state, detached.reason, detached.attempt_id, detached.outcome,
+                              detached.origin_evidence),
+                             ("settled", "restart_cleaned", offer.attempt_id, None, "unbound_runner_graph"))
+            with closing(sqlite3.connect(":memory:")) as migrated:
+                from task_governance_tool.schema_integrated_subject import MIGRATED_GIT_CAPTURE
+
+                migrated.row_factory = sqlite3.Row
+                with closing(storage_module.connect_initialized_readonly(fixture.target)) as reader:
+                    reader.backup(migrated)
+                migrated.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+                migrated.execute("UPDATE artifact_manifests SET integrated_subject_reference=?", (MIGRATED_GIT_CAPTURE,))
+                self.assertEqual(history.observe_original_runner(migrated, *key).reason, "original_attempt_unproven")
+                self.assertEqual(history.observe_original_runner(migrated, *key, progress=progress).state, "settled")
+            for other in (replace(offer, parent_id=str(uuid4())),
+                          replace(offer, attempt_id="tg_verification_runner_attempt_" + "c" * 16),
+                          replace(offer, commit_message="Unrelated capture")):
+                self.assertEqual(read(accepted(other)).state, "unresolved")
+            self.assertEqual(read(Progress(offer)).state, "unresolved")
+            with closing(sqlite3.connect(fixture.db)) as restored:
+                restored.row_factory = sqlite3.Row
+                restored.execute("BEGIN")
+                restored.execute("DROP TRIGGER trg_verification_runner_sandbox_events_no_update")
+                restored.execute("UPDATE verification_runner_sandbox_events SET verification_runner_attempt_id=?",
+                                 ("tg_verification_runner_attempt_" + "d" * 16,))
+                with self.assertRaises(storage_module.StorageError):
+                    history.observe_original_runner(restored, *key, progress=progress)
+                restored.rollback()
+            self.assertEqual(counts(), before)
+
+    def test_original_runner_distinguishes_non_runner_target_other_task_and_generation_gap(self):
+        from task_governance_tool import delegated_runner_history as history
+        from tests.review_answer_fixture_support import review_fixture
+
+        with review_fixture(schema_version=40) as fixture, closing(storage_module.connect_initialized_readonly(fixture.target)) as db:
+            basis = fixture.basis
+            key = (basis["project_id"], fixture.task_id, basis["target_generation"])
+            self.assertEqual(history.observe_original_runner(db, *key).reason, "non_runner_target")
+            self.assertEqual(history.original_generations(db, key[0], "another-task", 1, 8), ())
+            self.assertEqual(history.observe_original_runner(db, key[0], key[1], key[2] + 1).state, "absent")
+            with closing(sqlite3.connect(":memory:")) as isolated:
+                isolated.row_factory = sqlite3.Row
+                db.backup(isolated)
+                for table in ("artifact_manifests", "evidence_references"):
+                    with self.subTest(missing=table):
+                        isolated.execute("BEGIN")
+                        triggers = isolated.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",
+                                                    (table,)).fetchall()
+                        for trigger in triggers:
+                            isolated.execute('DROP TRIGGER "' + trigger[0].replace('"', '""') + '"')
+                        if table == "artifact_manifests":
+                            isolated.execute("DELETE FROM artifact_manifests WHERE project_id=? AND task_id=? AND target_generation=?", key)
+                        else:
+                            isolated.execute("DELETE FROM evidence_references WHERE project_id=? AND task_id=? AND target_generation=? AND source_kind='artifact_manifest'", key)
+                        self.assertIn(key[2], history.original_generations(isolated, key[0], key[1], 1, key[2]))
+                        with self.assertRaises(storage_module.StorageError):
+                            history.observe_original_runner(isolated, *key)
+                        isolated.rollback()
+
     @ordinary_current_database
     def test_target_set_route_reuses_the_closed_runner_terminal_classification(self):
         cases = (
@@ -427,12 +557,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                             json_output=True,
                         )
                     elif route == "receipt":
-                        result = add_receipt(
-                            fixture.db,
-                            fixture.repo,
-                            fixture.task_id,
-                            1,
-                        )
+                        result = _add_runner_receipt(fixture)
                     else:
                         result = _complete_with_matching_commit(
                             fixture,
@@ -968,13 +1093,17 @@ class M243CRunnerGateTests(unittest.TestCase):
                                     task_id=fixture.task_id,
                                 )
                             )
-                        self.assertTrue(
-                            selection._stored_runner_physical_basis_matches(
-                                installed_target,
-                                snapshot,
-                                completion_revision=revision,
+                        self.assertIsNone(snapshot["resolution"].runtime_digest)
+                        # A later interpreter path is not part of either
+                        # the Runner PASS or the proved no-launch basis.
+                        with mock.patch("sys.executable", str(fixture.repo / "other-python")):
+                            self.assertTrue(
+                                selection._stored_runner_physical_basis_matches(
+                                    installed_target,
+                                    snapshot,
+                                    completion_revision=revision,
+                                )
                             )
-                        )
                         checked = _complete_with_matching_commit(
                             fixture,
                             check=True,
@@ -1208,6 +1337,35 @@ class M243CRunnerGateTests(unittest.TestCase):
             selector.assert_not_called()
 
     @ordinary_current_database
+    def test_runner_evidence_requires_an_explicit_null_runtime_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+            _, intent = _launch(fixture)
+            observation = _persist_terminal(fixture, intent, branch="pass")
+            projection = runner_observation_source_projection(
+                resolution=asdict(intent.resolution), observation=asdict(observation),
+            )
+
+        def source(value):
+            return EvidenceSource(
+                source_kind="runner_observation", source_state="recorded",
+                source_id=observation.verification_runner_observation_id,
+                source_projection=value,
+                _validated_runner_eligibility_version=observation.gate_eligibility_version,
+            )
+
+        self.assertIsNone(source(projection).source_projection["runtime_digest"])
+        self.assertEqual(evidence_reader._validate_runner_observation(projection), projection)
+        missing = dict(projection)
+        del missing["runtime_digest"]
+        for altered in (missing, dict(projection, runtime_digest="sha256:" + "9" * 64)):
+            with self.subTest(missing="runtime_digest" not in altered):
+                with self.assertRaises(EvidenceLedgerError):
+                    source(altered)
+                with self.assertRaises(evidence_reader.EvidenceConsumerError):
+                    evidence_reader._validate_runner_observation(altered)
+
+    @ordinary_current_database
     def test_runner_pass_is_receiptless_and_seals_existing_runner_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
@@ -1244,12 +1402,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                     fixture.task_id,
                     json_output=True,
                 )
-                rejected_receipt = add_receipt(
-                    fixture.db,
-                    fixture.repo,
-                    fixture.task_id,
-                    1,
-                )
+                rejected_receipt = _add_runner_receipt(fixture)
                 _seed_review_receipts(fixture)
                 completed = _complete_with_matching_commit(fixture)
 
@@ -1326,7 +1479,7 @@ class M243CRunnerGateTests(unittest.TestCase):
             self.assertEqual(cycle["verification_basis_kind"], "runner_observation")
             self.assertIsNone(cycle["verification_receipt_id"])
             self.assertEqual(cycle["verification_runner_observation_id"], observation_id)
-            self.assertEqual(bundle["source_schema_version"], 37)
+            self.assertEqual(bundle["source_schema_version"], 40)
             self.assertEqual(bundle["bundle_version"], 4)
             self.assertEqual(bundle["verification_basis_kind"], "runner_observation")
             self.assertEqual(bundle["verification_runner_observation_id"], observation_id)
@@ -1372,12 +1525,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                         fixture.task_id,
                         json_output=True,
                     )
-                    receipt = add_receipt(
-                        fixture.db,
-                        fixture.repo,
-                        fixture.task_id,
-                        1,
-                    )
+                    receipt = _add_runner_receipt(fixture)
                     _seed_review_receipts(fixture)
                     completed = _complete_with_matching_commit(fixture)
 
@@ -1450,12 +1598,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                 ):
                     receipt_id = None
                     if branch == "fallback":
-                        receipt = add_receipt(
-                            fixture.db,
-                            fixture.repo,
-                            fixture.task_id,
-                            1,
-                        )
+                        receipt = _add_runner_receipt(fixture)
                         self.assertEqual(receipt.returncode, 0, receipt.stdout)
                         receipt_id = json.loads(receipt.stdout)["data"]["receipt"][
                             "verification_receipt_id"
@@ -1685,7 +1828,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                     shown = show_task(
                         fixture.db, fixture.repo, fixture.task_id, json_output=True,
                     )
-                    receipt = add_receipt(fixture.db, fixture.repo, fixture.task_id, 1)
+                    receipt = _add_runner_receipt(fixture)
                     checked = _complete_with_matching_commit(fixture, check=True)
                 self.assertEqual(shown.returncode, 0, shown.stdout)
                 self.assertEqual(
@@ -1729,12 +1872,7 @@ class M243CRunnerGateTests(unittest.TestCase):
                         fixture.task_id,
                         json_output=True,
                     )
-                    receipt = add_receipt(
-                        fixture.db,
-                        fixture.repo,
-                        fixture.task_id,
-                        1,
-                    )
+                    receipt = _add_runner_receipt(fixture)
 
                     checked = _complete_with_matching_commit(fixture, check=True)
 

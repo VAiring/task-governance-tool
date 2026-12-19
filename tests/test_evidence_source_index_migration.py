@@ -24,11 +24,11 @@ class RebuildCatalogTests(unittest.TestCase):
         from task_governance_tool import (
             schema_review_continuation, schema_review_answers, schema_criterion_link_collector,
             schema_session_slot_index, schema_own_review_indexes, schema_viewer_projection,
-            schema_runner_lookup_indexes,
+            schema_runner_lookup_indexes, schema_integrated_subject,
         )
         versions = (schema_review_continuation, schema_review_answers, schema_criterion_link_collector,
                     schema_session_slot_index, schema_own_review_indexes, schema_viewer_projection,
-                    schema_runner_lookup_indexes, predecessor, schema)
+                    schema_runner_lookup_indexes, predecessor, schema, schema_integrated_subject)
         with review_fixture(schema_version=29) as fixture, closing(storage.connect(fixture.db)) as connection:
             connection.execute("CREATE TABLE user_catalog_fixture(value TEXT UNIQUE)")
             connection.execute("CREATE INDEX user_visible_index ON user_catalog_fixture(value)")
@@ -134,7 +134,8 @@ class PublicEvidenceSourceLookupSetupTests(unittest.TestCase):
             {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000001"}))
         source = self.install.skill_root / "scripts/task_governance_tool/storage.py"
         # This fixture preserves the exact historical 36-to-37 public boundary.
-        current = source.read_text(encoding="utf-8")
+        current = source.read_text(encoding="utf-8").replace(
+            f"SCHEMA_VERSION = {storage.SCHEMA_VERSION}", "SCHEMA_VERSION = 37", 1)
         self.assertEqual(current.count("SCHEMA_VERSION = 37"), 1)
         source.write_text(current.replace("SCHEMA_VERSION = 37", "SCHEMA_VERSION = 36", 1),
             encoding="utf-8", newline="\n")

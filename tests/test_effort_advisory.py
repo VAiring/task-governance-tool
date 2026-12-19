@@ -300,7 +300,7 @@ class EffortMigrationTests(unittest.TestCase):
                 )
                 self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(SCHEMA_VERSION, 37)
+            self.assertEqual(SCHEMA_VERSION, 40)
 
 
 class EffortAdvisoryServiceTests(unittest.TestCase):

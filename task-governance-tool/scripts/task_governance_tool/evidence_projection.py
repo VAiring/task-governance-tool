@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from task_governance_tool.verification_runner import (
-    RUNNER_PLAN_VERSIONS,
     runner_accounting_valid,
+    runner_source_keys,
 )
 from task_governance_tool.evidence_ledger import (
     EvidenceLedgerError,
@@ -245,36 +245,6 @@ _VERIFICATION_BASIS_KEYS = frozenset(
         "kind",
         "runner_observation_id",
         "verification_receipt_id",
-    }
-)
-_RUNNER_OBSERVATION_KEYS = frozenset(
-    {
-        "observation_id",
-        "gate_eligibility_version",
-        "route",
-        "reason",
-        "outcome",
-        "launch_state",
-        "complete_plan",
-        "total_step_count",
-        "completed_step_count",
-        "failed_step_ordinal",
-        "started_at",
-        "finished_at",
-        "duration_ms",
-        "cpu_time_ms",
-        "peak_job_memory_bytes",
-        "total_process_count",
-        "plan_blob_object_id",
-        "plan_raw_digest",
-        "plan_id",
-        "plan_version",
-        "plan_semantic_digest",
-        "runner_implementation_version",
-        "runner_implementation_digest",
-        "runner_policy_digest",
-        "runtime_digest",
-        "sanitized_result_digest",
     }
 )
 _INDEX_PAYLOAD_KEYS = frozenset(
@@ -526,7 +496,9 @@ def _mapping(
 
 
 def _runner_observation(value: object) -> dict[str, Any]:
-    observation = _mapping(value, _RUNNER_OBSERVATION_KEYS)
+    if not isinstance(value, Mapping):
+        raise _inconsistent()
+    observation = _mapping(value, runner_source_keys(value))
     eligibility = observation.get("gate_eligibility_version")
     if type(eligibility) is not int or eligibility != 1:
         raise _inconsistent()
@@ -573,14 +545,10 @@ def _runner_observation(value: object) -> dict[str, Any]:
             peak_job_memory_bytes=observation["peak_job_memory_bytes"],
             total_process_count=observation["total_process_count"],
         )
-        or observation["plan_blob_object_id"] is not None
-        or type(observation["plan_id"]) is not str
-        or _DECLARED_IDENTIFIER.fullmatch(observation["plan_id"]) is None
-        or type(observation["plan_version"]) is not int
-        or observation["plan_version"] not in RUNNER_PLAN_VERSIONS
-        or observation["runner_implementation_version"]
-        != "taskgov-verification-runner/1"
-        or observation["runtime_digest"] is not None
+        or ("plan_id" in observation and (
+            type(observation["plan_id"]) is not str
+            or _DECLARED_IDENTIFIER.fullmatch(observation["plan_id"]) is None
+        ))
     ):
         raise _inconsistent()
     return observation
@@ -613,7 +581,7 @@ def _validate_bundle_payload(
     source_schema_version = _integer(payload["source_schema_version"])
     bundle_version = _integer(payload["bundle_version"])
     version_pair = (source_schema_version, bundle_version)
-    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4)}:
+    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4)}:
         raise _inconsistent()
     is_v2 = bundle_version in (2, 3, 4)
     _utf8(payload["project_id"])
@@ -873,9 +841,11 @@ def _validate_bundle_payload(
                 raise _inconsistent()
         elif kind == "runner_observation":
             runner = _runner_observation(payload["runner_observation"])
+            if "procedure_version" in runner and source_schema_version != 40:
+                raise _inconsistent()
             runner_id = verification_basis["runner_observation_id"]
             if (
-                source_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 21, 22}
+                source_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 21, 22}
                 or verification is not None
                 or verification_basis["verification_receipt_id"] is not None
                 or type(runner_id) is not str
@@ -926,7 +896,7 @@ def assemble_bundle_payload(
     )
     keys = (
         _PAYLOAD_V2_KEYS | {"review_continuation_basis"}
-        if version_pair in ((29, 3),(30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4)) else
+        if version_pair in ((29, 3),(30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4)) else
         _PAYLOAD_V2_KEYS
         if version_pair in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2)}
         else _PAYLOAD_KEYS
@@ -936,7 +906,7 @@ def assemble_bundle_payload(
 
 
 def _bundle_domain_and_format(payload: Mapping[str, Any]) -> tuple[bytes, int]:
-    if (payload["source_schema_version"],payload["bundle_version"]) in ((30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4)):
+    if (payload["source_schema_version"],payload["bundle_version"]) in ((30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4)):
         return BUNDLE_V4_DOMAIN,4
     if (payload["source_schema_version"], payload["bundle_version"]) == (29, 3):
         return BUNDLE_V3_DOMAIN, 3
@@ -1349,7 +1319,7 @@ def build_native_bundle_plan(
         omissions.append("historical_finding_reference_absent")
 
     bundle_version = (
-        4 if basis.source_schema_version in {30, 31, 32, 33, 34, 35, 36, 37}
+        4 if basis.source_schema_version in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}
         else 3 if getattr(basis, "review_continuation_basis", None) is not None
         else 2
     )
@@ -1526,7 +1496,7 @@ def _index_domain_and_format(source_schema_version: object) -> tuple[bytes, int]
         return INDEX_DOMAIN, 1
     if version in {20, 21, 22, 23, 24, 25, 26, 27, 28, 29}:
         return INDEX_V2_DOMAIN, 2
-    if version in {30, 31, 32, 33, 34, 35, 36, 37}:
+    if version in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         return INDEX_V3_DOMAIN, 3
     raise _inconsistent()
 
@@ -1811,7 +1781,7 @@ def _build_projection_bundle_artifact(
         ),
     }
     version_pair = (bundle.source_schema_version, bundle.bundle_version)
-    if version_pair in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4)}:
+    if version_pair in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4)}:
         payload["verification_basis"] = {
             "basis_version": 1,
             "kind": bundle.verification_basis_kind,

@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from .review_session_repository import ReviewSessionBinding, ReviewSessionTarget
+
+
+_PROVENANCE_BATCH = 16
 
 
 @dataclass(frozen=True)
@@ -64,11 +69,47 @@ def _target(receipt):
             "generation":receipt["target_generation"], "capture_version":1}
 
 
+@dataclass(frozen=True)
+class _ProvenanceRows:
+    row: object
+    source: object
+    reference: object
+    manifest: object
+    session: object
+
+
+def _provenance_rows(connection, receipt, row=None):
+    identity = (receipt["review_receipt_id"],)
+    if row is None:
+        row = connection.execute("SELECT * FROM review_receipt_provenance_v2 WHERE review_receipt_id=?", identity).fetchone()
+    source = connection.execute("SELECT * FROM review_collection_sources WHERE review_receipt_id=?", identity).fetchone()
+    if source is None:
+        raise _bad()
+    # Only locate the candidate here. Its identity, the complete canonical
+    # basis and its seal are verified together below.
+    try:
+        raw = source["basis_json"]
+        if type(raw) is not str or len(raw) > 32768:
+            raise ValueError
+        manifest_id = json.loads(raw)["execution_basis"]["artifact_manifest_id"]
+        if type(manifest_id) is not str:
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise _bad() from exc
+    reference = connection.execute("SELECT * FROM evidence_references WHERE source_kind='review_receipt' AND source_id=?", identity).fetchone()
+    manifest = connection.execute("SELECT * FROM artifact_manifests WHERE artifact_manifest_id=?", (manifest_id,)).fetchone()
+    session = connection.execute("SELECT * FROM review_receipt_sessions WHERE review_receipt_id=?", identity).fetchone()
+    return _ProvenanceRows(row, source, reference, manifest, session)
+
+
 def validate_provenance_relation(connection, receipt, *, row=None):
+    return _validate_provenance_rows(receipt, _provenance_rows(connection, receipt, row))
+
+
+def _validate_provenance_rows(receipt, rows):
     from .review_answer_provenance import validate_provenance_v2
     from .review_answer import AnswerError
-    if row is None:
-        row = connection.execute("SELECT * FROM review_receipt_provenance_v2 WHERE review_receipt_id=?", (receipt["review_receipt_id"],)).fetchone()
+    row, source = rows.row, rows.source
     if row is None or receipt["receipt_kind"] != "independent" or receipt["review_provenance_basis_version"] != 2 or row["review_provenance_id"] != receipt["review_provenance_id"]:
         raise _bad()
     try:
@@ -84,14 +125,18 @@ def validate_provenance_relation(connection, receipt, *, row=None):
     payload = value["answer_attestation"]["payload"]
     if value["digest"] != row["digest"] or payload["verdict"] != receipt["verdict"] or payload["summary"].strip() != receipt["summary"]:
         raise _bad()
-    source = connection.execute("SELECT * FROM review_collection_sources WHERE review_receipt_id=?", (receipt["review_receipt_id"],)).fetchone()
     from .review_provenance import DIGEST_PATTERN
     observed = value["host_observation"]
     original = value["answer_attestation"]["original"]
     if source is None or type(source["submission_digest"]) is not str or not DIGEST_PATTERN.fullmatch(source["submission_digest"]) or any(type(source[key]) is not type(observed[key]) or source[key] != observed[key] for key in ("preparation_id","slot","attempt","reviewer_session_id","turn_id","message_id","basis_digest")) or source["original_digest"] != original["digest"] or source["payload_digest"] != original["payload_digest"]:
         raise _bad()
-    from .review_answer_values import validate_basis, basis_digest
-    basis=validate_basis(_decode(source["basis_json"],32768))
+    from .review_answer_values import WORKER_ADAPTER, validate_basis, basis_digest
+    try:
+        basis = validate_basis(_decode(source["basis_json"], 32768))
+    except AnswerError as exc:
+        raise _bad() from exc
+    if observed["binding_source"]["adapter"] == WORKER_ADAPTER and (basis["continuation"] is not None or basis["route"] != "integrated"):
+        raise _bad()
     if (basis_digest(basis)!=source["basis_digest"] or basis["preparation_id"]!=source["preparation_id"]
         or basis["version"]!=observed["binding_source"]["version"]
         or any(basis[key]!=value["answer_attestation"][key] for key in ("protocol","attestation","request_digest"))):
@@ -101,13 +146,13 @@ def validate_provenance_relation(connection, receipt, *, row=None):
         or execution["parent_session_id"]!=observed["parent_session_id"]
         or any(execution["target_"+key]!=receipt["target_"+key] for key in ("kind","value","base_revision","generation"))):
         raise _bad()
-    reference=connection.execute("SELECT * FROM evidence_references WHERE source_kind='review_receipt' AND source_id=?",(receipt["review_receipt_id"],)).fetchone()
+    reference = rows.reference
     if reference is not None and any(execution[key]!=reference[key] for key in ("contract_revision","authority_snapshot_id","acceptance_criterion_id","verification_criterion_id")):
         raise _bad()
-    manifest=connection.execute("SELECT * FROM artifact_manifests WHERE artifact_manifest_id=?",(execution["artifact_manifest_id"],)).fetchone()
-    if manifest is None or any(manifest[key]!=execution[key] for key in ("project_id","task_id","authority_snapshot_id","acceptance_criterion_id","verification_criterion_id","target_kind","target_value","target_base_revision","target_generation")):
+    manifest = rows.manifest
+    if manifest is None or any(manifest[key]!=execution[key] for key in ("artifact_manifest_id","project_id","task_id","authority_snapshot_id","acceptance_criterion_id","verification_criterion_id","target_kind","target_value","target_base_revision","target_generation")):
         raise _bad()
-    session=connection.execute("SELECT * FROM review_receipt_sessions WHERE review_receipt_id=?",(receipt["review_receipt_id"],)).fetchone()
+    session = rows.session
     if session is not None and (session["session_id"]!=observed["reviewer_session_id"] or session["execution_id"]!=execution["execution_id"] or session["binding_source"]!="handoff" or "sha256:"+session["original_result_digest"]!=source["original_digest"]):
         raise _bad()
     return value
@@ -145,14 +190,47 @@ def _collected_usage_endpoints(connection, rows, reviews):
         receipt_id = row["review_receipt_id"]
         provenance = validate_provenance_relation(connection, row)
         target, binding = validated.get(receipt_id, (None, None))
-        host = provenance["host_observation"]
-        original = provenance["answer_attestation"]["original"]["digest"]
-        if (binding is None or binding.binding_source != "handoff"
-                or binding.session_id != host["reviewer_session_id"]
-                or "sha256:" + binding.original_result_digest != original):
-            raise _bad()
-        result.append(CollectedReviewEndpoint(receipt_id, host["turn_id"], target, binding))
+        result.append(_usage_endpoint(receipt_id, provenance, target, binding))
     return tuple(result)
+
+
+def _usage_endpoint(receipt_id, provenance, target, binding):
+    host = provenance["host_observation"]
+    original = provenance["answer_attestation"]["original"]["digest"]
+    if (binding is None or binding.binding_source != "handoff"
+            or binding.session_id != host["reviewer_session_id"]
+            or "sha256:" + binding.original_result_digest != original):
+        raise _bad()
+    return CollectedReviewEndpoint(receipt_id, host["turn_id"], target, binding)
+
+
+def read_reconciliation_reviews(page, core_basis, project_id, task_ids):
+    """Read bounded native batches. Validate detached answer bytes outside the Core lock."""
+    ids = [row[0] for row in page.read().execute(
+        "SELECT review_receipt_id FROM review_receipts WHERE project_id=? "
+        "AND task_id IN (SELECT value FROM json_each(?)) ORDER BY review_receipt_id",
+        (project_id, json.dumps(sorted(task_ids))))]
+    reviews, endpoints = [], []
+    if not ids:
+        page.release(core_basis)
+    for offset in range(0, len(ids), _PROVENANCE_BATCH):
+        batch = ids[offset:offset + _PROVENANCE_BATCH]
+        core = page.read()
+        bindings = _read_usage_reviews(core, set(batch))
+        rows = core.execute(
+            "SELECT * FROM review_receipts WHERE review_provenance_basis_version=2 "
+            "AND review_receipt_id IN (SELECT value FROM json_each(?)) ORDER BY review_receipt_id",
+            (json.dumps(batch),)).fetchall()
+        captured = [(row, _provenance_rows(core, row)) for row in rows]
+        page.release(core_basis)
+        reviews.extend(bindings)
+        by_receipt = {identity: (target, binding) for identity, target, binding in bindings}
+        for receipt, native in captured:
+            identity = receipt["review_receipt_id"]
+            provenance = _validate_provenance_rows(receipt, native)
+            target, binding = by_receipt.get(identity, (None, None))
+            endpoints.append(_usage_endpoint(identity, provenance, target, binding))
+    return _UsageReviewInputs(tuple(reviews), tuple(endpoints))
 
 
 def _read_usage_review_inputs(connection, *, project_id, task_ids=None):
@@ -403,8 +481,6 @@ def record_dispatch_locked(connection, *, preparation_id, submission_digest, pro
     _require_evidence_writer(connection)
     if type(entries) is not list or not 1 <= len(entries) <= 8 or any(type(e) is not dict or type(e.get("slot")) is not int or not 1 <= e["slot"] <= 8 for e in entries) or [e["slot"] for e in entries] != sorted({e["slot"] for e in entries}):
         raise _bad()
-    if any(set(entry) != DISPATCH_ENTRY_KEYS or entry["submission_digest"] != submission_digest or entry["project_id"] != project_id or entry["task_id"] != task_id for entry in entries):
-        raise _bad()
     raw = _canonical(entries,32768)
     existing = connection.execute("SELECT * FROM review_collection_dispatches WHERE preparation_id=? AND submission_digest=?", (preparation_id,submission_digest)).fetchone()
     if existing is not None:
@@ -413,20 +489,23 @@ def record_dispatch_locked(connection, *, preparation_id, submission_digest, pro
         if read_registration(connection,project_id=project_id,task_id=task_id,preparation_id=preparation_id,submission_digest=submission_digest)["status"] != "recorded":
             raise _bad()
         return
-    _validate_dispatch_entries(connection,entries)
+    _validate_dispatch_entries(connection, entries, project_id=project_id, task_id=task_id,
+                               submission_digest=submission_digest)
     connection.execute("INSERT INTO review_collection_dispatches VALUES (?,?,?,?,?)", (preparation_id,submission_digest,project_id,task_id,raw))
     for entry in entries:
         connection.execute("INSERT INTO review_collection_dispatch_entries VALUES (?,?,?,?,?)",(preparation_id,submission_digest,entry["slot"],entry["receipt_id"],_canonical(entry,32768)))
 
 
-def _validate_dispatch_entries(connection, entries, *, collected=None):
+def _validate_dispatch_entries(connection, entries, *, project_id, task_id, submission_digest, collected=None):
     from .review_continuation import identifier
     from .review_provenance import DIGEST_PATTERN
     for entry in entries:
         if (type(entry) is not dict or set(entry) != DISPATCH_ENTRY_KEYS or type(entry["slot"]) is not int or not 1<=entry["slot"]<=8
             or type(entry["contract_revision"]) is not int or entry["contract_revision"]<0
             or not identifier(entry["receipt_id"],"tg_review_receipt_")
+            or entry["project_id"] != project_id or entry["task_id"] != task_id
             or type(entry["submission_digest"]) is not str or not DIGEST_PATTERN.fullmatch(entry["submission_digest"])
+            or entry["submission_digest"] != submission_digest
             or type(entry["original_digest"]) is not str or not DIGEST_PATTERN.fullmatch(entry["original_digest"])
             or entry["source_preparation_id"] is not None and not identifier(entry["source_preparation_id"],"tg_review_preparation_")
             or entry["source_continuation_id"] is not None and not identifier(entry["source_continuation_id"],"tg_review_continuation_")
@@ -458,6 +537,228 @@ def _validate_dispatch_entries(connection, entries, *, collected=None):
             raise _bad()
 
 
+def task_dispatch_entries(connection, task_id):
+    """Find registration details by their own Task identity, including orphan entries."""
+    return connection.execute("""
+        SELECT preparation_id, submission_digest, slot, review_receipt_id, entry_json
+        FROM review_collection_dispatch_entries
+        WHERE json_extract(entry_json,'$.task_id')=?
+        ORDER BY preparation_id, submission_digest, slot""", (task_id,))
+
+
+def task_collection_sources(connection, task_id):
+    """Find answer sources independently of headers, dispatch entries and Receipts."""
+    return connection.execute("""
+        SELECT preparation_id, submission_digest, review_receipt_id, basis_json
+        FROM review_collection_sources
+        WHERE json_extract(basis_json,'$.execution_basis.task_id')=?
+        ORDER BY preparation_id, submission_digest, review_receipt_id""", (task_id,))
+
+
+@dataclass(frozen=True)
+class HistoricalRegistrationInventory:
+    connection: object
+    task_id: str
+    first_generation: int
+    last_generation: int
+    candidates: MappingProxyType
+    continuations: MappingProxyType
+    problem: str | None = None
+
+    @property
+    def generations(self):
+        return tuple(self.candidates)
+
+    def select(self, connection, task_id, generation):
+        if (connection is not self.connection or task_id != self.task_id
+                or not self.first_generation <= generation <= self.last_generation):
+            raise _bad()
+        return self.candidates.get(generation, ((), ()))
+
+
+def _preserve_read_contention(error):
+    # Keep the ordinary history and audit projections outside explicit recovery.
+    from .review_wait_runtime.review_wait_repository import preserve_resume_contention
+    preserve_resume_contention(error)
+
+
+def historical_registration_candidates(connection, task_id, first_generation, last_generation):
+    """Select independent native entry points within one Task's requested history."""
+    from .review_continuation_repository import historical_continuation_rows
+
+    parameters = dict(task=task_id, first=first_generation, last=last_generation)
+    receipt_rows = connection.execute("""
+        SELECT target_generation, review_receipt_id FROM review_receipts
+        WHERE task_id=:task AND target_generation BETWEEN :first AND :last
+        UNION
+        SELECT target_generation, source_id FROM evidence_references
+        WHERE task_id=:task AND source_kind='review_receipt'
+          AND target_generation BETWEEN :first AND :last""", parameters)
+    receipts = {}
+    for generation, receipt in receipt_rows:
+        receipts.setdefault(generation, set()).add(receipt)
+    dispatches = {}
+    continuations = {}
+    problem = None
+    try:
+        for generation, preparation_id, submission_digest in _historical_dispatch_rows(connection, parameters):
+            if type(generation) is not int or generation < 1:
+                problem = "mismatch"
+            elif first_generation <= generation <= last_generation:
+                dispatches.setdefault(generation, set()).add((preparation_id, submission_digest))
+    except sqlite3.Error as error:
+        _preserve_read_contention(error)
+        if problem is None:
+            problem = "unavailable"
+    try:
+        continuations = historical_continuation_rows(connection, task_id, first_generation, last_generation)
+    except sqlite3.Error as error:
+        _preserve_read_contention(error)
+        if problem is None:
+            problem = "unavailable"
+    candidates = {generation: (tuple(sorted(receipts.get(generation, ()))), tuple(sorted(dispatches.get(generation, ()))))
+                  for generation in sorted(continuations.keys() | receipts.keys() | dispatches.keys())}
+    return HistoricalRegistrationInventory(connection, task_id, first_generation, last_generation,
+                                           MappingProxyType(candidates), MappingProxyType(continuations), problem)
+
+
+def _historical_dispatch_rows(connection, parameters):
+    return connection.execute("""
+        SELECT json_extract(inventory_json,'$[0].target.generation') AS generation,
+               preparation_id, submission_digest
+        FROM review_collection_dispatches WHERE task_id=:task
+        UNION
+        SELECT json_extract(entry_json,'$.target.generation'), preparation_id, submission_digest
+        FROM review_collection_dispatch_entries WHERE json_extract(entry_json,'$.task_id')=:task
+        UNION
+        SELECT json_extract(basis_json,'$.execution_basis.target_generation'), preparation_id, submission_digest
+        FROM review_collection_sources WHERE json_extract(basis_json,'$.execution_basis.task_id')=:task
+        UNION
+        SELECT receipt.target_generation, entry.preparation_id, entry.submission_digest
+        FROM review_receipts AS receipt JOIN review_collection_dispatch_entries AS entry
+             ON entry.review_receipt_id=receipt.review_receipt_id
+        WHERE receipt.task_id=:task AND receipt.target_generation BETWEEN :first AND :last
+        UNION
+        SELECT receipt.target_generation, source.preparation_id, source.submission_digest
+        FROM review_receipts AS receipt JOIN review_collection_sources AS source
+             ON source.review_receipt_id=receipt.review_receipt_id
+        WHERE receipt.task_id=:task AND receipt.target_generation BETWEEN :first AND :last""", parameters)
+
+
+@dataclass(frozen=True)
+class HistoricalRegistrationReceipt:
+    generation: int
+    target: tuple[str, str, str]
+    verdict: str
+    storage_order: int
+    binding: ReviewSessionBinding | None
+    host: dict | None
+    collection_basis: dict | None
+    reviewer_key: str
+    kind: str
+    user_approved: bool
+
+    def approves_legacy_original(self, reviewer, identity):
+        binding = self.binding
+        return (self.host is None and self.kind == "self_review_fallback" and self.verdict == "pass"
+                and self.user_approved and self.reviewer_key == reviewer and binding is not None
+                and binding.binding_source == "handoff"
+                and (binding.session_id, binding.original_result_digest) == identity)
+
+
+def historical_registration_receipts(connection, project_id, task_id, receipt_ids):
+    """Return validated verdict, approval, session binding and collected host identity."""
+    from .review_material_repository import review_materials
+    from .storage import COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE as batch_size
+    receipts = {}
+    with review_materials(connection, project_id=project_id, task_id=task_id) as materials:
+        for offset in range(0, len(receipt_ids), batch_size):
+            receipts.update(_historical_receipt_chunk(connection, project_id, task_id,
+                receipt_ids[offset:offset + batch_size], materials))
+    return receipts
+
+
+def observe_historical_registration_receipts(connection, project_id, task_id, receipt_ids):
+    """Keep individually verified receipts when one candidate is inconsistent."""
+    from .review_material_repository import review_materials
+    from .storage import COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE as batch_size, StorageError
+
+    receipts = {}
+    problem = None
+    with review_materials(connection, project_id=project_id, task_id=task_id) as materials:
+        chunks = [receipt_ids[offset:offset + batch_size] for offset in range(0, len(receipt_ids), batch_size)]
+        while chunks:
+            chunk = chunks.pop()
+            try:
+                receipts.update(_historical_receipt_chunk(connection, project_id, task_id, chunk, materials))
+                continue
+            except StorageError as error:
+                _preserve_read_contention(error)
+                if error.code != "evidence_ledger_inconsistent" or isinstance(error.__cause__, sqlite3.Error):
+                    if problem is None:
+                        problem = "unavailable"
+                    continue
+            except json.JSONDecodeError:
+                pass
+            except sqlite3.Error as error:
+                _preserve_read_contention(error)
+                if problem is None:
+                    problem = "unavailable"
+                continue
+            if len(chunk) == 1:
+                problem = "mismatch"
+            else:
+                midpoint = len(chunk) // 2
+                chunks.extend((chunk[:midpoint], chunk[midpoint:]))
+    return receipts, problem
+
+
+def _historical_receipt_chunk(connection, project_id, task_id, receipt_ids, materials):
+    from .evidence_validation_repository import validate_selected_task_receipt_evidence
+    from .review_session_repository import read_bindings
+
+    selected = set(receipt_ids)
+    origins = validate_selected_task_receipt_evidence(connection, project_id=project_id, task_id=task_id,
+        review_receipt_ids=selected, review_finding_ids=set(), verification_receipt_ids=set(), _materials=materials)
+    bindings = read_bindings(connection, receipt_ids=selected)
+    rows = connection.execute("""
+        SELECT receipt.review_receipt_id, receipt.target_generation, receipt.target_kind, receipt.target_value,
+               receipt.target_base_revision, receipt.verdict, receipt.rowid AS storage_order,
+               receipt.review_provenance_basis_version, source.basis_json,
+               receipt.reviewer_key, receipt.receipt_kind, receipt.user_approved
+        FROM review_receipts AS receipt
+        LEFT JOIN review_collection_sources AS source USING (review_receipt_id)
+        WHERE receipt.review_receipt_id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(receipt_ids),))
+    receipts = {row["review_receipt_id"]: HistoricalRegistrationReceipt(
+        row["target_generation"], (row["target_kind"], row["target_value"], row["target_base_revision"]),
+        row["verdict"], row["storage_order"], bindings.get(row["review_receipt_id"]),
+        origins[row["review_receipt_id"]]["host_observation"] if row["review_provenance_basis_version"] == 2 else None,
+        _decode(row["basis_json"], 32768) if row["basis_json"] is not None else None,
+        row["reviewer_key"], row["receipt_kind"], row["user_approved"] == 1) for row in rows}
+    if (receipts.keys() != selected or not bindings.keys() <= selected
+            or any(receipt.host is not None and receipt.binding is None for receipt in receipts.values())):
+        raise _bad()
+    return receipts
+
+
+def replacement_has_old_dispatch(connection, preparation_id, audit):
+    """The old submission and explicitly rejected source identities must stay absent."""
+    for source in audit["sources"]:
+        digest = source["registration"]["submission_digest"]
+        if digest is not None and connection.execute("""
+            SELECT 1 FROM review_collection_dispatches WHERE preparation_id=? AND submission_digest=?
+            UNION ALL SELECT 1 FROM review_collection_dispatch_entries WHERE preparation_id=? AND submission_digest=?
+            UNION ALL SELECT 1 FROM review_collection_sources WHERE preparation_id=? AND submission_digest=? LIMIT 1""",
+                (preparation_id, digest) * 3).fetchone() is not None:
+            return True
+        if source["rejection"] is not None and connection.execute("""
+            SELECT 1 FROM review_collection_sources WHERE reviewer_session_id=? AND turn_id=? AND message_id=?""",
+                tuple(source[key] for key in ("reviewer_session_id", "turn_id", "message_id"))).fetchone() is not None:
+            return True
+    return False
+
+
 def read_registration(connection, *, project_id, task_id, preparation_id, submission_digest):
     return _read_registration(connection, project_id=project_id, task_id=task_id,
         preparation_id=preparation_id, submission_digest=submission_digest)
@@ -469,7 +770,8 @@ def _read_registration(connection, *, project_id, task_id, preparation_id, submi
     try:
         row = connection.execute("SELECT * FROM review_collection_dispatches WHERE preparation_id=? AND submission_digest=?", (preparation_id,submission_digest)).fetchone()
         native_entries=connection.execute("SELECT * FROM review_collection_dispatch_entries WHERE preparation_id=? AND submission_digest=? ORDER BY slot LIMIT 9",(preparation_id,submission_digest)).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        _preserve_read_contention(error)
         result.update(status="unknown",reason="inventory_unavailable")
         return result
     if row is None:
@@ -493,11 +795,14 @@ def _read_registration(connection, *, project_id, task_id, preparation_id, submi
         if collected_ids!=native_sources:
             result.update(status="conflict",reason="partial_inventory")
             return result
-        _validate_dispatch_entries(connection,entries,collected=collected)
-    except sqlite3.Error:
+        _validate_dispatch_entries(connection, entries, project_id=project_id, task_id=task_id,
+                                   submission_digest=submission_digest, collected=collected)
+    except sqlite3.Error as error:
+        _preserve_read_contention(error)
         result.update(status="unknown",reason="inventory_unavailable")
         return result
-    except Exception:
+    except Exception as error:
+        _preserve_read_contention(error)
         result.update(status="conflict",reason="source_mismatch")
         return result
     try:
@@ -505,7 +810,8 @@ def _read_registration(connection, *, project_id, task_id, preparation_id, submi
         current = task is not None and all(entry["contract_revision"] == task["current_contract_revision"] and entry["target"] == {"kind":task["review_target_kind"],"value":task["review_target_value"],"base_revision":task["review_target_base_revision"],"generation":task["review_target_generation"],"capture_version":task["review_target_capture_version"]} for entry in entries)
         if current:
             current=_current_effect_basis(connection,task,entries)
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        _preserve_read_contention(error)
         result.update(status="unknown",reason="inventory_unavailable")
         return result
     result.update(status="recorded",current_basis=current,entries=entries)

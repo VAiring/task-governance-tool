@@ -137,6 +137,13 @@ def prepare_request_against_basis(
     )
 
 
+def _completion_snapshot(target: DatabaseTarget, task_id: str):
+    """Own one preflight read, never the caller's connection or the completion writer."""
+    from .review_wait_runtime.review_wait_repository import review_read
+
+    return review_read(connect_initialized_readonly(target, review_task_id=task_id, operation_local=True))
+
+
 def check_completion_request(
     target: DatabaseTarget,
     request: CompletionRequest,
@@ -152,7 +159,7 @@ def check_completion_request(
     manager = (
         nullcontext(initial_connection)
         if initial_connection is not None
-        else closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True))
+        else _completion_snapshot(target, request.task_id)
     )
     with manager as connection:
         first_preselector_basis, preflight_error = (
@@ -190,7 +197,7 @@ def check_completion_request(
         except (TaskValidationError, TaskRepositoryError) as exc:
             preflight_error = exc
 
-    with closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True)) as connection:
+    with _completion_snapshot(target, request.task_id) as connection:
         second_preselector_basis, second_preflight_error = (
             _capture_preselector_basis(
                 connection,
@@ -244,7 +251,7 @@ def check_completion_request(
             if runner_selector is not None
             else None
         )
-        with closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True)) as connection:
+        with _completion_snapshot(target, request.task_id) as connection:
             final_preselector_basis, final_preflight_error = (
                 _capture_preselector_basis(
                     connection,
@@ -320,9 +327,10 @@ def execute_completion_request(
     caller: CallerIdentity = CallerIdentity(None),
     finalization_basis=None,
     git_validation=None,
+    completion_write_scope=None,
 ) -> EditTaskResult:
     """Observe outside the lock, then delegate one locked existing transition."""
-    with closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True)) as connection:
+    with _completion_snapshot(target, request.task_id) as connection:
         preselector_basis, preflight_error = (
             _capture_preselector_basis(
                 connection,
@@ -352,7 +360,7 @@ def execute_completion_request(
         ),
     )
     if preselector_basis.task.get("review_target_runner_basis_version", 0) == 2:
-        with closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True)) as connection:
+        with _completion_snapshot(target, request.task_id) as connection:
             current_preselector_basis, current_preflight_error = (
                 _capture_preselector_basis(
                     connection,
@@ -383,7 +391,7 @@ def execute_completion_request(
             if runner_selector is not None
             else None
         )
-        with closing(connect_initialized_readonly(target, review_task_id=request.task_id, operation_local=True)) as connection:
+        with _completion_snapshot(target, request.task_id) as connection:
             final_preselector_basis, final_preflight_error = (
                 _capture_preselector_basis(
                     connection,
@@ -418,7 +426,14 @@ def execute_completion_request(
     if finalization_basis is not None:
         plan = replace(plan, finalization_basis=finalization_basis)
         validate_completion_plan_basis(plan, plan.basis)
-    with closing(connect_initialized(target, review_task_id=request.task_id, operation_local=True)) as connection:
+    from .review_effect_scope import generation_effect
+
+    write_scope = completion_write_scope() if completion_write_scope is not None else nullcontext()
+    with (generation_effect(target, request.task_id, plan.basis.task["review_target_generation"]),
+          write_scope as before_native_write,
+          closing(connect_initialized(target, review_task_id=request.task_id, operation_local=True)) as connection):
+        if before_native_write is not None:
+            plan = replace(plan, before_native_write=before_native_write)
         with connection:
             return complete_task(
                 connection,

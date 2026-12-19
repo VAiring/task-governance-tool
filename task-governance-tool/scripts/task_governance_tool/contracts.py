@@ -18,6 +18,7 @@ from task_governance_tool.evidence_repository import (
     capture_or_reuse_current_authority_snapshot_locked,
 )
 from task_governance_tool.storage import (
+    DatabaseTarget,
     ProjectIdentity,
     current_schema_version,
     utc_now,
@@ -426,6 +427,7 @@ def _later_revision(
     caller_edit_input: dict[str, Any],
     contract_input: dict[str, Any],
     basis_precommit_validator: TaskEditBasisPrecommitValidator | None,
+    database_target: DatabaseTarget | None,
     caller: CallerIdentity,
     ownership_basis: task_ownership.OwnershipBasis | None,
 ) -> ContractEditResult:
@@ -605,6 +607,8 @@ def _later_revision(
                 "contract_write_conflict",
                 "task changed concurrently; retry the Contract write",
             )
+        from .review_effect_scope import mark_retiring_target
+        mark_retiring_target(database_target, locked, prospective)
         if ownership_basis is not None:
             task_ownership.transition(connection, ownership_basis, caller, status=next_status, now=now)
         _insert_contract_revision(
@@ -717,6 +721,7 @@ def edit_contract(
     caller_edit_input: dict[str, Any],
     contract_input: dict[str, Any],
     basis_precommit_validator: TaskEditBasisPrecommitValidator | None = None,
+    database_target: DatabaseTarget | None = None,
     caller: CallerIdentity = CallerIdentity(None),
     ownership_basis: task_ownership.OwnershipBasis | None = None,
 ) -> ContractEditResult:
@@ -748,6 +753,7 @@ def edit_contract(
         caller_edit_input=caller_edit_input,
         contract_input=contract_input,
         basis_precommit_validator=basis_precommit_validator,
+        database_target=database_target,
         caller=caller,
         ownership_basis=ownership_basis,
     )

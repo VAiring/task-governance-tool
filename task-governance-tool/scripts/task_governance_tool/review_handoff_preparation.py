@@ -7,22 +7,32 @@ Only a complete Packet is persisted, never the captured response or diagnostics.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
-from dataclasses import asdict
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from task_governance_tool import review_handoff_transport as files
 from task_governance_tool import session_identity
 from task_governance_tool.reviews import ReviewEvidenceError
+from task_governance_tool.sqlite_connection import StorageError
 from task_governance_tool.task_values import TaskValidationError, reject_private_or_raw_content, validate_task_id
 from task_governance_tool.verification_results import (
     VERIFICATION_RESULT_INPUT_LIMIT, decode_verification_result,
 )
 from task_governance_tool.verification_receipts import VerificationReceiptError
+
+if TYPE_CHECKING:
+    from task_governance_tool.delegated_verification_repository import Progress
 
 RESPONSE_LIMIT = 262144
 INVENTORY_ENTRY_LIMIT = 20
@@ -31,17 +41,53 @@ COMMANDS = {"target": "review.target.set", "receipt": "verification.receipt.add"
             "recover": "review.prepare"}
 
 
+def _commit_message(value):
+    from .review_finalization_basis import valid_commit_message
+    if not valid_commit_message(value):
+        files.fail("handoff_invalid_input")
+    return value
+
+
+class _CommitMessageAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            files.fail("handoff_invalid_arguments")
+        setattr(namespace, self.dest, _commit_message(values))
+
+
 def add_parser(commands, name="prepare"):
     parser = commands.add_parser(name, help=("Prepare authorized fixed-target registration, local commit and completion"
         if name == "prepare-finalization" else "Run one explicit Packet-producing CLI operation and prepare handoff"))
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--directory", required=True, help="Unused ignored project-relative directory; missing parents may be created")
+    parser.add_argument("--directory", required=name != "prepare-finalization",
+                        help="Unused ignored project-relative directory for a new handoff")
     parser.add_argument("--reviewers", type=int, choices=range(1, 9), default=2)
+    if name == "prepare-finalization":
+        parser.add_argument("--commit-message", action=_CommitMessageAction,
+                            help="Single-line subject for a new integrated preparation; retained for recovery")
+        parser.add_argument("--reviewer-model", help="Model for the required independent reviews")
+        parser.add_argument("--reviewer-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
     actions = parser.add_subparsers(dest="source_operation", required=True)
+    if name == "prepare-finalization":
+        delegate = actions.add_parser("delegate", help="Retired integrated entry; no effects")
+        delegate.add_argument("task_id")
+        delegate.add_argument("--launch-reviewers", action="store_true",
+                              help="Authorize one dedicated reviewer per issued collected request after verification passes")
+        delegate.add_argument("--auto-finalize", action="store_true",
+                              help="Delegate the authorized integrated finish and same-parent report after collecting all reviews")
+        delegate.add_argument("--reviewer-model", help="Requested model for these worker-launched reviews")
+        delegate.add_argument("--reviewer-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+        resume = actions.add_parser("resume", help="Reconcile one previously prepared integrated completion")
+        resume.add_argument("task_id")
+        resume.add_argument("--target-generation", type=int, required=True)
+        resume.add_argument("--continuation-id", help="Exact saved round for a continued review")
     target = actions.add_parser("target")
     target.add_argument("task_id")
     target.add_argument("--kind", required=True, choices=("git_snapshot", "git_commit", "diff_fingerprint", "external_revision"))
     target.add_argument("--revision")
+    if name == "prepare-finalization":
+        target.add_argument("--rereview-of-generation", type=int,
+                            help="Start a fresh independent review of this settled generation's unchanged snapshot")
     receipt = actions.add_parser("receipt")
     receipt.add_argument("task_id")
     receipt.add_argument("--from-stdin", action="store_true")
@@ -79,7 +125,7 @@ def _command(repo, args):
     return [sys.executable, "-B", str(entry), *arguments, "--repo", str(repo), "--json"], raw
 
 
-def _directory(repo, supplied):
+def _directory(repo, supplied, *, require_observed_git=False):
     destination = files.relative_path(repo, supplied)
     missing = []
     current = destination
@@ -96,7 +142,7 @@ def _directory(repo, supplied):
         files.fail("handoff_destination_exists")
     observed = files.observe_parents(current / "unused.json")
     for path in missing:
-        files.require_ignored(repo, path.relative_to(repo).as_posix() + "/")
+        files.require_ignored(repo, path.relative_to(repo).as_posix() + "/", require_observed_git=require_observed_git)
     # Check actual future file names too: an ignore negation may differ from its directory.
     return destination, list(reversed(missing)), observed
 
@@ -111,11 +157,13 @@ def _capture(command, raw, started):
             process.stdin.close()
         captured = bytearray()
         oversized = False
+        private_capture = len(command) > 2 and Path(command[2]).name == "_review_target_capture.py"
+        limit = RESPONSE_LIMIT + (65 if private_capture else 0)
         while True:
             chunk = process.stdout.read(65536)
             if not chunk:
                 break
-            if len(captured) + len(chunk) > RESPONSE_LIMIT:
+            if len(captured) + len(chunk) > limit:
                 oversized = True
             elif not oversized:
                 captured.extend(chunk)
@@ -456,19 +504,39 @@ def _shell(arguments):
     return shlex.join(arguments)
 
 
-def _requests(repo, args, packet_path, *, collected=False):
+def _requests(repo, args, packet_path, *, collected=False, export_packet_digest=None, issued_request_digest=None):
     entry = str(Path(__file__).parent.parent / "review_handoff.py")
     base = [sys.executable, "-B", entry]
     if getattr(args, "records_only", False) is True:
         base = [sys.executable, "-I", "-S", "-B", entry, "--records-only"]
     common = ["--repo=" + str(repo), "--packet=" + packet_path]
     read = _shell([*base, "read", *common])
+    guidance = ""
+    if export_packet_digest is not None:
+        saved_packet = repo / packet_path
+        guidance = (
+            "\n\nIf the fixed reader or live Git is inaccessible, use these read-only locations directly:"
+            f"\nSaved Packet: {saved_packet}\nExpected Packet SHA-256: {export_packet_digest}"
+            f"\nOwner-supplied snapshot index (if provided): {saved_packet.parent.parent / 'material.json'}"
+            "\nVerify the Packet bytes against this digest. Match the index to its Task, generation and target. "
+            "Authenticate the base commit and tree, recompute the stage-0 fingerprint, and verify the complete "
+            "changed-path set, diffs and Git blobs, including required governing sections and dependencies. "
+            "Report which live checks were inaccessible. A stale or mismatched target, missing required proof "
+            "or unreadable material prevents PASS."
+        )
     reviewers = []
     paths = [args.directory + f"/review-{index}.json" for index in range(1, args.reviewers + 1)]
+    if collected:
+        from .review_answer_preparation import answer_request
+        request = answer_request(read, args.task_id, material_guidance=guidance)
+        if issued_request_digest and guidance:
+            # A worker can observe an earlier issuance after an upgrade, even if
+            # the Packet file is now unavailable. Only reproduce a bound request.
+            if "sha256:" + sha256(request.encode("utf-8")).hexdigest() != issued_request_digest:
+                request = answer_request(read, args.task_id)
     for path in paths:
         if collected:
-            from .review_answer_preparation import answer_request
-            reviewers.append({"result_path": path, "request": answer_request(read, args.task_id)})
+            reviewers.append({"result_path": path, "request": request})
             continue
         save = _shell([*base, "save", *common, "--output=" + path])
         if os.name == "nt":
@@ -480,7 +548,7 @@ def _requests(repo, args, packet_path, *, collected=False):
             "Allow enough output capacity in both execution and outer return for up to 100000 response bytes; token limits are not byte limits. One response per call without batching or echoing. "
             "Run the fixed read below and follow its result_instructions with the supplied material and verification guidance. "
             "Inspect every changed entry and its complete diff, then the affected context, dependencies and governing sections needed for judgment. Complete before/after file bodies are not a blanket prerequisite; follow project mandatory reading rules and expand to full files when needed. Follow explicit section/page/range commands for required content. Recover only missing required fixed-target content; if identity or required recovery cannot be established, report the insufficiency to the caller before judgment."
-            + "\n\nRead command:\n" + read + "\n\nSave command:\n" + invocation
+            + guidance + "\n\nRead command:\n" + read + "\n\nSave command:\n" + invocation
         )})
     from task_governance_tool.setup_feature_config import read_choices
     try:
@@ -500,19 +568,641 @@ def _requests(repo, args, packet_path, *, collected=False):
     return result
 
 
+def _publication_paths(repo, directory, reviewers, *, require_observed_git=False):
+    destination, missing, observed = _directory(repo, directory, require_observed_git=require_observed_git)
+    packet_path = directory + "/packet.json"
+    result_paths = [directory + f"/review-{index}.json" for index in range(1, reviewers + 1)]
+    for path in (packet_path, *result_paths):
+        files.require_ignored(repo, path, require_observed_git=require_observed_git)
+    return destination, missing, observed, packet_path, result_paths
+
+
+def _finalization_handoff(repo, task_id, handoff, intent):
+    entry = str(Path(__file__).parent.parent / "review_handoff.py")
+    handoff["finalization"] = intent
+    handoff["finalization_command"] = _shell([
+        sys.executable, "-B", entry, "finalize", "--repo=" + str(repo), "--task-id=" + task_id,
+        "--target-generation=" + str(intent["target_generation"]), "--check"])
+    del handoff["submit_command"]
+
+
+@contextmanager
+def _packet_file_admission(database, packet, packet_proof, runner_attempt_id, *, check_verification=False,
+                           runner_selection=None):
+    """Keep the validated core read open through the caller's bounded filesystem effect."""
+    if database is None:
+        yield
+        return
+    from .review_finalization_subject import read_subject_capture
+    from .review_handoff_scope import error_code
+    from .review_packet import _read_basis
+    from .sqlite_connection import canonical_restore_guard
+    from .storage import connect_initialized_readonly
+
+    task_id = packet["task"]["task_id"]
+    with ExitStack() as scope:
+        try:
+            scope.enter_context(canonical_restore_guard(database))
+            con = scope.enter_context(closing(connect_initialized_readonly(
+                database, operation_local=True, review_task_id=task_id)))
+            if packet_proof is not None:
+                read_subject_capture(con, database, task_id, packet_proof=packet_proof,
+                                     runner_attempt_id=runner_attempt_id)
+            else:
+                current = _read_basis(database, task_id, connection=con, revalidation=True,
+                                      include_verification=check_verification, runner_selection=runner_selection)
+                if (current.task != packet["task"] or current.review_target != packet["review_target"]
+                        or current.review_session_context != packet.get("review_session_context")
+                        or any(current.contract.get(key) != value for key, value in packet["contract"].items())):
+                    files.fail("review_packet_stale")
+                evidence = packet.get("verification_evidence")
+                if check_verification and evidence is not None and any(current.verification_evidence.get(key) != value
+                        for key, value in evidence.items() if key != "observed_at"):
+                    files.fail("review_packet_stale")
+        except Exception as exc:
+            if runner_attempt_id is not None:
+                raise  # The delegated worker owns transient-read recovery.
+            files.fail(error_code(exc))
+        yield
+
+
+def _packet_publication_runner(database, task_id):
+    from .storage import connect_initialized_readonly
+    from .tasks import read_internal_task
+    from .verification_runner_selection import select_current_verification_runner_basis
+
+    with closing(connect_initialized_readonly(database, operation_local=True, review_task_id=task_id)) as connection:
+        task = read_internal_task(connection, database.project.project_id, task_id)
+    if task is not None and task["status"] != "done" and task.get("review_target_runner_basis_version") == 2:
+        return select_current_verification_runner_basis(database, task=task, require_observed_git=True)
+    return None
+
+
+def _publish_packet(repo, args, packet, packet_bytes, publication_paths, caller, *, worker_attempt_id=None,
+                    packet_proof=None, worker_target=None, runner_attempt_id=None, **intent_checks):
+    """Publish the reviewed physical handoff, original-file locations and effect intent."""
+    destination, missing, observed, packet_path, result_paths = publication_paths
+    database = worker_target
+    if getattr(args, "operation", "prepare") == "prepare-finalization":
+        if packet_proof is None:
+            files.fail("handoff_response_invalid")
+        if worker_target is None:
+            _, database = _bind_subject(repo, args, caller, publication_paths, packet["review_target"],
+                                        packet_proof=packet_proof)
+    from .review_effect_scope import task_effect
+    from .review_handoff_scope import error_code, resolve
+
+    if database is None and packet.get("review_session_context", {}).get("execution_id") is not None:
+        database = resolve(repo, writing=True).target
+
+    @contextmanager
+    def effect(**checks):
+        fence = task_effect(database, args.task_id) if database is not None else nullcontext()
+        with fence as held, _packet_file_admission(database, packet, packet_proof, runner_attempt_id, **checks):
+            files.check_parents(owned)
+            yield held
+
+    # Repeat fresh ignore checks outside Task and SQLite admission. Retain only
+    # the physical identities that the bounded local writes can check again.
+    owned = list(observed)
+    require_observed_git = runner_attempt_id is not None
+    names = (packet_path, *result_paths)
+    ignore_inputs = None
+
+    def next_write(write):
+        nonlocal ignore_inputs
+
+        def attempt():
+            nonlocal ignore_inputs
+            if ignore_inputs is None:
+                ignore_inputs = files.ignore_inputs(repo, names)
+            return write()
+
+        try:
+            return attempt()
+        except files.HandoffCheckoutStorageChanged:
+            # The permission check failed before this write. Re-observe
+            # outside admission, including already created directories.
+            ignore_inputs = None
+            for path, _, _ in owned[len(observed):]:
+                files.require_ignored(repo, path.relative_to(repo).as_posix() + "/", require_observed_git=require_observed_git)
+            return attempt()
+
+    def create_directory(path):
+        parents = files.observe_parents(path)
+        files.require_ignored(repo, path.relative_to(repo).as_posix() + "/", require_observed_git=require_observed_git)
+        ignored = files.confirm_ignore_observation(ignore_inputs)
+        with effect() as held:
+            files.require_current_ignore(ignored)
+            files.check_parents(parents)
+            if files.path_lexically_exists(path):
+                files.fail("handoff_destination_exists")
+            if held is not None:
+                held.mark(packet["review_target"]["generation"])
+            # Windows treats 0700 as a protected DACL, blocking parent grants.
+            if os.name == "nt":
+                path.mkdir()
+            else:
+                path.mkdir(mode=0o700)
+            details = path.lstat()
+            files.require_physical(details, directory=True)
+            files.check_parents(parents)
+            owned.append((path, details.st_dev, details.st_ino))
+
+    def write_packet():
+        parents = files.observe_parents(destination / "packet.json")
+        target = files.checked_path(repo, packet_path, require_observed_git=require_observed_git)
+        outputs = tuple(files.checked_path(repo, name, require_observed_git=require_observed_git) for name in result_paths)
+        runner_selection = (_packet_publication_runner(database, args.task_id)
+                            if database is not None and packet_proof is None else None)
+        ignored = files.confirm_ignore_observation(ignore_inputs)
+        with effect(check_verification=True, runner_selection=runner_selection) as held:
+            files.require_current_ignore(ignored)
+            files.check_parents(parents)
+            if any(files.path_lexically_exists(path) for path in (target, *outputs)):
+                files.fail("handoff_destination_exists")
+            if held is not None:
+                held.mark(packet["review_target"]["generation"])
+            files.write_exclusive(target, packet_bytes)
+        return target, outputs, parents
+
+    try:
+        for path in missing:
+            next_write(lambda: create_directory(path))
+        target, outputs, parents = next_write(write_packet)
+    except StorageError as exc:
+        if runner_attempt_id is not None:
+            raise
+        files.fail(error_code(exc))
+    saved = files.read_bounded(target, files.PACKET_LIMIT)
+    if saved != packet_bytes or _packet(_json(saved), args.task_id) != packet_bytes:
+        files.fail("handoff_file_changed")
+    for output in outputs:
+        if os.path.lexists(output):
+            files.fail("handoff_destination_exists")
+    files.check_parents(parents)
+    from .review_answer_preparation import selected as answer_selected
+    collected = answer_selected(repo, packet)
+    if worker_attempt_id is not None and not collected:
+        files.fail("handoff_state_unavailable")
+    from .review_packet import snapshot_export_packet_digest
+    handoff = _requests(repo, args, packet_path, collected=collected,
+        export_packet_digest=snapshot_export_packet_digest(packet, sha256(saved).hexdigest()))
+    if collected:
+        handoff["answer_protocol"] = "review-answer-v1"
+    if getattr(args, "operation", "prepare") == "prepare-finalization":
+        from task_governance_tool.review_finalization import prepare_intent
+        try:
+            intent = prepare_intent(repo, packet_path, result_paths, caller,
+                                    commit_message=args.commit_message, packet_proof=packet_proof, **intent_checks)
+        except Exception as exc:
+            from task_governance_tool.review_handoff_scope import error_code as _code
+            files.fail(_code(exc))
+        # The finalizer owns registration for this intent. Do not present
+        # an independent parent-side submission as another normal next step.
+        _finalization_handoff(repo, args.task_id, handoff, intent)
+    from task_governance_tool.review_preparation import publish_ready
+    try:
+        collection_requests = tuple(row["request"] for row in handoff["review_requests"]) if collected else ()
+        if getattr(args, "operation", "prepare") == "prepare-finalization":
+            locator = publish_ready(repo, packet_path, result_paths, caller, route="integrated",
+                                    collection_requests=collection_requests, worker_attempt_id=worker_attempt_id,
+                                    packet_proof=packet_proof, runner_attempt_id=runner_attempt_id)
+        else:
+            locator = publish_ready(repo, packet_path, result_paths, caller, route="manual",
+                                    collection_requests=collection_requests)
+    except Exception as exc:
+        from task_governance_tool.review_handoff_scope import error_code as _code
+        files.fail(_code(exc))
+    if locator is not None:
+        handoff["preparation"] = locator
+    return handoff
+
+
+def publish_pass_handoff(repo, offer, *, target, caller, preparation_binding, begin_publication):
+    """Publish only the exact Runner-passed offer; never invoke target-set or a reviewer."""
+    from . import review_finalization_git as git
+    from .review_finalization_capture import capture_packet_proof
+    from .review_packet import prepare_review_packet
+    from .review_wait_basis import wait_basis
+
+    basis = offer.basis
+    if (caller.require() != offer.parent_id or target.project.project_id != basis.project_id
+            or target.binding_path_hash != offer.project_path_hash
+            or target.binding_generation != offer.project_binding_generation or type(offer.reviewers) is not int
+            or not 1 <= offer.reviewers <= 8 or type(preparation_binding) is not str):
+        files.fail("review_target_mismatch")
+    bound_target = {"kind": "git_snapshot", "value": basis.target_value, "base_revision": basis.target_base_revision,
+                    "generation": basis.target_generation}
+    expected = offer.handoff_basis()
+    current = wait_basis(repo, task_id=basis.task_id)
+    if not current["ok"]:
+        if current["code"] in {"wait_basis_inactive", "wait_basis_target_required"}:
+            files.fail("review_target_mismatch")
+        files.fail("handoff_state_unavailable")
+    if any(current["basis"].get(k) != v for k, v in expected.items()):
+        files.fail("review_target_mismatch")
+    if not git.publication_target_matches(repo, offer.branch, snapshot=(basis.target_base_revision, basis.target_value)):
+        files.fail("review_target_mismatch")
+    with capture_packet_proof() as source:
+        packet = prepare_review_packet(target, basis.task_id, expected_binding=preparation_binding, require_observed_git=True)
+    raw = _packet(packet, basis.task_id)
+    evidence = packet["verification_evidence"]
+    if (packet["review_target"] != bound_target or packet["contract"]["revision"] != basis.contract_revision
+            or packet.get("review_session_context") != {"version": 1, "project_id": basis.project_id,
+                                                        "execution_id": basis.execution_id}):
+        files.fail("review_target_mismatch")
+    if evidence["source_kind"] != "runner_observation" or evidence["gate"]["satisfied"] is not True:
+        files.fail("handoff_state_unavailable")
+    paths = _publication_paths(repo, offer.directory, offer.reviewers, require_observed_git=True)
+    args = SimpleNamespace(task_id=basis.task_id, directory=offer.directory, reviewers=offer.reviewers,
+                           operation="prepare-finalization", commit_message=offer.commit_message)
+    if not begin_publication():
+        return None
+    handoff = _publish_packet(repo, args, packet, raw, paths, caller,
+                              expected_basis=expected, expected_branch=offer.branch,
+                              worker_target=target, packet_proof=source.proof, runner_attempt_id=offer.attempt_id,
+                              worker_attempt_id=offer.attempt_id if offer.worker_review is not None else None)
+    preparation = handoff.get("preparation")
+    if not preparation or preparation["route"] != "integrated":
+        files.fail("handoff_response_invalid")
+    return {"preparation_id": preparation["preparation_id"], "packet_digest": sha256(raw).hexdigest()}
+
+
+def _unstarted_initial_intent(intent):
+    return (intent.continuation_id is None and not intent.reviewer_observations and intent.reviewer_blocker is None
+            and not intent.originals and not intent.receipt_ids and intent.candidate is None
+            and intent.registration == intent.commit == intent.completion == "not_started")
+
+
+def recovered_preparation_id(offer, intent):
+    """The worker and the retained reader refer to the same recovery issuance."""
+    identity = sha256(f"handoff-recovery-v1:{offer.attempt_id}:{intent.packet_digest}".encode("ascii")).hexdigest()
+    return "tg_review_preparation_" + identity[:16]
+
+
+@dataclass(frozen=True)
+class RetainedAutomaticRegistration:
+    progress: Progress
+
+
+@dataclass(frozen=True)
+class RecoveredAutomaticReview:
+    original: Progress
+    preparation_id: str
+
+
+def _observe_recovery_plan(repo, root, expected_digest):
+    from .review_finalization_git import RecoveryTargetRecheck
+    from .verification_runner_plan import (PLAN_BLOB_UTF8_BYTE_LIMIT, PLAN_RELATIVE_PATH, VerificationRunnerPlanError,
+        VerificationRunnerPlanGitUnavailable, capture_verification_runner_plan)
+
+    plan = root / PLAN_RELATIVE_PATH
+
+    def identity():
+        try:
+            details = plan.lstat()
+        except FileNotFoundError:
+            files.fail("review_packet_stale")
+        except OSError:
+            files.fail("target_unavailable")
+        files.require_physical(details)
+        return files.file_identity(details, change_time=True)
+
+    before = identity()
+    parents = files.observe_parents(plan)
+
+    def confirm_identity():
+        files.check_parents(parents)
+        if identity() != before:
+            raise RecoveryTargetRecheck()
+
+    try:
+        source = capture_verification_runner_plan(repo, root)
+    except VerificationRunnerPlanGitUnavailable:
+        files.fail("target_unavailable")
+    except VerificationRunnerPlanError as error:
+        confirm_identity()
+        files.fail(error.code)
+    confirm_identity()
+    if source is None or source.raw_digest != expected_digest:
+        files.fail("review_packet_stale")
+
+    def confirm():
+        confirm_identity()
+        if files.read_bounded(plan, PLAN_BLOB_UTF8_BYTE_LIMIT) != source.raw_blob:
+            raise RecoveryTargetRecheck()
+        confirm_identity()
+
+    return confirm
+
+
+def recover_unissued_handoff(finalizer, generation, expected_resume_basis, guard, require_runtime, require_policy):
+    """Recover the original unissued preparation, or identify its retained worker."""
+    from . import review_finalization_git as git
+    from .delegated_verification import (
+        _journal, _preparation_refusal, _recovered_journal, _require_recovered_progress, _settled_attention,
+    )
+    from .review_answer_collection_repository import CollectionRepository, initial_record
+    from .review_answer_preparation import selected as answer_selected
+    from .review_finalization import resume_basis_digest
+    from .review_finalization_capture import capture_packet_proof
+    from .review_packet import prepare_review_packet
+    from .review_preparation import publish_ready
+    from .review_preparation_repository import PreparationRepository
+    from .review_wait_basis_repository import observe_preparation_basis
+    from .review_wait_runtime.review_wait_repository import RepositoryError, is_repository_contention, review_read
+    from .review_effect_scope import review_restore_guard
+    from .state_paths import path_lexically_exists
+    from .storage import connect_initialized_readonly
+    from .verification_runner_git import VerificationRunnerGitUnavailable
+    from .verification_runner_service import inspect_delegated_verification
+
+    if finalizer.journal.read_observation().continuation_id is not None:
+        return None
+    repo, caller, task_id = finalizer.repo, finalizer.caller, finalizer.task_id
+    paths, target = finalizer.resolution.paths, finalizer.resolution.target
+    parent = caller.require()
+    delegation = _journal(paths, parent, task_id, generation)
+    recovery_path = paths.delegated_review_recovery_store(parent, task_id, generation)
+    if not path_lexically_exists(delegation.path):
+        if path_lexically_exists(recovery_path):
+            files.fail("handoff_state_unavailable")
+        return None
+    preparation_store = PreparationRepository(paths.review_preparation_store(parent, task_id, generation))
+    try:
+        state = delegation.read_observation()
+    except RepositoryError as error:
+        if is_repository_contention(error):
+            raise
+        if (not path_lexically_exists(recovery_path)
+                and (not preparation_store.is_unissued()
+                     or not _unstarted_initial_intent(finalizer.journal.read()))):
+            return None  # The ordinary path proves its own prepared sources.
+        raise
+    if not state.can_recover_unissued_handoff():
+        return RetainedAutomaticRegistration(state) if state.auto_finalizing else None
+    offer = state.offer
+    with finalizer.journal.serial():
+        intent = finalizer.journal.read()
+        if intent.continuation_id is not None:
+            return None
+        automatic = state.can_recover_automatic_review()
+        worker_attempt = offer.attempt_id if automatic else None
+        recovered = _recovered_journal(paths, offer) if automatic else None
+        has_recovered_worker = recovered is not None and path_lexically_exists(recovered.path)
+        if not has_recovered_worker and not _unstarted_initial_intent(intent):
+            return None  # The ordinary finalizer owns a round with downstream state.
+        if (resume_basis_digest(intent) != expected_resume_basis
+                or any(intent.basis.get(key) != value for key, value in offer.handoff_basis().items())
+                or intent.branch != offer.branch or intent.commit_message != offer.commit_message
+                or intent.packet_path != offer.directory + "/packet.json"
+                or intent.result_paths != tuple(offer.directory + f"/review-{n}.json"
+                                                for n in range(1, offer.reviewers + 1))):
+            files.fail("review_continuation_conflict")
+
+        def original_handoff():
+            with review_read(connect_initialized_readonly(target, operation_local=True, review_task_id=task_id)) as con:
+                finalizer.require_unstarted_handoff(intent, con)
+            try:
+                current = inspect_delegated_verification(target, offer.basis, caller=caller, attempt_id=offer.attempt_id)
+            except VerificationRunnerGitUnavailable:
+                files.fail("target_unavailable")
+            reason = _preparation_refusal(repo, state, current, check_branch=False)
+            if reason is not None:
+                files.fail(reason)
+            path = files.checked_path(repo, intent.packet_path, require_observed_git=True)
+            raw = files.read_bounded(path, files.PACKET_LIMIT)
+            packet = files.decode_packet(raw)
+            if sha256(raw).hexdigest() != intent.packet_digest or _packet(packet, task_id) != raw:
+                files.fail("handoff_file_changed")
+            with capture_packet_proof() as source:
+                latest = prepare_review_packet(target, task_id, expected_binding=state.binding,
+                    require_observed_git=True, _runner_selection=current.runner_selection)
+            if (source.proof is None
+                    or any(packet[key] != latest[key] for key in ("task", "contract", "review_target", "review_session_context"))
+                    or {key: value for key, value in packet["verification_evidence"].items() if key != "observed_at"}
+                    != {key: value for key, value in latest["verification_evidence"].items() if key != "observed_at"}):
+                files.fail("review_packet_stale")
+            if not answer_selected(repo, packet):
+                files.fail("handoff_state_unavailable")
+            args = SimpleNamespace(task_id=task_id, directory=offer.directory, reviewers=offer.reviewers)
+            from .review_packet import snapshot_export_packet_digest
+            handoff = _requests(repo, args, intent.packet_path, collected=True,
+                export_packet_digest=snapshot_export_packet_digest(packet, intent.packet_digest))
+            return raw, source.proof, handoff
+
+        def original_outputs_exist():
+            return any(path_lexically_exists(files.checked_path(repo, original, require_observed_git=True))
+                       for original in intent.result_paths)
+
+        preparation_id = recovered_preparation_id(offer, intent)
+        if has_recovered_worker:
+            progress = recovered.read_observation()
+            _require_recovered_progress(state, progress, preparation_id)
+            if _settled_attention(progress) or (intent.registration != "not_started" and not progress.auto_finalizing):
+                # Settled answers after a received notice already belong to the parent.
+                return None
+            return RecoveredAutomaticReview(state, preparation_id)
+
+        observed_git = None
+
+        def observe_git():
+            nonlocal observed_git
+            if observed_git is None:
+                observed_git = git.RecoveryTargetObservation(repo, offer.branch, base=offer.basis.target_base_revision,
+                                                             fingerprint=offer.basis.target_value)
+            return observed_git.prepare()
+
+        def observe_material_policy():
+            confirm_plan = _observe_recovery_plan(repo, Path(target.skill_root), offer.basis.plan_raw_digest)
+            saved_policy = require_policy(retain=True)
+
+            def confirm_policy():
+                saved_policy()
+                confirm_plan()
+
+            def check_policy(*, retain=False):
+                confirm_policy()
+                if retain:
+                    return confirm_policy
+
+            return check_policy
+
+        @contextmanager
+        def confirm_current(retained, proof):
+            with review_restore_guard(target), review_read(connect_initialized_readonly(
+                    target, operation_local=True, review_task_id=task_id)) as con:
+                observed = observe_preparation_basis(con, project_id=target.project.project_id, task_id=task_id,
+                    caller=caller, packet_proof=proof, runner_attempt_id=offer.attempt_id)
+                if retained.basis != observed.basis:
+                    files.fail("review_continuation_conflict")
+                finalizer.require_unstarted_handoff(intent, con, observed)
+                yield
+
+        def ready_handoff(retained, locator, material=None):
+            guard()
+            require_runtime()
+            collection = CollectionRepository(paths.review_answer_collection_store(parent, task_id, generation, preparation_id))
+            with collection.serial_snapshot() as (_, slots):
+                if preparation_store.read_current(observation=True) != retained:
+                    files.fail("review_continuation_conflict")
+                if (slots != tuple(initial_record(basis) for basis in retained.collection_bases)
+                        or material is None and original_outputs_exist()):
+                    return None
+                raw, proof, handoff = original_handoff() if material is None else material
+                request_digests = tuple("sha256:" + sha256(row["request"].encode("utf-8")).hexdigest()
+                                        for row in handoff["review_requests"])
+                if tuple(basis["request_digest"] for basis in retained.collection_bases) != request_digests:
+                    files.fail("review_continuation_conflict")
+                def confirm_ready():
+                    material_policy = observe_material_policy()
+
+                    def ready(outputs_exist, confirm_local):
+                        if outputs_exist:
+                            return None
+                        with confirm_current(retained, proof):
+                            if confirm_local():
+                                return None
+                            if automatic:
+                                return RecoveredAutomaticReview(state, preparation_id)
+                            _finalization_handoff(repo, task_id, handoff,
+                                {"status": "prepared", "task_id": task_id, "target_generation": generation})
+                            return {**handoff, "preparation": locator}
+
+                    return files.check_recovery_material(repo, intent.packet_path, intent.result_paths, raw,
+                        observe_git(), changed_code="handoff_file_changed", require_policy=material_policy, publish=ready)
+
+                return git.retry_recovery_observation(confirm_ready)
+
+        if not preparation_store.is_unissued():
+            retained = preparation_store.read_current(observation=True)
+            if retained.preparation_id != preparation_id:
+                return None  # An existing preparation follows its usual recovery path.
+            if (retained.route != "integrated" or retained.worker_attempt_id != worker_attempt
+                    or retained.packet_path != intent.packet_path
+                    or retained.packet_digest != intent.packet_digest or retained.result_paths != intent.result_paths
+                    or retained.finalization_store != finalizer.journal.path.name):
+                files.fail("review_continuation_conflict")
+            locator = {"preparation_id": preparation_id, "route": "integrated"}
+            return ready_handoff(retained, locator)
+        material = original_handoff()
+        if original_outputs_exist():
+            files.fail("handoff_destination_exists")
+        guard()
+
+    @contextmanager
+    def admit_recovery():
+        with finalizer.journal.serial():
+            if finalizer.journal.read() != intent:
+                files.fail("review_continuation_conflict")
+            yield lambda connection, observed: finalizer.require_unstarted_handoff(intent, connection, observed)
+
+    def observe_publication(publish):
+        require_runtime()
+        material_policy = observe_material_policy()
+        return files.check_recovery_material(repo, intent.packet_path, intent.result_paths, raw, observe_git(),
+            changed_code="review_continuation_basis_changed", require_policy=material_policy, publish=publish)
+
+    # First publication acquires preparation before finalization. Once ready,
+    # the existing finalization lease also fences preparation replacement.
+    raw, proof, handoff = material
+    requests = tuple(row["request"] for row in handoff["review_requests"])
+    locator = publish_ready(repo, intent.packet_path, intent.result_paths, caller, route="integrated",
+                            collection_requests=requests, packet_proof=proof,
+                            runner_attempt_id=offer.attempt_id, worker_attempt_id=worker_attempt, recovery_id=preparation_id,
+                            recovery_admission=admit_recovery, recovery_packet=raw,
+                            recovery_observation=observe_publication, recovery_policy=require_policy)
+    if locator is None:
+        files.fail("handoff_state_unavailable")
+    with finalizer.journal.serial():
+        if finalizer.journal.read() != intent:
+            return None
+        retained = preparation_store.read_current(observation=True)
+        if retained.preparation_id != preparation_id:
+            files.fail("review_continuation_conflict")
+        return ready_handoff(retained, locator, material)
+
+
+def _bind_subject(repo, args, caller, publication_paths, expected=None, *, packet_proof=None):
+    from .review_finalization_subject import current_subject, reserve_target_subject
+    from .review_handoff_scope import error_code
+    packet_path, result_paths = publication_paths[3:]
+    try:
+        if args.source_operation == "target" and expected is None:
+            if args.kind != "git_snapshot" or args.revision is not None:
+                files.fail("handoff_invalid_input")
+            target, args.capture_digest = reserve_target_subject(repo, args.task_id, caller, args.commit_message,
+                                                                 packet_path=packet_path, result_paths=result_paths)
+            return target, None
+        args.commit_message, target, reference, receipt_digest, database = current_subject(
+            repo, args.task_id, caller, supplied=args.commit_message, expected_target=expected,
+            packet_path=packet_path, result_paths=result_paths, packet_proof=packet_proof)
+        digest = reference if args.source_operation == "target" else receipt_digest
+        if getattr(args, "capture_digest", digest) != digest:
+            files.fail("review_target_mismatch")
+        args.capture_digest = digest
+        return target, database
+    except Exception as exc:
+        files.fail(error_code(exc))
+
+
 def prepare(repo, args):
+    if getattr(args, "operation", "prepare") == "prepare-finalization":
+        if args.source_operation not in {"target", "resume"}:
+            files.fail("legacy_finalization_entry_retired")
+        if args.source_operation == "target" and args.directory is None:
+            files.fail("handoff_invalid_arguments")
+        from .verification_entry import reserve
+        from .git_snapshot import GitSnapshotError
+        from .review_finalization_git import FinalizationGitError
+        from .review_handoff_scope import ReviewHandoffScopeError, error_code
+        from .sqlite_connection import StorageError
+        from .state_paths import StatePathError
+        from .tasks import TaskRepositoryError
+        from .verification_runner_service import VerificationRunnerServiceError
+        try:
+            return reserve(repo, args, session_identity.capture_caller_identity())
+        except (VerificationRunnerServiceError, TaskRepositoryError, StorageError, StatePathError,
+                GitSnapshotError, FinalizationGitError, ReviewHandoffScopeError) as exc:
+            files.fail(error_code(exc, fallback="handoff_state_unavailable"))
+    return _prepare_packet_handoff(repo, args)
+
+
+def _prepare_packet_handoff(repo, args):
     result = {"ok": False, "command": COMMANDS[args.source_operation], "operation_status": "not_started",
               "source_exit_code": None, "source": None, "warnings": [], "errors": [],
               "handoff": {"status": "unavailable"}}
     try:
         args.task_id = validate_task_id(args.task_id)
         command, raw = _command(repo, args)
-        destination, missing, observed = _directory(repo, args.directory)
-        packet_path = args.directory + "/packet.json"
-        result_paths = [args.directory + f"/review-{index}.json" for index in range(1, args.reviewers + 1)]
-        for path in (packet_path, *result_paths):
-            files.require_ignored(repo, path)
+        publication_paths = _publication_paths(repo, args.directory, args.reviewers)
+        integrated = getattr(args, "operation", "prepare") == "prepare-finalization"
+        caller = session_identity.capture_caller_identity()
+        bound_target = None
+        if integrated and args.source_operation == "target":
+            bound_target, _ = _bind_subject(repo, args, caller, publication_paths)
+        elif integrated and args.source_operation == "receipt":
+            from .verification_receipts import normalize_verification_receipt_input
+            if raw is None:
+                values = normalize_verification_receipt_input(
+                    result=args.result, duration_ms=args.duration_ms, scope_coverage=args.scope_coverage,
+                    expected_target_generation=args.expected_target_generation)
+                generation = values.expected_target_generation
+            else:
+                generation = decode_verification_result(raw, task_id=args.task_id)["expected_target_generation"]
+            bound_target, _ = _bind_subject(repo, args, caller, publication_paths, {"generation": generation})
+        if integrated:
+            entry = Path(__file__).parent.parent / "_review_target_capture.py"
+            command = [sys.executable, "-B", str(entry), getattr(args, "capture_digest", "-"), *command[3:]]
         code, response = _capture(command, raw, lambda: result.update(operation_status="unknown"))
+        packet_proof = None
+        if integrated and isinstance(response, bytes):
+            body, separator, proof = response.rpartition(b"\x1e")
+            if separator and re.fullmatch(b"[0-9a-f]{64}", proof):
+                packet_proof, response = proof.decode("ascii"), body
+            if len(response) > RESPONSE_LIMIT:
+                files.fail("handoff_response_invalid")
         result["source_exit_code"] = code
         envelope = _envelope(response, code, result["command"])
         result.update(operation_status="succeeded" if envelope["ok"] else "failed",
@@ -532,6 +1222,8 @@ def prepare(repo, args):
             return result
         source, preparation = _source(envelope["data"], args)
         result["source"] = source
+        if bound_target is not None and source["review_target"] != bound_target:
+            files.fail("review_target_mismatch")
         status = preparation["status"]
         if status not in ("ready", "failed", "blocked", "not_applicable"):
             files.fail("handoff_response_invalid")
@@ -548,59 +1240,8 @@ def prepare(repo, args):
         if source and (source["review_target"] != packet["review_target"]
                        or source.get("contract_revision", packet["contract"]["revision"]) != packet["contract"]["revision"]):
             files.fail("review_target_mismatch")
-        # Recheck before the first write; no path created by another caller is adopted.
-        files.check_parents(observed)
-        for path in missing:
-            parents = files.observe_parents(path)
-            files.require_ignored(repo, path.relative_to(repo).as_posix() + "/")
-            # Windows treats 0700 as a protected DACL, blocking parent grants.
-            if os.name == "nt":
-                path.mkdir()
-            else:
-                path.mkdir(mode=0o700)
-            files.require_physical(path.lstat(), directory=True)
-            files.check_parents(parents)
-        parents = files.observe_parents(destination / "packet.json")
-        target = files.checked_path(repo, packet_path)
-        files.write_exclusive(target, packet_bytes)
-        saved = files.read_bounded(target, files.PACKET_LIMIT)
-        if saved != packet_bytes or _packet(_json(saved), args.task_id) != packet_bytes:
-            files.fail("handoff_file_changed")
-        for path in result_paths:
-            target_result = files.checked_path(repo, path)
-            if os.path.lexists(target_result):
-                files.fail("handoff_destination_exists")
-        files.check_parents(parents)
-        from .review_answer_preparation import selected as answer_selected
-        collected = answer_selected(repo, packet)
-        result.update(ok=True, handoff=_requests(repo, args, packet_path, collected=collected))
-        if collected:
-            result["handoff"]["answer_protocol"] = "review-answer-v1"
-        if getattr(args, "operation", "prepare") == "prepare-finalization":
-            from task_governance_tool.review_finalization import prepare_intent
-            try:
-                intent = prepare_intent(repo, packet_path, result_paths, session_identity.capture_caller_identity())
-            except Exception as exc:
-                from task_governance_tool.review_handoff_scope import error_code as _code
-                files.fail(_code(exc))
-            entry = str(Path(__file__).parent.parent / "review_handoff.py")
-            result["handoff"]["finalization"] = intent
-            result["handoff"]["finalization_command"] = _shell([
-                sys.executable, "-B", entry, "finalize", "--repo=" + str(repo), "--task-id=" + args.task_id,
-                "--target-generation=" + str(intent["target_generation"])])
-            # The finalizer owns registration for this intent. Do not present
-            # an independent parent-side submission as another normal next step.
-            del result["handoff"]["submit_command"]
-        from task_governance_tool.review_preparation import publish_ready
-        try:
-            locator = publish_ready(repo, packet_path, result_paths, session_identity.capture_caller_identity(),
-                route="integrated" if getattr(args, "operation", "prepare") == "prepare-finalization" else "manual",
-                collection_requests=tuple(row["request"] for row in result["handoff"]["review_requests"]) if collected else ())
-        except Exception as exc:
-            from task_governance_tool.review_handoff_scope import error_code as _code
-            files.fail(_code(exc))
-        if locator is not None:
-            result["handoff"]["preparation"] = locator
+        handoff = _publish_packet(repo, args, packet, packet_bytes, publication_paths, caller, packet_proof=packet_proof)
+        result.update(ok=True, handoff=handoff)
         return result
     except (files.HandoffError, ReviewEvidenceError, TaskValidationError, VerificationReceiptError) as exc:
         code = exc.code

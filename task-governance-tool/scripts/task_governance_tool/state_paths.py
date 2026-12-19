@@ -12,13 +12,15 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
 
 STATE_PATH_FAILURE_MESSAGE = "project state could not be changed safely"
+PACKAGE_DEPLOYMENT_DIRECTORY_NAME = "package-deployment"
 _COPY_CHUNK_BYTES = 1024 * 1024
 
 EVIDENCE_DIRECTORY_NAME = "evidence"
@@ -37,6 +39,61 @@ _EVIDENCE_BUNDLE_FILENAME_PATTERN = re.compile(
 _EVIDENCE_INDEX_TEMP_FILENAME_PATTERN = re.compile(
     r"^\.taskgov-evidence-index-[a-z0-9_]{8}\.tmp$"
 )
+
+
+@dataclass
+class _PathReadObservation:
+    unavailable: bool = False
+
+
+_path_read_observation = ContextVar("path_read_observation", default=None)
+
+
+@contextmanager
+def observe_path_read_availability(*, enabled):
+    """Keep read failures visible to an opted-in caller across sanitized errors."""
+    parent = _path_read_observation.get()
+    observation = _PathReadObservation() if parent is not None or enabled else None
+    token = _path_read_observation.set(observation)
+    try:
+        yield observation
+    finally:
+        _path_read_observation.reset(token)
+        if parent is not None:
+            parent.unavailable |= observation.unavailable
+
+
+def unavailable_file_read(error):
+    return (isinstance(error, OSError)
+            and not isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+            and error.errno != errno.ELOOP
+            and (error.errno is not None or isinstance(error, (PermissionError, BlockingIOError, TimeoutError))))
+
+
+def record_unavailable_path_read():
+    observation = _path_read_observation.get()
+    if observation is not None:
+        observation.unavailable = True
+
+
+def record_path_read_error(error):
+    if unavailable_file_read(error):
+        record_unavailable_path_read()
+
+
+def observed_path_exists(path, *, follow_symlinks=True):
+    """Retain probe uncertainty in opted-in reads without changing normal probes."""
+    if _path_read_observation.get() is None:
+        return path.exists() if follow_symlinks else os.path.lexists(path)
+    inspect = path.stat if follow_symlinks else path.lstat
+    try:
+        inspect()
+    except OSError as error:
+        if unavailable_file_read(error):
+            record_unavailable_path_read()
+            raise
+        return False
+    return True
 _EVIDENCE_BUNDLE_TEMP_FILENAME_PATTERN = re.compile(
     r"^\.taskgov-evidence-bundle-[a-z0-9_]{8}\.tmp$"
 )
@@ -159,6 +216,7 @@ def _lstat(path: Path) -> os.stat_result:
     try:
         return path.lstat()
     except OSError as exc:
+        record_path_read_error(exc)
         raise _failure() from exc
 
 
@@ -187,6 +245,7 @@ def path_lexically_exists(path: Path) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
+        record_path_read_error(exc)
         raise _failure() from exc
     return True
 
@@ -260,6 +319,8 @@ def _open_no_follow(path: Path, flags: int, mode: int | None = None) -> int:
             return os.open(path, flags)
         return os.open(path, flags, mode)
     except OSError as exc:
+        if not flags & (os.O_WRONLY | os.O_RDWR):
+            record_path_read_error(exc)
         raise _failure() from exc
 
 
@@ -282,7 +343,8 @@ def _write_all(descriptor: int, data: bytes) -> None:
 def _same_file_identity(path: Path, identity: FileIdentity) -> bool:
     try:
         details = path.lstat()
-    except OSError:
+    except OSError as exc:
+        record_path_read_error(exc)
         return False
     return (
         not _is_reparse(details)
@@ -316,6 +378,21 @@ def _same_directory_identity(path: Path, identity: DirectoryIdentity) -> bool:
         and stat.S_ISDIR(details.st_mode)
         and _directory_identity(details) == identity
     )
+
+
+def _closed_created_file(path: Path, identity: FileIdentity, digest: str,
+                         *, root: Path, max_bytes: int) -> ValidatedFile:
+    """Share final adoption between direct creation and opaque file copying."""
+    # Some filesystems finalize last-write time on handle close. Retain the
+    # created object and every byte. Equal metadata is not proof that nobody
+    # rewrote the bytes and restored the timestamp after the writer closed.
+    if not _same_file_object(path, identity):
+        raise _failure()
+    published = hash_physical_file(path, root=root, expected_size=identity.size, max_bytes=max_bytes)
+    if ((published.identity.device, published.identity.inode) != (identity.device, identity.inode)
+            or published.sha256 != digest):
+        raise _failure()
+    return published
 
 
 def create_exclusive_durable_file(
@@ -368,13 +445,8 @@ def create_exclusive_durable_file(
             raise _failure()
         os.close(descriptor)
         descriptor = None
-        if not _same_file_identity(path, final_identity):
-            raise _failure()
-        return ValidatedFile(
-            path=Path(path),
-            identity=final_identity,
-            sha256=hashlib.sha256(data).hexdigest(),
-        )
+        return _closed_created_file(path, final_identity, hashlib.sha256(data).hexdigest(),
+                                    root=root, max_bytes=max_bytes)
     except Exception:
         if descriptor is not None:
             with suppress(OSError):
@@ -420,6 +492,7 @@ def hash_physical_file(
             try:
                 reader = reader_scope.__enter__()
             except OSError as exc:
+                record_path_read_error(exc)
                 raise _failure() from exc
             descriptor = reader.descriptor
             opened = os.fstat(descriptor)
@@ -429,6 +502,7 @@ def hash_physical_file(
                 try:
                     chunk = reader.read(_COPY_CHUNK_BYTES)
                 except OSError as exc:
+                    record_path_read_error(exc)
                     raise _failure() from exc
                 if not chunk:
                     break
@@ -481,6 +555,7 @@ def read_physical_file_bounded(
                         min(_COPY_CHUNK_BYTES, max_bytes + 1 - observed),
                     )
                 except OSError as exc:
+                    record_path_read_error(exc)
                     raise _failure() from exc
                 if not chunk:
                     break
@@ -582,16 +657,11 @@ def copy_physical_file_exclusive(
         source_descriptor = None
         os.close(destination_descriptor)
         destination_descriptor = None
-        if (
-            not _same_file_identity(source.path, source.identity)
-            or not _same_file_identity(destination, destination_identity)
-        ):
+        published = _closed_created_file(destination, destination_identity, source.sha256,
+                                         root=destination_root, max_bytes=max_bytes)
+        if not _same_file_identity(source.path, source.identity):
             raise _failure()
-        return ValidatedFile(
-            path=Path(destination),
-            identity=destination_identity,
-            sha256=source.sha256,
-        )
+        return published
     except Exception:
         for descriptor in (source_descriptor, destination_descriptor):
             if descriptor is not None:

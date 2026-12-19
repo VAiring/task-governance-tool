@@ -14,6 +14,7 @@ from .usage_reconciliation_membership import replace_contribution, replace_admis
 from .usage_reconciliation_ranges import consumers
 from .usage_reconciliation_turns import _document
 from .usage_values import UsageError
+from . import usage_unknown_membership
 
 
 TABLES = (
@@ -73,9 +74,7 @@ def apply_turn(connection, thread, turn):
     clock = current[0] if current else None
     keys = {tuple(row) for row in connection.execute("SELECT response.provider,response.response_id FROM usage_responses response "
         "LEFT JOIN usage_conflicts conflict USING(provider,response_id) WHERE response.thread_id=? AND response.turn_id=? AND conflict.response_id IS NULL", (thread, turn))}
-    unknown = {tuple(row) for row in connection.execute("SELECT DISTINCT u.provider,u.response_id FROM json_each(?) wanted "
-        "CROSS JOIN usage_reconcile_unknown u ON u.provider=json_extract(wanted.value,'$[0]') AND u.response_id=json_extract(wanted.value,'$[1]') "
-        "WHERE u.kind IN ('base','order','uncertainty')", (encode(sorted(keys)).decode(),))}
+    unknown = usage_unknown_membership.base_responses(connection, keys)
     local_keys = {tuple(row) for row in connection.execute("SELECT provider,response_id FROM usage_reconcile_positions WHERE thread_id=? AND turn_id=?", (thread, turn))}
     positions = {(row["provider"], row["response_id"]): (row["clock"], row["turn_id"], row["ordinal"])
         for row in connection.execute("SELECT position.* FROM json_each(?) wanted CROSS JOIN usage_reconcile_last_positions position "

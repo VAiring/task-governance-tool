@@ -97,6 +97,30 @@ def stage_tree_change(repo: Path, change: str) -> None:
 
 
 class GitSnapshotTests(unittest.TestCase):
+    def test_material_comparison_keeps_stage_identity_across_head_changes(self):
+        from task_governance_tool import git_snapshot as source
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            base = init_git_repo(repo)
+            (repo / "tracked.txt").write_text("reviewed\n", encoding="utf-8")
+            git(repo, "add", "tracked.txt")
+            old = capture_git_snapshot(repo)
+            commit = commit_tree(repo, git(repo, "write-tree").stdout.strip(), base, message="Publish old material")
+            git(repo, "update-ref", "HEAD", commit)
+            current = capture_git_snapshot(repo)
+            targets = [(base, old.fingerprint), (commit, current.fingerprint)]
+            with patch.object(source, "stream_index_fingerprint", wraps=source.stream_index_fingerprint) as stream:
+                self.assertTrue(source.staged_material_matches_earlier(repo, base_revision=commit,
+                    fingerprint=current.fingerprint, earlier=targets))
+                stream.assert_called_once()
+            git(repo, "update-index", "--chmod=+x", "tracked.txt")
+            changed = capture_git_snapshot(repo)
+            self.assertFalse(source.staged_material_matches_earlier(repo, base_revision=commit,
+                fingerprint=changed.fingerprint, earlier=targets))
+            with self.assertRaises(GitSnapshotError):
+                source.staged_material_matches_earlier(repo, base_revision=commit,
+                    fingerprint=current.fingerprint, earlier=targets)
+
     def test_completion_stream_rejects_malformed_partial_conflicting_and_overlong_records(self):
         from task_governance_tool import git_snapshot as source
         with tempfile.TemporaryDirectory() as temporary:

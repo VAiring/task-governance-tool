@@ -367,6 +367,7 @@ class ReviewPacketTests(unittest.TestCase):
                 "- state-transition and completion-gate integrity\n"
                 "- privacy and target-project safety\n"
                 "- verification sufficiency and regression risk\n"
+                "- performance as input or history grows: trace repeated reads, validation and full scans in the changed operation\n"
                 "- Exact target: do not return PASS unless the orchestrator "
                 "provides the exact review material plus evidence binding it "
                 "to review_target.value; the fingerprint alone cannot "
@@ -496,9 +497,8 @@ class ReviewPacketTests(unittest.TestCase):
 
             # This independent Task needs its own owner under the session-slot
             # contract; the first Task intentionally remains review-pending.
-            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000099"}):
+            with mock.patch.object(os, "environ", {**os.environ, "CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000099"}):
                 revision_zero_id = add_task(db, repo, title="Revision zero", contract=False)
-            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000099"}):
                 set_target(db, repo, revision_zero_id, kind="external_revision", revision="external-zero")
             revision_zero_packet = json_payload(
                 prepare(db, repo, revision_zero_id)

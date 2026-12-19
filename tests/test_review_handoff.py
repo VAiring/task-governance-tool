@@ -42,6 +42,19 @@ def packet_for(payload):
 
 
 class HandoffBoundaryTests(unittest.TestCase):
+    def test_retained_finalize_spellings_are_read_only(self):
+        for flags in ([], ["--check"]):
+            with self.subTest(flags=flags), mock.patch.object(handoff.files, "emit_json", return_value=True), mock.patch(
+                "task_governance_tool.review_finalization.Finalizer",
+            ) as finalizer, mock.patch("task_governance_tool.debug_log.operation_scope") as scope:
+                finalizer.return_value.execute.return_value = {"ok": True}
+                self.assertEqual(handoff.main([
+                    "finalize", "--repo", str(Path.cwd()), "--task-id", "tg_task_1234567890abcdef",
+                    "--target-generation", "1", *flags,
+                ]), 0)
+                finalizer.return_value.execute.assert_called_once_with(check=True)
+                self.assertIs(scope.call_args.kwargs["read_only"], True)
+
     def test_shared_consumers_do_not_import_the_cli_entry(self):
         package = Path(handoff.__file__).parent
         for path in package.rglob("*.py"):
@@ -203,17 +216,22 @@ class ReviewHandoffFilesTests(unittest.TestCase):
 
     def test_shared_repository_failure_is_sanitized_without_swallowing_programming_errors(self):
         from task_governance_tool.review_wait_runtime.review_wait_repository import RepositoryError
+        from task_governance_tool.sqlite_connection import StorageError
 
         before = file_snapshot(self.root)
-        output = io.StringIO()
-        with mock.patch.object(originals, "submission", side_effect=RepositoryError("private diagnostic")), \
-             redirect_stdout(output):
-            code = handoff.main(["submit", "--repo", str(self.root), "--packet", self.packet, self.output])
-        result = json.loads(output.getvalue())
-        self.assertEqual((code, result["code"], result["registration_status"]),
-                         (1, "handoff_state_unavailable", "not_started"))
-        self.assertNotIn("private diagnostic", output.getvalue())
-        self.assertEqual(file_snapshot(self.root), before)
+        errors = (RepositoryError("private diagnostic"), StorageError("evidence_ledger_inconsistent", "private diagnostic"))
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                output = io.StringIO()
+                with mock.patch.object(originals, "submission", side_effect=error), redirect_stdout(output), \
+                     mock.patch.object(handoff.subprocess, "run") as child:
+                    code = handoff.main(["submit", "--repo", str(self.root), "--packet", self.packet, self.output])
+                child.assert_not_called()
+                result = json.loads(output.getvalue())
+                self.assertEqual((code, result["code"], result["registration_status"]),
+                                 (1, "handoff_state_unavailable", "not_started"))
+                self.assertNotIn("private diagnostic", output.getvalue())
+                self.assertEqual(file_snapshot(self.root), before)
         with mock.patch.object(originals, "submission", side_effect=RuntimeError("programming defect")), \
              self.assertRaises(RuntimeError):
             handoff.main(["submit", "--repo", str(self.root), "--packet", self.packet, self.output])

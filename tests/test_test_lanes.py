@@ -679,6 +679,7 @@ class TestLanePolicyTests(unittest.TestCase):
                 "test_cli_help", "test_os_artifact_operations",
                 "test_os_runner_preparation",
                 "test_os_runner_process", "test_os_runner_process_failures",
+                "test_runner_native_candidate",
                 "test_setup_state_separation", "test_state_resolver",
                 "test_state_separation",
                 "test_state_transition_primitives", "test_review_handoff",
@@ -726,6 +727,12 @@ class TestLanePolicyTests(unittest.TestCase):
             "test_qualified_old_executables_refuse_real_setup_retirement_barrier",
             PLATFORM_ORDINARY_TEST_IDS,
         )
+        folder_cases = {
+            "test_task_work_folders.WorkFolderBoundaryTests."
+            "test_parent_substitution_at_mkdir_cannot_redirect_creation",
+            "test_task_work_folders.WorkFolderBoundaryTests."
+            "test_posix_work_root_stays_bound_to_the_pinned_project",
+        }
         for platform in ("win32", "linux", "darwin"):
             with self.subTest(platform=platform):
                 expected = tuple(
@@ -744,11 +751,13 @@ class TestLanePolicyTests(unittest.TestCase):
                         )
                     )
                 )
+                selected = tuple(case.id() for case in flatten_suite(
+                    platform_smoke_suite(inventory, runtime_platform=platform)
+                ))
+                self.assertEqual(selected, expected)
                 self.assertEqual(
-                    tuple(case.id() for case in flatten_suite(
-                        platform_smoke_suite(inventory, runtime_platform=platform)
-                    )),
-                    expected,
+                    folder_cases.intersection(selected),
+                    folder_cases if platform in ("linux", "darwin") else set(),
                 )
         with mock.patch("tools.test_lanes.PLATFORM_ORDINARY_TEST_IDS", ("missing.test",)):
             assert_lane_error(

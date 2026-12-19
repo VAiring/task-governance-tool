@@ -18,12 +18,12 @@ from task_governance_tool.state_paths import (
 )
 from task_governance_tool.storage import connect_initialized_readonly
 from task_governance_tool.usage_evidence import encode, MAX_DOCUMENT_BYTES
-from task_governance_tool.usage_reconciliation_repository import UsageReconciliationRepository
+from task_governance_tool.usage_integer_repository import UsageIntegerReconciliationRepository
 from task_governance_tool.usage_values import UsageError
 
 
 def repository_for(target):
-    return UsageReconciliationRepository(target.resolved_usage_database, target.project.project_id,
+    return UsageIntegerReconciliationRepository(target.resolved_usage_database, target.project.project_id,
                                    target.binding_path_hash, target.binding_generation)
 
 

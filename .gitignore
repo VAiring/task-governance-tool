@@ -35,6 +35,7 @@ dist/
 *.egg-info/
 
 # Local logs, scratch outputs, and editor/OS files.
+/tests/local_probe_*.py
 # Repository-root temporary test projects must not be scanned as Git changes.
 /.tmp-*/
 *.log

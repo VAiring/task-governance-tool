@@ -14,6 +14,7 @@ from .review_answer_values import basis_digest, validate_basis
 from .review_preparation_repository import PreparationRepository
 from .review_handoff_scope import resolve
 from .review_wait_runtime.continuation_transition_repository import TransitionRepository
+from .review_wait_runtime.review_wait_repository import review_read
 from .state_paths import path_lexically_exists
 
 
@@ -37,11 +38,11 @@ def choose_protocol(scope,packet, *, migrate_legacy_reviewers=False):
     return "review-answer-v1"
 
 
-def requests_for(repo, root, record, transition, *, records_only=False):
+def requests_for(repo, root, record, transition, *, records_only=False, export_packet_digest=None):
     directory=transition.packet_path.rsplit("/",1)[0]
     generated=preparation._requests(repo,SimpleNamespace(directory=directory,reviewers=len(record.selected),
         records_only=records_only,task_id=record.basis["task_id"]),transition.packet_path,
-        collected=transition.answer_protocol=="review-answer-v1")
+        collected=transition.answer_protocol=="review-answer-v1", export_packet_digest=export_packet_digest)
     for request,choice in zip(generated["review_requests"],record.selected):
         request["session_id"]=choice.session_id
         request["request"]+=("\n\nExplicit continuation: "+choice.action+". Reason: "+choice.reason
@@ -54,8 +55,9 @@ def collection_path(paths, root, continuation_id):
     return paths.review_answer_collection_store(basis["parent_session_id"],basis["task_id"],basis["target_generation"],root.preparation_id,continuation_id)
 
 
-def expected_bases(repo, root, record, transition, raw, *, records_only=False):
-    requests=requests_for(repo,root,record,transition,records_only=records_only)["review_requests"]
+def expected_bases(repo, root, record, transition, raw, *, records_only=False, export_packet_digest=None):
+    requests=requests_for(repo,root,record,transition,records_only=records_only,
+        export_packet_digest=export_packet_digest)["review_requests"]
     identity=dict(continuation_id=record.continuation_id,sequence=record.sequence,selection_digest=transition.selection_digest)
     return tuple(validate_basis(dict(version=2,preparation_id=root.preparation_id,packet_digest="sha256:"+sha256(raw).hexdigest(),
         request_digest="sha256:"+sha256(request["request"].encode("utf-8")).hexdigest(),protocol="review-answer-v1",
@@ -76,7 +78,7 @@ def issued_bases(root, transition, records):
     return bases
 
 
-def initialize(scope, record, transition, raw):
+def initialize(scope, record, transition, raw, *, export_packet_digest=None):
     if transition.answer_protocol != "review-answer-v1":
         return ()
     if transition.phase in ("prepared","published"):
@@ -89,7 +91,8 @@ def initialize(scope, record, transition, raw):
         # Never recreate that issued intent from today's request generator.
         expected=issued_bases(scope.root,transition,repository.read())
     else:
-        expected=expected_bases(scope.repo,scope.root,record,transition,raw,records_only=getattr(scope,"records_only",False))
+        expected=expected_bases(scope.repo,scope.root,record,transition,raw,
+            records_only=getattr(scope,"records_only",False), export_packet_digest=export_packet_digest)
     def admit():
         from . import review_continuation_handoff_repository as core
         state=core.read_state(scope.target,record.basis["task_id"],scope.caller)
@@ -135,51 +138,94 @@ def retained_admission(scope, continuation_id, entries):
         yield tuple(sorted(captures,key=lambda item:item[0]["session_id"]))
 
 
-def locate_continuation(repo, packet_path, packet_raw, packet, *, admitted=None, current=True):
+def locate_continuation(repo, packet_path, packet_raw, packet, *, admitted=None, current=True, result_paths=()):
     context=packet.get("review_session_context",{})
     if context.get("version")!=2:
         return None
     if admitted is not None:
-        return locate_from_preparation(repo,*admitted,packet_path,packet_raw,packet,current=current)
+        return locate_from_preparation(repo, *admitted, packet_path, packet_raw, packet,
+                                       current=current, result_paths=result_paths)
     resolution=resolve(repo,writing=False)
     # The Packet identifies the owner only through its immutable preparation;
     # use the live basis reader, never infer it from the invoker's session.
     from .review_wait_basis_repository import read_review_basis
     from .storage import connect_initialized_readonly
-    with closing(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
         basis=read_review_basis(connection,project_id=resolution.target.project.project_id,task_id=packet["task"]["task_id"])
     root=PreparationRepository(resolution.paths.review_preparation_store(basis["parent_session_id"],basis["task_id"],basis["target_generation"])).read_current()
     if root.preparation_id!=context["preparation_id"] or root.basis!=basis:
         files.fail("review_continuation_conflict")
-    return locate_from_preparation(repo,resolution,root,packet_path,packet_raw,packet,current=current)
+    return locate_from_preparation(repo, resolution, root, packet_path, packet_raw, packet,
+                                   current=current, result_paths=result_paths)
 
 
-def locate_from_preparation(repo,resolution,root,packet_path,packet_raw,packet,*,current=False):
+class FramingHistory:
+    """One read-only source inventory. Never retained by a collection service."""
+
+    def __init__(self, resolution, root):
+        self.resolution, self.root = resolution, root
+        self.store = self.rounds = self.native = None
+
+    def transition(self, continuation_id):
+        if self.store is None:
+            basis = self.root.basis
+            self.store = TransitionRepository(self.resolution.paths.review_continuation_store(
+                basis["parent_session_id"], basis["task_id"], basis["target_generation"]))
+            self.rounds = self.store.read()
+            self.index = {row.continuation_id: row for row in self.rounds}
+            if len(self.index) != len(self.rounds):
+                files.fail("review_continuation_conflict")
+        if continuation_id not in self.index:
+            files.fail("review_continuation_conflict")
+        return self.index[continuation_id]
+
+    def _native_records(self):
+        from . import review_continuation_handoff_repository as core
+        from .session_identity import CallerIdentity
+        basis = self.root.basis
+        state = core.read_state(self.resolution.target, basis["task_id"], CallerIdentity(basis["parent_session_id"]))
+        if state.basis != basis:
+            files.fail("review_continuation_conflict")
+        return {row.continuation_id: row for row in state.records}
+
+    def require_current(self, continuation_id):
+        if self.native is None:
+            self.native = self._native_records()
+        if continuation_id not in self.native or self.native[continuation_id].basis != self.root.basis:
+            files.fail("review_continuation_conflict")
+
+    def confirm(self):
+        if ((self.store is not None and self.store.read() != self.rounds)
+                or (self.native is not None and self._native_records() != self.native)):
+            files.fail("review_continuation_conflict")
+
+
+def locate_from_preparation(repo, resolution, root, packet_path, packet_raw, packet, *, current=False, result_paths=(),
+                            framing=None):
     """Use an already admitted immutable root, including historical reporting."""
     context=packet.get("review_session_context",{})
     if context.get("version")!=2:
         return None
     basis=root.basis
-    history=TransitionRepository(resolution.paths.review_continuation_store(basis["parent_session_id"],basis["task_id"],basis["target_generation"])).read()
-    matches=[row for row in history if row.continuation_id==context["continuation_id"]]
-    if len(matches)!=1:
+    history = framing if framing is not None else FramingHistory(resolution, root)
+    if history.root is not root or history.resolution is not resolution:
         files.fail("review_continuation_conflict")
-    transition=matches[0]
-    if transition.answer_protocol=="legacy":
-        return None
+    transition = history.transition(context["continuation_id"])
     from .review_continuation import basis_digest
-    if (transition.phase not in ("prepared","published") or transition.packet_path!=packet_path or transition.packet_digest!=sha256(packet_raw).hexdigest()
-        or transition.basis_digest!=basis_digest(basis) or context.get("project_id")!=basis["project_id"] or context.get("execution_id")!=basis["execution_id"]
-        or transition.preparation_id!=root.preparation_id or transition.continuation_sequence!=context["continuation_sequence"]):
+    if (transition.phase not in ("prepared", "published") or transition.packet_path != packet_path
+            or transition.packet_digest != sha256(packet_raw).hexdigest()
+            or transition.basis_digest != basis_digest(basis) or context.get("project_id") != basis["project_id"]
+            or context.get("execution_id") != basis["execution_id"]
+            or transition.preparation_id != root.preparation_id or context.get("preparation_id") != root.preparation_id
+            or transition.continuation_sequence != context["continuation_sequence"]
+            or any(path not in transition.result_paths for path in result_paths)):
         files.fail("review_continuation_conflict")
+    if transition.answer_protocol == "legacy":
+        # Legacy has no collection store. Its frozen issuance is still required.
+        return None
     store=CollectionRepository(collection_path(resolution.paths,root,transition.continuation_id))
     collection=store.read()  # Absence/corruption stays closed; no initialization.
     bases=issued_bases(root,transition,collection)
     if current:
-        from . import review_continuation_handoff_repository as core
-        from .session_identity import CallerIdentity
-        state=core.read_state(resolution.target,basis["task_id"],CallerIdentity(basis["parent_session_id"]))
-        native=next((row for row in state.records if row.continuation_id==transition.continuation_id),None)
-        if state.basis!=basis or native is None or native.basis!=basis:
-            files.fail("review_continuation_conflict")
+        history.require_current(transition.continuation_id)
     return resolution,root,bases

@@ -449,6 +449,68 @@ class RunnerGitTests(unittest.TestCase):
                     TARGET_UNSUPPORTED_MESSAGE,
                 )
 
+    def test_candidate_checks_full_tree_before_manual_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = self.make_repo(temporary)
+            self.seed_commit(repo, {"base": b"data"})
+            blob = git(repo, "rev-parse", "HEAD:base").stdout.decode().strip()
+            git(repo, "update-index", "--add", "--cacheinfo", "120000", blob, "a-link")
+            deep_path = "/".join(["d"] * TARGET_DEPTH_LIMIT + ["f"])
+            git(repo, "update-index", "--add", "--cacheinfo", "100644", blob, deep_path)
+            revision = commit(repo, "mixed tree")
+            for observe, args in (
+                (observe_staged_runner_target, (repo,)),
+                (observe_commit_runner_target, (repo, revision)),
+            ):
+                with self.subTest(kind=observe.__name__):
+                    self.assert_git_error(
+                        lambda: observe(*args, check_fallback=True),
+                        "target_too_large", TARGET_ERROR_MESSAGE,
+                    )
+                    # The active observer retains its first-unsupported result.
+                    self.assert_git_error(lambda: observe(*args), "target_unsupported", TARGET_UNSUPPORTED_MESSAGE)
+
+    def test_candidate_mixed_bounds_and_uncertainty_precede_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = self.make_repo(temporary)
+            head = self.seed_commit(repo, {"b/file": b"data", "c/file": b"data"})
+            artifact = git_module.observe_staged_git_manifest(repo)
+            blob = git(repo, "rev-parse", "HEAD:b/file").stdout.strip()
+            leaf = git_module.GitSnapshotEntry
+
+            def collect(entries, *, stale=False):
+                def stream(consume):
+                    for entry in entries:
+                        consume(entry)
+                    return mock.Mock(entry_count=len(entries), fingerprint=None if stale else artifact.target_value)
+                return git_module._collect_target_entries(stream, artifact=artifact, fallback_repo=repo)
+
+            files = (leaf(b"100644", blob, b"b/file"), leaf(b"100755", blob, b"c/file"))
+            with mock.patch.object(git_module, "_batch_object_sizes") as sizes:
+                self.assertEqual(len(collect(files)[0]), 2)
+                sizes.assert_not_called()
+            for name, entries in (
+                ("gitlink", (leaf(b"160000", head.encode(), b"a"), *files)),
+                ("link last", (*files, leaf(b"120000", blob, b"z"))),
+                ("collision", (leaf(b"100644", blob, b"B/file"), *files)),
+            ):
+                with self.subTest(name=name):
+                    for limit, value in (
+                        ("TARGET_FILE_LIMIT", 1), ("TARGET_DIRECTORY_LIMIT", 1),
+                        ("TARGET_DEPTH_LIMIT", 1), ("TARGET_TOTAL_BYTE_LIMIT", 7),
+                    ):
+                        with self.subTest(limit=limit), mock.patch.object(git_module, limit, value):
+                            self.assert_git_error(lambda: collect(entries), "target_too_large", TARGET_ERROR_MESSAGE)
+                    self.assert_git_error(lambda: collect(entries), "target_unsupported", TARGET_UNSUPPORTED_MESSAGE)
+                    with mock.patch.object(
+                        git_module, "_batch_object_sizes", side_effect=git_module.VerificationRunnerGitUnavailable,
+                    ) as sizes:
+                        self.assert_git_error(lambda: collect(entries, stale=True), "target_stale", TARGET_STALE_MESSAGE)
+                        sizes.assert_not_called()
+                        with self.assertRaises(git_module.VerificationRunnerGitUnavailable):
+                            collect(entries)
+                        sizes.assert_called_once()
+
     def test_sparse_index_and_material_bounds_are_classified_exactly(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = self.make_repo(temporary)
@@ -570,7 +632,7 @@ class RunnerGitTests(unittest.TestCase):
                 git_module.subprocess, "run", return_value=completed
             ):
                 self.assertEqual(
-                    git_module._batch_object_sizes(repo, observed),
+                    git_module._batch_object_sizes(repo, (observed.entries[0].object_id,)),
                     ((observed.entries[0].object_id, TARGET_TOTAL_BYTE_LIMIT),),
                 )
 
@@ -585,7 +647,7 @@ class RunnerGitTests(unittest.TestCase):
                 git_module.subprocess, "run", return_value=completed
             ):
                 self.assert_git_error(
-                    lambda: git_module._batch_object_sizes(repo, observed),
+                    lambda: git_module._batch_object_sizes(repo, (observed.entries[0].object_id,)),
                     "target_too_large",
                     TARGET_ERROR_MESSAGE,
                 )
@@ -631,18 +693,77 @@ class RunnerGitTests(unittest.TestCase):
                         TARGET_UNSUPPORTED_MESSAGE,
                     )
 
+    def test_second_capture_read_failure_preserves_unavailable_for_both_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = self.make_repo(temporary)
+            revision = self.seed_commit(repo, {"only.txt": b"observed"})
+            for name, arguments, observe in (
+                ("observe_git_commit_manifest", (repo, revision), observe_commit_runner_target),
+                ("observe_staged_git_manifest", (repo,), observe_staged_runner_target),
+            ):
+                with self.subTest(name=name):
+                    initial = getattr(git_module, name)(*arguments)
+                    timeout = subprocess.TimeoutExpired("git", 1)
+                    with mock.patch.object(git_module, name, side_effect=[initial, timeout]) as capture:
+                        with self.assertRaises(git_module.VerificationRunnerGitUnavailable):
+                            observe(*arguments)
+                    self.assertEqual(capture.call_count, 2)
+
+    def test_changed_git_identity_precedes_tree_reads_at_both_captures(self):
+        from task_governance_tool import artifact_manifest
+
+        for change in ("staged", "head", "commit"):
+            for repeat in (False, True):
+                with self.subTest(change=change, repeat=repeat), tempfile.TemporaryDirectory() as temporary:
+                    repo = self.make_repo(temporary)
+                    revision = self.seed_commit(repo, {"base.txt": b"base"})
+                    if change == "commit":
+                        expected = observe_commit_runner_target(repo, revision).artifact
+                        def recapture():
+                            return observe_commit_runner_target(repo, "HEAD", expected=expected)
+                    else:
+                        expected = observe_staged_runner_target(repo).artifact
+                        def recapture():
+                            return observe_staged_runner_target(repo, expected=expected)
+
+                    def change_revision():
+                        (repo / "new.txt").write_bytes(b"new")
+                        git(repo, "add", "new.txt")
+                        if change != "staged":
+                            commit(repo, "next")
+
+                    read_tree = artifact_manifest._commit_tree
+                    tree_reads = []
+                    def tree_probe(*args, **kwargs):
+                        if not repeat or kwargs["stale"]:
+                            self.fail("read the Git tree after observing a different identity")
+                        tree_reads.append(True)
+                        return read_tree(*args, **kwargs)
+
+                    if not repeat:
+                        change_revision()
+                    with mock.patch.object(artifact_manifest, "_commit_tree", side_effect=tree_probe), \
+                            mock.patch.object(artifact_manifest, "_require_manifest_objects",
+                                              side_effect=lambda *_: change_revision() if repeat else None):
+                        error = self.assert_git_error(recapture, "target_stale", TARGET_STALE_MESSAGE)
+                    self.assertNotIsInstance(error, git_module.VerificationRunnerGitUnavailable)
+                    self.assertEqual(bool(tree_reads), repeat)
+
     def test_target_drift_and_object_loss_fail_closed(self):
+        from task_governance_tool import artifact_manifest
+
         with tempfile.TemporaryDirectory() as temporary:
             repo = self.make_repo(temporary)
             self.seed_commit(repo, {"tracked.txt": b"base\n"})
             observed = observe_staged_runner_target(repo)
             (repo / "late.txt").write_bytes(b"late\n")
             git(repo, "add", "late.txt")
-            self.assert_git_error(
-                lambda: preflight_runner_material(repo, observed),
-                "target_stale",
-                TARGET_STALE_MESSAGE,
-            )
+            with mock.patch.object(artifact_manifest, "_require_manifest_objects",
+                                   side_effect=subprocess.TimeoutExpired("git", 1)) as lookup:
+                error = self.assert_git_error(lambda: preflight_runner_material(repo, observed),
+                                              "target_stale", TARGET_STALE_MESSAGE)
+                self.assertNotIsInstance(error, git_module.VerificationRunnerGitUnavailable)
+                lookup.assert_not_called()
 
         with tempfile.TemporaryDirectory() as temporary:
             repo = self.make_repo(temporary)

@@ -35,6 +35,7 @@ REASONS = _BOOTSTRAP_REASONS | HOST_BOUNDARY_REASONS | DIRECT_REASONS | PROJECT_
     "review_continuation_conflict", "review_continuation_basis_changed",
     "review_continuation_effect_unknown", "review_continuation_worker_exit_unknown",
     "review_continuation_cleanup_required",
+    "legacy_finalization_entry_retired",
 })
 
 

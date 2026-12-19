@@ -608,18 +608,123 @@ class ManualContinuationRecoveryTests(RecoveryAssertions, unittest.TestCase):
 
 
 class IntegratedContinuationRecoveryTests(RecoveryAssertions, unittest.TestCase):
-    def setUp(self):
-        fixture = self.enterContext(review_fixture(schema_version=29, contract=None))
-        self.repo, self.db, self.task_id = fixture.repo, fixture.db, fixture.task_id
-        self.target, self.basis = fixture.target, fixture.basis
-        self.caller, self.packet = fixture.caller, fixture.packet
-
+    setUp = integrated.FinalizationContinuationTests.setUp
     physical = integrated.FinalizationContinuationTests.physical
     publish = integrated.FinalizationContinuationTests.publish
     git = integrated.FinalizationContinuationTests.git
     ready = integrated.FinalizationContinuationTests.ready
     call = integrated.FinalizationContinuationTests.call
     save_actor = integrated.FinalizationContinuationTests.save_actor
+
+    def assert_resume_report_rejects_unpublished_fence(self, *, after_projection):
+        from task_governance_tool.review_finalization import FinalizationError, Finalizer, resume_basis_digest
+
+        self.ready()
+        self.save_actor(B, "reviews/packet.json", "reviews/b.json")
+        current = self.journal.read()
+        head = self.git("rev-parse", "HEAD")
+        finalizer = Finalizer(self.repo, self.task_id, self.caller, generation=self.basis["target_generation"])
+        original_project = finalizer._project_result
+        authorize = mock.Mock()
+
+        def publish_fence():
+            self.interrupted(continuation.core, "admit", after=False)
+            self.assertEqual(self.journal.read(), current)
+            self.assertEqual(TransitionRepository(self.root / "transition.sqlite").read()[-1].phase, "fenced")
+
+        def project(**options):
+            if not after_projection:
+                publish_fence()
+            report = original_project(**options)
+            if after_projection:
+                publish_fence()
+            return report
+
+        with mock.patch.object(finalizer, "_project_result", side_effect=project), \
+                self.assertRaisesRegex(FinalizationError, "review_continuation_conflict"):
+            finalizer.execute(resume_registered=True, authorize_unstarted_registration=authorize,
+                              expected_resume_basis=resume_basis_digest(current))
+        authorize.assert_not_called()
+        self.assertEqual(self.journal.read(), current)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_resume_validates_a_fence_before_projecting_the_report(self):
+        self.assert_resume_report_rejects_unpublished_fence(after_projection=False)
+
+    def test_resume_checks_fence_again_after_projecting_the_report(self):
+        self.assert_resume_report_rejects_unpublished_fence(after_projection=True)
+
+    def test_resume_serializes_closing_report_check_with_continuation_admission(self):
+        from task_governance_tool.review_finalization import Finalizer, resume_basis_digest
+
+        self.ready()
+        self.save_actor(B, "reviews/packet.json", "reviews/b.json")
+        current = self.journal.read()
+        head = self.git("rev-parse", "HEAD")
+        finalizer = Finalizer(self.repo, self.task_id, self.caller, generation=self.basis["target_generation"])
+        original_project = finalizer._project_result
+        original_match_active = finalizer._match_active
+        authorize = mock.Mock()
+        concurrent_attempts = []
+        projected = False
+
+        def project(**options):
+            nonlocal projected
+            report = original_project(**options)
+            projected = True
+            return report
+
+        def match_active(record, *, wait=None):
+            original_match_active(record, wait=wait)
+            if projected:
+                # Try the public admission after the old transition was observed
+                # but before core is read. Never let native admission hide a fence.
+                with mock.patch.object(continuation.core, "admit", side_effect=RuntimeError("stop before native admission")) as admit:
+                    concurrent_attempts.append(self.call())
+                admit.assert_not_called()
+
+        with mock.patch.object(finalizer, "_project_result", side_effect=project), \
+                mock.patch.object(finalizer, "_match_active", side_effect=match_active):
+            result = finalizer.execute(resume_registered=True, authorize_unstarted_registration=authorize,
+                                       expected_resume_basis=resume_basis_digest(current))
+
+        self.assertEqual(len(concurrent_attempts), 1)
+        self.assert_not_ready(concurrent_attempts[0])
+        self.assertEqual(concurrent_attempts[0]["errors"][0]["code"], "writer_busy")
+        self.assertEqual(result["stages"], dict(registration="not_started", commit="not_started", completion="not_started"))
+        authorize.assert_not_called()
+        self.assertEqual(self.journal.read(), current)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.interrupted(continuation.core, "admit", after=False)
+        self.assertEqual(TransitionRepository(self.root / "transition.sqlite").read()[-1].phase, "fenced")
+
+    def test_resume_withholds_report_when_closing_lease_is_busy(self):
+        from contextlib import ExitStack
+        from task_governance_tool.review_finalization import FinalizationError, Finalizer, resume_basis_digest
+
+        self.ready()
+        self.save_actor(B, "reviews/packet.json", "reviews/b.json")
+        current = self.journal.read()
+        finalizer = Finalizer(self.repo, self.task_id, self.caller, generation=self.basis["target_generation"])
+        original_project = finalizer._project_result
+        authorize = mock.Mock()
+        options = dict(resume_registered=True, authorize_unstarted_registration=authorize,
+                       expected_resume_basis=resume_basis_digest(current))
+
+        with ExitStack() as competing:
+            def project(**options):
+                report = original_project(**options)
+                competing.enter_context(self.journal.serial())
+                return report
+
+            with mock.patch.object(finalizer, "_project_result", side_effect=project), \
+                    self.assertRaisesRegex(FinalizationError, "writer_busy"):
+                finalizer.execute(**options)
+
+        self.assertEqual(finalizer.execute(**options)["stages"], dict(
+            registration="not_started", commit="not_started", completion="not_started"))
+        authorize.assert_not_called()
+        self.assertEqual(self.journal.read(), current)
 
     def test_fence_before_core_admission_blocks_old_finalizer_until_same_operation_recovers(self):
         from task_governance_tool.review_finalization import Finalizer
@@ -688,7 +793,7 @@ class IntegratedContinuationRecoveryTests(RecoveryAssertions, unittest.TestCase)
 class HistoricalRequestAssertions:
     """Real historical native target and joined offline worker; no host calls."""
 
-    def historical_fixture(self, *, continued=False, send_status="accepted", joined=True):
+    def historical_fixture(self, *, continued=False, send_status="accepted", joined=True, before_retarget=None):
         from datetime import timedelta
         from threading import Thread
         from uuid import uuid4
@@ -742,6 +847,8 @@ class HistoricalRequestAssertions:
             if continued == "ordinary":
                 with request.serial() as lease:
                     request.publish_without_wait(lease, request.read_rounds()[-1])
+        if before_retarget is not None:
+            before_retarget(request, direct, binding)
         self.fresh_target_preparation()
         return request, direct, binding
 
@@ -1048,17 +1155,190 @@ class ManualHistoricalRequestTests(HistoricalRequestAssertions, unittest.TestCas
 
 
 class IntegratedHistoricalRequestTests(HistoricalRequestAssertions, unittest.TestCase):
-    def setUp(self):
-        fixture = self.enterContext(review_fixture(schema_version=29, contract=None))
-        self.repo, self.db, self.task_id = fixture.repo, fixture.db, fixture.task_id
-        self.target, self.basis = fixture.target, fixture.basis
-        self.caller, self.packet = fixture.caller, fixture.packet
-
+    setUp = integrated.FinalizationContinuationTests.setUp
     physical = integrated.FinalizationContinuationTests.physical
     publish = integrated.FinalizationContinuationTests.publish
     git = integrated.FinalizationContinuationTests.git
     ready = integrated.FinalizationContinuationTests.ready
     call = integrated.FinalizationContinuationTests.call
+    save_actor = integrated.FinalizationContinuationTests.save_actor
+    state = RecoveryAssertions.state
+
+    def test_registered_managed_occurrence_keeps_its_original_prepared_transition(self):
+        from task_governance_tool import prior_notice_admission as admission, review_finalization
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+
+        def read_registered(request, direct, binding):
+            root = PreparationRepository(self.resolution.paths.review_preparation_store()).read_current()
+            path = self.root / "transition.sqlite"
+            transition, = TransitionRepository(path).read()
+            self.assertEqual(transition.phase, "prepared")
+            self.save_actor(B, root.packet_path, root.result_paths[1])
+            self.save_actor(A, transition.packet_path, transition.result_paths[0])
+            finalizer = review_finalization.Finalizer(self.repo, self.task_id, self.caller,
+                generation=self.basis["target_generation"])
+            report = finalizer.execute()
+            self.assertEqual(report["stages"]["registration"], "succeeded", report)
+            history = request.read_round_history()
+            attempt, = history[0]
+            self.assertEqual((attempt.phase, direct.read().timer_phase), ("closed", "deleted"))
+            placement = binding.project_id, binding.project_path_hash, binding.project_binding_generation
+            self.assertEqual(observe_closed_occurrence(self.resolution.paths, binding.parent_thread_id,
+                self.task_id, attempt, expected_placement=placement).state, "settled")
+            rounds = self.journal.read_rounds()
+            native = self.state().records
+            self.assertEqual(admission._settled_continuations(self.repo, self.resolution, path,
+                root, rounds, native, history), (transition,))
+            mismatched = replace(attempt, reviewers=((B, TURN),))
+            self.assertIsNone(admission._settled_continuations(self.repo, self.resolution, path,
+                root, rounds, native, ((mismatched,), history[1])))
+
+        self.historical_fixture(continued=True, before_retarget=read_registered)
+
+    def test_prior_notice_requires_known_send_after_a_closed_wait(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+
+        request, direct, binding = self.historical_fixture(continued=True, send_status="unknown")
+        attempts, _ = request.read_round_history()
+        latest, = attempts
+        self.assertEqual(latest.phase, "closed")
+        marker = direct.read()
+        self.assertEqual((marker.status, marker.timer_phase), ("unknown", "deleted"))
+        self.assertIsNotNone(marker.worker_stop_identity)
+        placement = binding.project_id, binding.project_path_hash, binding.project_binding_generation
+        cleanup = observe_closed_occurrence(self.resolution.paths, binding.parent_thread_id, self.task_id,
+                                            latest, expected_placement=placement)
+        self.assertEqual(cleanup.state, "unknown")
+
+    def test_registered_old_round_is_observed_after_new_target_continuation(self):
+        import sqlite3
+        from task_governance_tool import prior_notice_admission as admission, review_finalization
+
+        self.ready()
+        root = PreparationRepository(self.resolution.paths.review_preparation_store()).read_current()
+        transition_path = self.root / "transition.sqlite"
+        self.save_actor(B, root.packet_path, root.result_paths[1])
+        operation = self.call()
+        self.assertTrue(operation["ok"], operation)
+        old = TransitionRepository(transition_path).read()[-1]
+        self.save_actor(A, old.packet_path, old.result_paths[0])
+        with closing(sqlite3.connect(":memory:")) as restored:
+            restored.row_factory = sqlite3.Row
+            with closing(storage.connect_initialized_readonly(self.target)) as connection:
+                connection.backup(restored)
+            finalizer = review_finalization.Finalizer(self.repo, self.task_id, self.caller,
+                generation=self.basis["target_generation"])
+            report = finalizer.execute()
+            self.assertEqual(report["stages"]["registration"], "succeeded", report)
+            rounds = self.journal.read_rounds()
+            native = self.state().records
+            self.assertEqual(native[-1].state, "registered")
+            effects = []
+            with closing(storage.connect_initialized_readonly(self.target)) as connection:
+                admission._recorded_registrations(self.repo, self.resolution, connection, root, rounds,
+                    native, admission.answers.Settlement(), effects)
+                registered, = effects
+                self.assertEqual(registered.core_facts(connection)[0], rounds[-1].receipt_ids)
+            restored.execute("BEGIN")
+            with self.assertRaisesRegex(admission.files.HandoffError, "review_target_mismatch"):
+                registered.core_facts(restored)
+        self.fresh_target_preparation()
+        later = self.call()
+        self.assertTrue(later["ok"], later)
+        request = RequestRepository(self.root / "request.sqlite")
+        attempts, retained = request.read_round_history()
+        self.assertEqual(attempts, ())
+        self.assertEqual(retained[0], replace(old, phase="published"))
+        self.assertEqual(TransitionRepository(transition_path).read(), (old,))
+        self.assertEqual(admission._settled_continuations(self.repo, self.resolution, transition_path,
+            root, rounds, native, (attempts, retained)), (old,))
+        mismatch = replace(rounds[-1], reviewer_blocker="finalization_reviewer_mismatch",
+            reviewer_observations=((A, "old-completed-review-turn", "completed"),))
+        paths = self.resolution.paths
+        fresh_transition = paths.review_continuation_store
+        old_key = (root.basis["parent_session_id"], root.basis["task_id"], root.basis["target_generation"])
+        with mock.patch.object(paths, "review_continuation_store", side_effect=lambda *key:
+                transition_path if key == old_key else fresh_transition(*key)), \
+                closing(storage.connect_initialized_readonly(self.target)) as connection:
+            effects = []
+            _, recovered = admission._recorded_registrations(self.repo, self.resolution, connection,
+                root, (*rounds[:-1], mismatch), native, admission.answers.Settlement(), effects)
+            self.assertEqual(recovered, set(rounds[-1].receipt_ids))
+            self.assertTrue(effects[-1].core_facts(connection)[-1][0]["satisfied"])
+        wrong = replace(retained[0], packet_digest="0" * 64)
+        self.assertIsNone(admission._settled_continuations(self.repo, self.resolution, transition_path,
+            root, rounds, native, (attempts, (wrong, *retained[1:]))))
+
+    def test_unsubmitted_superseded_slots_do_not_hide_original_residue(self):
+        from task_governance_tool import prior_notice_admission as admission, review_finalization
+        from task_governance_tool.review_finalization_basis import FinalizationBasis
+
+        self.ready()
+        paths = self.resolution.paths
+        paths.review_source_operation_inventory = lambda *_: set()  # Legacy originals have no collection journal.
+        prep_path = paths.review_preparation_store()
+        transition_path = self.root / "transition.sqlite"
+        root = PreparationRepository(prep_path).read_current()
+        self.save_actor(A, root.packet_path, root.result_paths[0])
+        self.save_actor(B, root.packet_path, root.result_paths[1])
+        finalizer = review_finalization.Finalizer(self.repo, self.task_id, self.caller,
+            generation=self.basis["target_generation"])
+        first = finalizer.execute()
+        self.assertEqual(first["stages"]["registration"], "succeeded", first)
+        self.assertEqual(first["stages"]["commit"], "not_started", first)
+        start = self.journal.read()
+        self.raw = json.dumps(dict(version=1, reviewers=[dict(session_id=A, action="reassess",
+            prior_receipt_id=start.receipt_ids[0], reason="Reassess the registered original")])).encode()
+        pending = self.call()
+        self.assertTrue(pending["ok"], pending)
+        old = TransitionRepository(transition_path).read()[-1]
+        self.args.directory = "reviews/continue-2"
+        chosen = self.call()
+        self.assertTrue(chosen["ok"], chosen)
+        current = TransitionRepository(transition_path).read()[-1]
+        self.save_actor(A, current.packet_path, current.result_paths[0])
+        final = finalizer.execute()
+        self.assertEqual(final["stages"]["registration"], "succeeded", final)
+        self.assertEqual(final["stages"]["commit"], "not_started", final)
+        self.assertEqual(start.originals[0], self.journal.read().originals[0])
+        rows = self.state().records
+        self.assertEqual(tuple(row.state for row in rows), ("superseded", "registered"))
+        request = RequestRepository(paths.review_wait_request_store())
+        wait = request.read_round_history()
+        offer = SimpleNamespace(parent_id=self.caller.require(), branch=start.branch, commit_message=start.commit_message,
+            basis=SimpleNamespace(task_id=self.task_id, target_generation=self.basis["target_generation"],
+                execution_id=self.basis["execution_id"]),
+            handoff_basis=lambda: {key: start.basis[key] for key in FinalizationBasis.__dataclass_fields__
+                                   if key != "artifact_manifest_id"})
+        progress = SimpleNamespace(offer=offer)
+        all_receipts = {*start.receipt_ids, *self.journal.read().receipt_ids}
+        effects = []
+        with closing(storage.connect_initialized_readonly(self.target)) as connection:
+            def eligible():
+                return admission._parent_registration(self.repo, self.resolution, progress, all_receipts,
+                    connection, root.basis["artifact_manifest_id"], prep_path, self.journal.path,
+                    transition_path, rows, effects, wait)
+            self.assertTrue(eligible())
+            for effect in effects:
+                effect.core_facts(connection)
+            root_round, latest = self.journal.read_rounds()[0], self.journal.read()
+            with self.assertRaisesRegex(admission.files.HandoffError, "review_target_mismatch"):
+                admission._recorded_registrations(self.repo, self.resolution, connection, root,
+                    (root_round, replace(latest, receipt_ids=(root_round.receipt_ids[0],))),
+                    rows, admission.answers.Settlement(), [])
+            absent = self.repo / old.result_paths[0]
+            self.assertFalse(absent.exists())
+            sidecar = absent.with_name(absent.name + ".session.json")
+            sidecar.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(admission.files.HandoffError, "handoff_file_changed"):
+                eligible()
+            sidecar.unlink()
+            source = self.repo / current.result_paths[0]
+            raw = source.read_bytes()
+            source.unlink()
+            with self.assertRaises((FileNotFoundError, admission.files.HandoffError)):
+                eligible()
+            source.write_bytes(raw)
 
 
 if __name__ == "__main__":

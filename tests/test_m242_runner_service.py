@@ -220,6 +220,10 @@ class RunnerServiceFixture:
             ),
             skill_root=SKILL_ROOT,
         )
+        # The test database is injected, while the Runner takes the same
+        # project-local state lock used by a physical installation.
+        from task_governance_tool.state_resolver import canonical_state_paths
+        canonical_state_paths(SKILL_ROOT, repo=self.repo).state_root.mkdir()
 
     def authority(self):
         with closing(connect_initialized_readonly(self.target)) as connection:
@@ -1233,11 +1237,6 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                         r"private failure at C:\sensitive\runner-state"
                     )
                     failed_seam = mock.Mock(side_effect=failure)
-                    basis_results = (
-                        (True, False)
-                        if seam == "_persist_cleanup_only"
-                        else (True, True)
-                    )
                     patchers = [
                         mock.patch.object(
                             service,
@@ -1252,7 +1251,7 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                         mock.patch.object(
                             service,
                             "_basis_is_current",
-                            side_effect=basis_results,
+                            return_value=True,
                         ),
                         mock.patch.object(
                             service,
@@ -1286,7 +1285,7 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                             mock.patch.object(
                                 service,
                                 "_physical_basis_matches",
-                                return_value=True,
+                                return_value=seam != "_persist_cleanup_only",
                             )
                         )
                     if seam == "_persist_cleanup_only":
@@ -1510,11 +1509,11 @@ class VerificationRunnerServiceTests(unittest.TestCase):
     def test_post_t1_physical_basis_includes_fresh_material_preflight(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
-            prepared = fixture.prepared()
+            prepared = replace(fixture.prepared(), runner_policy_digest=service.current_runner_policy_digest())
             with mock.patch.object(
                 service,
-                "capture_verification_runner_plan",
-                return_value=object(),
+                "observe_physical_runner_plan",
+                return_value=mock.Mock(raw_digest=prepared.plan.plan_raw_digest),
             ), mock.patch.object(
                 service,
                 "resolve_verification_runner_plan",
@@ -1536,6 +1535,147 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                     service._physical_basis_matches(fixture.target, prepared)
                 )
             preflight.assert_called_once_with(fixture.repo, prepared.target)
+
+    @ordinary_current_database
+    def test_unavailable_git_read_during_materialization_preserves_intent(self):
+        for boundary in ("materialization", "prelaunch_basis"):
+            with self.subTest(boundary=boundary):
+                self.check_prelaunch_git_outage(boundary)
+
+    def check_prelaunch_git_outage(self, boundary):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+            prepared = fixture.prepared()
+            paths = service._runner_paths(fixture.target)
+            stack.enter_context(service.zero_wait_runner_lock(paths))
+            intent = service._persist_launch_intent(fixture.target, prepared)
+            def copy_source(repo, material, destination):
+                (destination / "focused.py").write_bytes(b"private source")
+                if boundary == "materialization":
+                    raise service.VerificationRunnerGitUnavailable()
+
+            stack.enter_context(mock.patch.object(service, "materialize_runner_target", side_effect=copy_source))
+            stack.enter_context(mock.patch.object(service, "_current_basis_matches", return_value=True))
+            stack.enter_context(mock.patch.object(service, "_physical_basis_matches", side_effect=service._state_invalid()))
+            process = stack.enter_context(mock.patch.object(service, "run_process_request"))
+            with self.assertRaises(service.VerificationRunnerServiceError):
+                service._run_intent_under_lock(fixture.target, paths, prepared, intent,
+                                               cancel_requested=lambda: False)
+            process.assert_not_called()
+            self.assertEqual(fixture.generation(1)["state"], "pending")
+            self.assertEqual(list(paths.attempts.iterdir()), [])
+            self.assertEqual(list(paths.quarantine.iterdir()), [])
+
+    @ordinary_current_database
+    def test_proven_plan_or_git_change_survives_later_validation_failure(self):
+        from task_governance_tool import artifact_manifest
+        from task_governance_tool import self_status
+        from task_governance_tool import verification_runner_plan as runner_plan
+        from tests.test_m242_runner_runtime import _write_minimal_manifest
+
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+            prepared = replace(fixture.prepared(), runner_policy_digest=service.current_runner_policy_digest())
+            package = fixture.repo / "package"
+            (package / "config").mkdir(parents=True)
+            (fixture.repo / ".gitignore").write_text("/package/config/verification-runner.json\n", encoding="utf-8")
+            (package / "config/verification-runner.json").write_bytes(b"invalid updated plan")
+            target = replace(fixture.target, skill_root=package)
+            with mock.patch.object(service, "resolve_verification_runner_plan") as resolve:
+                self.assertFalse(service._physical_basis_matches(target, prepared))
+            resolve.assert_not_called()
+            with mock.patch.object(runner_plan, "_plan_is_local_only",
+                                   side_effect=[True, runner_plan.VerificationRunnerPlanGitUnavailable()]) as locality:
+                self.assertFalse(service._physical_basis_matches(target, prepared))
+                self.assertEqual(locality.call_count, 1)
+            (fixture.repo / ".gitignore").write_bytes(b"")
+            self.assertFalse(service._physical_basis_matches(target, prepared))
+            git(fixture.repo, "add", "--", "package/config/verification-runner.json")
+            self.assertFalse(service._physical_basis_matches(target, prepared))
+            stack.enter_context(mock.patch.object(service, "observe_physical_runner_plan",
+                                                  return_value=mock.Mock(raw_digest=prepared.plan.plan_raw_digest)))
+            stack.enter_context(mock.patch.object(service, "resolve_verification_runner_plan", return_value=prepared.plan))
+            _write_minimal_manifest(package)
+            prepared = replace(prepared, implementation=service.capture_runner_implementation(package))
+            (package / "core.py").write_bytes(b"changed installed core")
+            self.assertFalse(service._physical_basis_matches(target, prepared))
+            with mock.patch.object(self_status, "_hash_core_file", side_effect=PermissionError()):
+                with self.assertRaises(service.VerificationRunnerServiceError):
+                    service._physical_basis_matches(target, prepared)
+            release_file = package / "release-manifest.json"
+            release = json.loads(release_file.read_bytes())
+            release["core_files"]["core.py"] = "sha256:" + "0" * 64
+            release_file.write_text(json.dumps(release), encoding="utf-8")
+            with mock.patch.object(self_status, "_hash_core_file", side_effect=PermissionError()) as hash_file:
+                self.assertFalse(service._physical_basis_matches(target, prepared))
+                hash_file.assert_not_called()
+            stack.enter_context(mock.patch.object(service, "capture_runner_implementation", return_value=prepared.implementation))
+            (fixture.repo / "focused.py").write_bytes(b"changed target")
+            git(fixture.repo, "add", "focused.py")
+            with mock.patch.object(artifact_manifest, "_require_manifest_objects",
+                                   side_effect=subprocess.TimeoutExpired("git", 1)) as lookup:
+                self.assertFalse(service._physical_basis_matches(target, prepared))
+            lookup.assert_not_called()
+
+    @ordinary_current_database
+    def test_exact_commit_recapture_timeout_after_contention_leaves_attempt_pending(self):
+        from task_governance_tool import verification_runner_git as runner_git
+
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+            revision = git(fixture.repo, "rev-parse", "HEAD").stdout.decode("ascii").strip()
+            observed = runner_git.observe_commit_runner_target(fixture.repo, revision)
+            material = preflight_runner_material(fixture.repo, observed)
+            prepared = fixture._prepared_values(fixture.authority(), observed, material)
+            prepared = replace(prepared, runner_policy_digest=service.current_runner_policy_digest())
+            intent = service._persist_launch_intent(fixture.target, prepared)
+            stack.enter_context(mock.patch.object(service, "observe_physical_runner_plan",
+                                                  return_value=mock.Mock(raw_digest=prepared.plan.plan_raw_digest)))
+            stack.enter_context(mock.patch.object(service, "resolve_verification_runner_plan", return_value=prepared.plan))
+            stack.enter_context(mock.patch.object(service, "capture_runner_implementation", return_value=prepared.implementation))
+            stack.enter_context(mock.patch.object(service.time, "sleep"))
+            stack.enter_context(mock.patch.object(runner_git, "observe_git_commit_manifest", side_effect=[
+                observed.artifact, subprocess.TimeoutExpired("git", 1)]))
+            save = stack.enter_context(mock.patch.object(service, "_store_terminal_once", return_value=False))
+            seen = service.utc_now()
+            observation = service._observation_row(
+                intent.resolution, intent.attempt, route="m21_fallback", launch_state="no_launch",
+                outcome="blocked_prelaunch", reason="runtime_unavailable", complete_plan=0,
+                completed_step_count=0, failed_step_ordinal=None, started_at=seen, finished_at=seen,
+                duration_ms=0, cpu_time_ms=None, peak_job_memory_bytes=None, total_process_count=None,
+            )
+            with self.assertRaises(service.VerificationRunnerServiceError):
+                service._persist_terminal(fixture.target, intent, observation, prepared=prepared)
+            self.assertEqual(fixture.generation(1)["state"], "pending")
+            save.assert_called_once()
+
+    @ordinary_current_database
+    def test_retry_distinguishes_git_unavailable_from_confirmed_drift(self):
+        for error, expected in ((service.VerificationRunnerGitUnavailable(), "pending"),
+                                (VerificationRunnerGitError("target_stale"), "restart_cleaned")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+                prepared = replace(fixture.prepared(), runner_policy_digest=service.current_runner_policy_digest())
+                intent = service._persist_launch_intent(fixture.target, prepared)
+                stack.enter_context(mock.patch.object(service, "observe_physical_runner_plan",
+                                                      return_value=mock.Mock(raw_digest=prepared.plan.plan_raw_digest)))
+                stack.enter_context(mock.patch.object(service, "resolve_verification_runner_plan", return_value=prepared.plan))
+                stack.enter_context(mock.patch.object(service, "capture_runner_implementation", return_value=prepared.implementation))
+                stack.enter_context(mock.patch.object(service, "observe_staged_runner_target", side_effect=error))
+                save = stack.enter_context(mock.patch.object(service, "_store_terminal_once", return_value=False))
+                stack.enter_context(mock.patch.object(service.time, "sleep"))
+                seen = service.utc_now()
+                observation = service._observation_row(
+                    intent.resolution, intent.attempt, route="m21_fallback", launch_state="no_launch",
+                    outcome="blocked_prelaunch", reason="runtime_unavailable", complete_plan=0,
+                    completed_step_count=0, failed_step_ordinal=None, started_at=seen, finished_at=seen,
+                    duration_ms=0, cpu_time_ms=None, peak_job_memory_bytes=None, total_process_count=None,
+                )
+                with self.assertRaises(service.VerificationRunnerServiceError):
+                    service._persist_terminal(fixture.target, intent, observation, prepared=prepared)
+                self.assertEqual(fixture.generation(1)["state"], expected)
+                self.assertIsNone(fixture.generation(1)["observation"])
+                save.assert_called_once()
 
     @ordinary_current_database
     def test_v2_windows_limits_are_copied_to_process_steps(self):
@@ -1703,6 +1843,65 @@ class VerificationRunnerServiceTests(unittest.TestCase):
             self.assertIsNotNone(generation["cleanup_event"].terminal_observation_id)
 
     @ordinary_current_database
+    def test_terminal_commit_contention_runs_process_once_and_saves_exact_graph(self):
+        self.check_post_process_contention("BEGIN", expected_appends=2)
+
+    @ordinary_current_database
+    def test_exclusive_writer_after_process_preserves_result_until_database_can_be_read(self):
+        self.check_post_process_contention("BEGIN EXCLUSIVE", expected_appends=1)
+
+    def check_post_process_contention(self, lock, *, expected_appends):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            fixture = RunnerServiceFixture(Path(temporary), real_initialization=not uses_current_database_fixture(self))
+            prepared = fixture.prepared()
+            paths = service._runner_paths(fixture.target)
+            stack.enter_context(service.zero_wait_runner_lock(paths))
+            intent = service._persist_launch_intent(fixture.target, prepared)
+            holder = stack.enter_context(closing(sqlite3.connect(fixture.target.db_path, timeout=0)))
+            opener = service.connect_initialized
+
+            def terminal_writer(*args, **kwargs):
+                connection = opener(*args, **kwargs)
+                self.assertEqual(connection.execute("PRAGMA busy_timeout").fetchone()[0], 0)
+                return connection
+
+            def finish_process(request):
+                result = passing_process_result(request)
+                holder.execute(lock)
+                holder.execute("SELECT count(*) FROM tasks").fetchone()
+                return result
+
+            def release_holder(_seconds):
+                holder.rollback()
+                self.assertEqual(fixture.generation(1)["state"], "pending")
+
+            stack.enter_context(mock.patch.object(service, "materialize_runner_target"))
+            physical = stack.enter_context(mock.patch.object(service, "_physical_basis_matches", return_value=True))
+            stack.enter_context(mock.patch.object(service, "observe_fixed_package_runtime",
+                                                  return_value=Path(sys.executable).resolve()))
+            process = stack.enter_context(mock.patch.object(service, "run_process_request",
+                                                            side_effect=finish_process))
+            stack.enter_context(mock.patch.object(service, "connect_initialized", side_effect=terminal_writer))
+            wait = stack.enter_context(mock.patch.object(service.time, "sleep", side_effect=release_holder))
+            append = stack.enter_context(mock.patch.object(service, "persist_verification_runner_terminal_locked",
+                                                           wraps=service.persist_verification_runner_terminal_locked))
+            result = service._run_intent_under_lock(fixture.target, paths, prepared, intent,
+                                                    cancel_requested=lambda: False)
+            self.assertEqual(result.verification_route, "runner_pass")
+            wait.assert_called_once()
+            process.assert_called_once()
+            self.assertEqual(physical.call_count, 3)
+            self.assertEqual(append.call_count, expected_appends)
+            first = append.call_args_list[0]
+            for field in ("observation", "evidence_reference", "criterion_link", "cleanup_event"):
+                self.assertIs(first.kwargs[field], append.call_args.kwargs[field])
+            graph = fixture.generation(1)
+            self.assertEqual(graph["state"], "terminal")
+            self.assertEqual(graph["attempt"], intent.attempt)
+            self.assertEqual(graph["observation"], first.kwargs["observation"])
+            self.assertEqual(graph["cleanup_event"], first.kwargs["cleanup_event"])
+
+    @ordinary_current_database
     @unittest.skipUnless(os.name == "nt", "integrated Windows shadow Runner")
     def test_real_windows_shadow_runner_integrates_plan_git_process_lifecycle_and_qualifying_evidence(
         self,
@@ -1813,14 +2012,21 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                 encoding="utf-8",
             )
             repo_before = file_snapshot(fixture.repo)
+            # The admitted Runner takes the project state lock. Its first acquisition
+            # publishes one zero byte, including when the fixture DB is injected.
+            repo_before.setdefault(".taskgov/taskgov-state.lock", hashlib.sha256(b"\0").hexdigest())
 
             with trace_runner_prelaunch(
                 runner_process,
                 runner_win32,
-            ) as prelaunch_trace, mock.patch.dict(
-                os.environ,
-                {credential_name: credential_value},
-            ):
+            ) as prelaunch_trace, ExitStack() as environment:
+                # Restore only the test credential. Replacing the whole Windows
+                # environment can remove empty Git settings inherited by the process.
+                if credential_name in os.environ:
+                    environment.callback(os.environ.__setitem__, credential_name, os.environ[credential_name])
+                else:
+                    environment.callback(os.environ.pop, credential_name, None)
+                os.environ[credential_name] = credential_value
                 result = service.set_review_target_with_optional_runner(
                     fixture.target,
                     fixture.task_id,
@@ -1863,6 +2069,15 @@ class VerificationRunnerServiceTests(unittest.TestCase):
             self.assertEqual(
                 generation["cleanup_event"].terminal_observation_id,
                 observation.verification_runner_observation_id,
+            )
+            from task_governance_tool.delegated_runner_history import observe_original_runner
+
+            with closing(connect_initialized_readonly(fixture.target)) as connection:
+                original = observe_original_runner(
+                    connection, fixture.target.project.project_id, fixture.task_id, 1)
+            self.assertEqual(
+                (original.state, original.reason, original.attempt_id, original.outcome),
+                ("settled", "terminal", generation["attempt"].verification_runner_attempt_id, "pass"),
             )
             inventory = inspect_runner_layout(service._runner_paths(fixture.target))
             self.assertEqual(inventory.attempt_ids, ())
@@ -2006,6 +2221,13 @@ class VerificationRunnerServiceTests(unittest.TestCase):
                     paths.attempts / intent.attempt.verification_runner_attempt_id
                 )
                 self.assertTrue(attempt_root.is_dir())
+
+                if os.name == "nt":
+                    # A stopped verification fixture can leave Git's readonly
+                    # loose objects. Restart must close only the unknown intent.
+                    readonly = attempt_root / "scratch" / "readonly-object"
+                    readonly.write_bytes(b"fixture object")
+                    readonly.chmod(0o400)
 
                 with service.zero_wait_runner_lock(paths) as inventory:
                     with self.assertRaises(
@@ -2201,7 +2423,8 @@ class VerificationRunnerServiceTests(unittest.TestCase):
             original = fixture.prepared()
             with ExitStack() as stack:
                 for name, value in (
-                    ("capture_verification_runner_plan", object()),
+                    ("capture_verification_runner_plan", mock.Mock(raw_digest=original.plan.plan_raw_digest)),
+                    ("observe_physical_runner_plan", mock.Mock(raw_digest=original.plan.plan_raw_digest)),
                     ("resolve_verification_runner_plan", original.plan),
                     ("capture_runner_implementation", original.implementation),
                     ("observe_staged_runner_target", original.target),

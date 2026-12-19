@@ -222,6 +222,11 @@ def effective_for_task(connection, task) -> EffectiveTaskReviews | None:
         artifact_manifest_id=task["review_target_artifact_manifest_id"], review_tier=task["review_tier"],
         verification_requirement=verification_requirement(task["verification"], task["verification_not_required_reason"]),
         verification_not_required_reason=task["verification_not_required_reason"])
+    return effective_for_bound_target(connection, basis, continuations, matching)
+
+
+def effective_for_bound_target(connection, basis, continuations, matching):
+    """Apply the same judgment and resolution rules to an admitted exact basis."""
     quality = values.quality_identity(values.validate_basis(basis))
     if any(values.quality_identity(row.basis) != quality for row in matching):
         raise records._inconsistent()
@@ -236,7 +241,7 @@ def effective_for_task(connection, task) -> EffectiveTaskReviews | None:
             old = by_id[capture["prior_continuation_id"]]
             choices.extend(row for row in old.selected if row.session_id == capture["session_id"])
     effective = values.select_effective(nodes, quality_basis=quality, pending=tuple(choices))
-    history = _read_resolution_history(connection, project_id=task["project_id"], task_id=task["task_id"])
+    history = _read_resolution_history(connection, project_id=basis["project_id"], task_id=basis["task_id"])
     head_lineage = set()
     if history.ancestry is not None:
         for head in effective.heads:

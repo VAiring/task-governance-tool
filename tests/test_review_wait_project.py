@@ -102,10 +102,13 @@ class ProjectWaitTests(PreparationFixture):
             input=HELLO + READY + request("tools/list"), capture_output=True, cwd=self.root, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
         catalogue = json.loads(result.stdout.splitlines()[-1])["result"]["tools"]
-        self.assertEqual(10, len(catalogue))
+        self.assertEqual(11, len(catalogue))
         self.assertNotIn("review_wait_direct_start", [tool["name"] for tool in catalogue])
         self.assertTrue(all(tool["inputSchema"]["additionalProperties"] is False for tool in catalogue))
         tools = {tool["name"]: tool for tool in catalogue}
+        offered = tools["review_wait_delegate_verification"]["inputSchema"]
+        self.assertEqual({"task_id", "attempt_id", "target_generation"}, set(offered["required"]))
+        self.assertEqual(set(offered["required"]), set(offered["properties"]))
         self.assertEqual([{"event"}, {"reviewer_ids", "task_id"}, {"action", "reviewer_ids", "task_id"}],
             [set(arm["properties"]) for arm in tools["review_answer_collect"]["inputSchema"]["oneOf"]])
         self.assertEqual("arm", tools["review_answer_collect"]["inputSchema"]["oneOf"][2]["properties"]["action"]["const"])
@@ -132,7 +135,7 @@ class ProjectWaitTests(PreparationFixture):
             input=HELLO + READY + request("tools/list"), capture_output=True, cwd=self.root, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
         tools = json.loads(result.stdout.splitlines()[-1])["result"]["tools"]
-        self.assertEqual(10, len(tools))
+        self.assertEqual(11, len(tools))
         self.assertFalse((self.root / "absent-home").exists())
 
     def test_prepare_canonical_isolated_associations_and_duplicate_exclusion(self):

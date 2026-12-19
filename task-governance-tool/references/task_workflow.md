@@ -66,6 +66,11 @@ it does not ask the LLM for a path or generation or silently replace invalid
 recovery material with empty state. See [setup results and failure handling](cli_contracts.md#setup-result-fields)
 when previewing or interpreting setup.
 
+Check `data.task_folders` for the separate work folder result. Explicit
+setup can create `task-work/` and missing Task directories. Under Git, ensure
+that the work area is ignored and untracked. Report incomplete preparation
+and its reason separately from core success. Keep existing materials in place.
+
 After core success, use [optional choices](#choose-optional-setup-features) for
 unresolved offers. For an upgrade or recovery, use [that procedure](#upgrade-and-recovery)
 before changing the package; for explicit diagnosis or a returned readiness
@@ -100,7 +105,9 @@ Task-loop prerequisite.
 
 ## Upgrade And Recovery
 
-For an upgrade, preserve project-local state and run explicit setup. When
+For an upgrade, preserve project-local state and `task-work/`. Run explicit
+setup. If using host preapproval, follow the
+[package update and trust rules](cli_contracts.md#optional-task-preapproval). When
 the review-wait MCP is connected, also follow its
 [runtime upgrade procedure](review_wait.md#runtime-upgrade-and-reconnection):
 settle known waits before replacement and reload the existing reviewed service
@@ -183,13 +190,30 @@ Caller declarations do not prove actual model/Skill use or review truth.
    lane done or cancelled. One blocked lane does not stop unrelated optional
    Tasks or other lanes. Keep the CLI's deterministic priority/lane/order
    selection; do not re-rank candidates semantically.
-3. Finish the exact governed material. Use [handoff](#scope-control-and-local-handoff)
+3. Use `data.selected.task_folder_path` from `task context`, the same field
+   in the prepared context, or `data.task_folder_path` from a successful
+   start or resume edit.
+   This project-relative path identifies the Task's folder. Reads and edits
+   neither check nor create it. When authorized to save investigation notes,
+   comparison results or temporary verification files, put them there.
+   At write time, use only an existing physical folder with no links, reparse
+   points or nested Git roots. Under Git, keep the area ignored and untracked.
+   If unavailable, report the problem and use [explicit Setup](#first-use-and-optional-diagnosis)
+   for authorized repair. Folder preparation grants no permission to move,
+   overwrite, delete or monitor files. Keep formal deliverables, Evidence
+   and review materials at their designated locations.
+
+   Finish the exact governed material. Use [handoff](#scope-control-and-local-handoff)
    for out-of-scope discoveries and [checkpoint](#optional-continuation-checkpoint)
    only at a useful continuation boundary.
 4. Only when `data.selected.effort_advisory_enabled=true`, make one
    [Effort observation](#optional-effort-advisory) at the verification/review boundary.
 5. [Choose the completion route](#choose-the-completion-route) **before the first
-   preparation**, then [set the exact review target](#set-the-review-target).
+   preparation**. For [delegated completion](#delegate-verification-through-completion),
+   offer the staged snapshot and end this turn on confirmed acceptance. The
+   worker performs verification, reviewer dispatch and gated finalization.
+   On its result, continue at step 8. For the other routes,
+   [set the exact review target](#set-the-review-target).
    Replace `<review-directory>` using the
    [handoff path rules](cli_contracts.md#handoff-path-and-validation): choose a
    project-authorized, unused, Git-ignored physical directory, not a default path.
@@ -212,7 +236,7 @@ Caller declarations do not prove actual model/Skill use or review truth.
    duration, coverage, and the returned generation:
 
    ```powershell
-   python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> receipt <task-id> --result <pass|fail|timeout> --duration-ms <milliseconds> --scope-coverage <full|partial> --expected-target-generation <generation>
+   python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <review-directory> receipt <task-id> --result <pass|fail|timeout> --duration-ms <milliseconds> --scope-coverage <full|partial> --expected-target-generation <generation>
    ```
 
    `full` describes the whole Task verification expectation, not merely success.
@@ -543,38 +567,50 @@ non-review waiting.
 
 ### Choose The Completion Route
 
-Apply this priority before target/Receipt preparation, using the project's
-rules and existing user intent. Authorized supported snapshots normally use
-integrated completion. When reviews still need waiting and the authorized
-service is enabled and available, use [automatic waiting](review_wait.md#normal-wait)
-and end the parent turn on confirmed readiness. Do not skip an available worker
-merely to keep waiting in the parent. This adds no command, approval flag,
-material list or repeat permission question.
+Setup selects automatic completion by default. Start authorized staged-snapshot
+work with the [standard verification entry](#delegate-verification-through-completion).
+Use the existing project permissions for Runner, independent reviews, Git and
+result delivery. For a missing Task Plan, that entry uses the procedure already
+approved and recorded for the current Task. If `verification_procedure_required`
+is returned, report the missing exact procedure and preserve the declared
+verification scope. Follow explicit manual selection with ordinary `prepare` and
+[manual completion](#manual-completion). For full Packet/result bytes use
+[direct transport](#direct-review-transport).
 
-| Applicable case | Preparation and continuation |
-|---|---|
-| Authorized local `git_snapshot` completion at the Git root on an existing attached branch, without required commit hooks/signing | Use `prepare-finalization` for target and any required Receipt preparation. Retain `finalization_command`. |
-| The integrated case above, with waiting OFF/unavailable, an explicit user request for parent-managed waiting, or reviews already ended | Keep `prepare-finalization`. After all reviewers end, use the retained `finalization_command` for the same integrated finish. Already-ended reviews need no wait reservation or extra status query. |
-| Unsupported target/environment, project-required hooks/signing, missing commit authority, or explicit user choice of manual completion | Use `prepare` in place of `prepare-finalization` in both target and Receipt examples; retain `submit_command`, then follow [manual completion](#manual-completion) when its gates and authority permit. Detached HEAD and nested project snapshots use this route. |
-| Complete Packet/result bytes instead of shared ignored files | Use [direct transport](#direct-review-transport) and its existing explicit completion path. |
+When the standard entry reports disabled policy, unavailable permissions or no
+eligible Plan, report the reason. It starts no legacy workflow. Continue
+authorized manual work under its own route after resolving retained effects.
 
-Review PASS, enabled waiting and commit-required metadata do not grant Git
-authority. Missing permission remains required on the manual route too; continue
-only the already authorized operations. Manual Git completion and direct
-transport still use automatic waiting when its conditions hold. Waiting OFF or
-unavailable does not itself require switching an integrated intent to manual
-completion. A failed wait or missing notification uses the existing
-[wait recovery](review_wait.md#failures-stop-and-diagnosis) and
-[result continuation](#continue-after-reviews), preserving successful stages.
-The [integrated contract](cli_contracts.md#integrated-review-finalization)
-defines supported material and effects. Preparation never starts a reviewer or
-wait worker. A preparation failure uses [bound recovery](cli_contracts.md#recover-review-handoff),
-not a second target/Receipt write or silent route switch.
+### Delegate Verification Through Completion
+
+Stage the exact authorized files and select an unused ignored directory under
+the [handoff path rules](cli_contracts.md#handoff-path-and-validation). Supply a
+single commit subject in the project's language. Taskgov adds the Task trailer.
+Use the required review count and any selected model and effort before `target`.
+
+```powershell
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> --reviewers 2 --commit-message "<change-summary>" target <task-id> --kind git_snapshot
+```
+
+Run from the governed project root as one Desktop shell call. On Windows allow
+up to 30 seconds before yielding the shell tool to a background session. Shell
+stdout `awaiting_host_hook,parent_may_end=false` confirms preparation only.
+End the turn only on the same invocation's trusted PostToolUse result confirming
+`parent_may_end=true`. The parent makes no separate MCP call, passes no
+reservation IDs, and performs no intermediate polling or reviewer launches.
+
+A missing hook response leaves admission unconfirmed. Use the same standard
+entry with unchanged material only to reconcile the retained attempt. If the
+Runner passed and the original Packet was saved but its preparation was not
+issued, use [integrated resume](cli_contracts.md#recover-integrated-finalization)
+for the original Task and generation. On an automatic recovery's trusted
+`parent_may_end=true`, end the turn and let the worker finish the recovered
+reviews. Use the same recovery entry for an interrupted completion stage.
+Report the result under [Continue after reviews](#continue-after-reviews).
 
 ### Set The Review Target
 
-Use the operation from the [route already chosen](#choose-the-completion-route)
-in these examples. Replace `<review-directory>` with the project's permitted
+These examples apply to the manual route. Replace `<review-directory>` with the project's permitted
 unused ignored physical area under the
 [handoff path rules and excluded roots](cli_contracts.md#handoff-path-and-validation).
 Only after the exact material is ready, stage precisely the intended Git files
@@ -587,7 +623,7 @@ run these in one caller tool invocation (a disposable PowerShell process):
 $ErrorActionPreference = 'Stop'
 git add -- <intended-project-paths>
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> target <task-id> --kind git_snapshot
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <review-directory> target <task-id> --kind git_snapshot
 exit $LASTEXITCODE
 ```
 
@@ -595,7 +631,7 @@ On a POSIX shell, use the same ordering with success-only chaining:
 
 ```sh
 git add -- <intended-project-paths> &&
-python3 .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> target <task-id> --kind git_snapshot
+python3 .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <review-directory> target <task-id> --kind git_snapshot
 ```
 
 This is caller composition, not a taskgov Git operation or permission grant.
@@ -604,7 +640,7 @@ If the current environment's `.git` write protection is already known, use the
 existing appropriate approval route for authorized `git add` or `git commit`
 without first repeating a predictable permission failure; Git does not always
 require elevation. For a separate subsequent Taskgov record or preparation call,
-including `prepare-finalization receipt`, judge the actual operation and current
+including `prepare receipt`, judge the actual operation and current
 environment separately instead of inheriting Git's elevation requirement. This
 does not waive that operation's existing approval boundary.
 Stop at any failed, uncertain, or judgment-dependent step; do not append later commands
@@ -651,6 +687,15 @@ Use only its `handoff.status=ready` output. It has already saved and confirmed
 the complete Packet and unused result paths; give each reviewer its returned
 `review_requests[].request` unchanged together with the project's review scope
 and authority. Retain the selected route's generated continuation command.
+If reviewers are known to lack fixed-reader or live Git access, supply the
+owner-authorized, read-only snapshot export before initial dispatch, including
+automatic dispatch. Place its index at `../material.json` relative to the chosen
+Packet directory. Include the Task and target identity, base commit and tree
+proof, full stage-0 inventory, every changed entry and diff, and the bound
+sources for required authority and dependencies. Keep unpublished working tree
+content outside the export. The request names this location even when an export
+has not been provided. If the authorized material cannot be shared, report the
+missing review prerequisite.
 Do not extract/serialize a displayed Packet, write preparation/save/validation
 code, issue a routine path check, or re-query the Packet. The full Packet and
 exact read/output instructions arrive in the same request. The read replaces the
@@ -777,13 +822,17 @@ replace the current gate. Saved combined-edit note bodies are included in
   using the applicable routes below. Preserve all actual results and successful
   stages; incomplete, unknown, failed or contradictory results never become
   success from a label. Do not replay successful registration, commit or completion.
-- **Integrated explicit continuation:** when waiting was unnecessary or a worker
-  was not used under the [applicable exception](#choose-the-completion-route), or
-  a scheduled wait returned `reviews_ended` without a finalization report, run the retained
-  `finalization_command` once. This is an ordinary supported continuation;
-  `finalize` observes the original intent and preserved stages before acting.
-  Missing notification alone does not prove stages were never run. A lost or
-  unknown operation result uses the conditional recovery below, not blind replay.
+- **Integrated explicit recovery:** use the retained `finalization_command` or its
+  `--check` spelling to inspect stage outcomes. Use the
+  [recovery entry](cli_contracts.md#recover-integrated-finalization) to confirm
+  exact saved registration or advance a complete initial batch or continuation
+  with bound reviewer turns and registration confirmed unstarted. The same
+  entry can also recover a fully collected dispatch if the writer proves
+  absence of registration effects under lock. Preserve unresolved attempts.
+  On `resume_accepted`, keep the turn active and use the
+  [read-only recovery observation](cli_contracts.md#recover-integrated-finalization)
+  with the shell's `resume_id`. Check actual registrations before proceeding.
+  Never infer success or another dispatch permission from acceptance or silence.
 - **Parent-managed shared-file registration:** only for the `prepare` route,
   use the retained `submit_command` under [manual completion](#manual-completion).
 - **Direct complete-byte transport:** use its retained originals and
@@ -858,15 +907,19 @@ sending the returned requests. It records the prior terminal turn as excluded;
 it does not send anything. Do not arm after sending, reset an existing
 boundary, or resend after an unknown outcome. An unfinished previous turn must
 settle first. Then send only the returned selected requests under existing
-permission and use the normal wait/collection route. Valid results are frozen
+permission. An integrated round uses `review_answer_collect` with the original
+Task and selected reviewers to recover any missing saved originals, then uses
+its generated `resume_command` once the exact originals are complete. Manual
+rounds retain their authorized wait and submit route. Valid results are frozen
 once; further reassessment needs another explicit continuation. Legacy issued
 requests keep their returned read/save instructions.
 A reconciled request returns no redispatch instructions. A fenced or settled
 transition with no Packet digest has not exposed executable requests; after known cleanup
 settles, its first ready response supplies the selected requests. Retain its new Packet,
-continuation identity, actual reviewer handles and generated submit/finalize
-command. When waiting is still needed, call the existing wait operation with
-only those reviewers; already-ended results use the retained command directly.
+continuation identity, actual reviewer handles and generated commands. Manual
+rounds may use the existing wait operation with only those reviewers. An
+integrated round can inspect saved stages with `finalization_command` and
+continue from the authenticated Desktop invocation with `resume_command`.
 Registered retained results are reused; complete unregistered originals join
 one atomic batch. A partial or changed original never authorizes registration.
 Direct-byte transport and legacy preparation without a locator retain their
@@ -1085,6 +1138,14 @@ Failure, missing text, output truncation or a target/material mismatch prevents
 judgment until the required material is recovered. A bounded
 `changed_paths_truncated` list never narrows your review to those paths.
 No normal `show`, `doctor`, format lookup or parent-guide read is needed.
+
+When the fixed reader or live Git is inaccessible, a staged-snapshot request
+can identify a saved Packet by path and SHA-256 and point to an owner-supplied
+snapshot index. Read the Packet and index directly. Verify the Packet bytes,
+Task and generation, base commit and tree, stage-0 fingerprint, changed-path
+set and required blobs and diffs. A confirmed mismatch takes precedence over a
+saved export. Report unavailable live checks and use the issued protocol's
+insufficient-material outcome if the required content cannot be verified.
 
 Each reviewer reads required common rules, procedure, and focus material
 themselves and judges the whole target independently. When locations and
@@ -1340,8 +1401,10 @@ the same pass; they do not authorize another classification.
 Register only explicit user-approved work. Use [single-Task flags](cli_contracts.md#task-add)
 for one group; for a finalized multiple-Task set use
 [batch registration](cli_contracts.md#batch-task-registration) once.
-Registration grants no implementation, target-project, Git,
-network, or external-operation permission. A non-zero Contract copies only
+After registration commits, Taskgov can create only the new Tasks' missing
+folders under a prepared `task-work/`, even before work starts. Registration
+does not authorize implementation, other project edits, Git writes, network
+access or external operations. A non-zero Contract copies only
 explicit scope, acceptance, constraints, and authority reference.
 For initial reference examples, see [Task Contract](#task-contract).
 When checking the reserved Task-ID reference form, use its
@@ -1369,6 +1432,12 @@ Registration `task_ref` and `event_ref`, when present, point to the proven
 identical content within that same response. Use the destination directly;
 do not compare, rebuild, reread or register again. Registered IDs and batch
 input indices remain explicit even when the selected work differs.
+
+Check `data.task_folders` separately from context preparation. On `incomplete`,
+report the reason and affected Tasks, retain all registered IDs and use
+[explicit Setup](#first-use-and-optional-diagnosis) for authorized repair.
+Never register again to recover folders. Use the selected Task's path when
+working, even if the response also lists folders for different Tasks.
 
 When the outcome and registration permission are clear but the authority lacks
 truthful split or complete Contract detail, register one whole-outcome

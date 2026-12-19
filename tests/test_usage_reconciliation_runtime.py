@@ -90,11 +90,12 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(advance_initial(self.repository, self.reader), {"phase": "effects_pending"})
 
     def test_period_membership_replacement_uses_existing_old_set(self):
+        from task_governance_tool.usage_reconciliation_basis import page_writer
         self.assertEqual(advance_initial(self.repository, self.reader)["phase"], "core")
         with self.reader() as core:
             original = core_inputs.read_task_inputs(core, self.repository.basis[0], {self.task_id})
         for old_present, new_present in ((True, False), (False, False), (False, True), (True, True)):
-            with self.subTest(old=old_present, new=new_present), self.repository.connection(write=True) as connection, self.reader() as core:
+            with self.subTest(old=old_present, new=new_present), page_writer(self.repository, self.reader) as (connection, page):
                 self.assertEqual(bool(connection.execute("SELECT 1 FROM usage_reconcile_period_executions").fetchone()), old_present)
                 selected = {self.task_id: {**original[self.task_id], "periods": original[self.task_id]["periods"] if new_present else []}}
                 # Vary the period boundary as well as membership, exercising a
@@ -110,7 +111,7 @@ class RuntimeTests(unittest.TestCase):
                 sql = []
                 connection.set_trace_callback(sql.append)
                 with mock.patch.object(core_inputs, "read_task_inputs", return_value=selected):
-                    core_inputs.sync_page(self.repository, core, connection)
+                    core_inputs.sync_page(self.repository, page, connection)
                 connection.set_trace_callback(None)
                 self.assertEqual(sum(item.startswith("DELETE FROM usage_reconcile_period_executions") for item in sql), int(old_present))
                 self.assertEqual({row[0] for row in connection.execute("SELECT execution_id FROM usage_reconcile_period_executions")},

@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import stat
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -31,6 +31,7 @@ from task_governance_tool.evidence_publication import (
 from task_governance_tool.project_scope import (
     PREFLIGHT_MESSAGES,
     PROJECT_STATE_MESSAGES,
+    TASK_WORK_ROOT,
     ProjectScope,
     ProjectScopeInspection,
     inspect_project_scope,
@@ -82,6 +83,7 @@ from task_governance_tool.storage import (
 )
 from task_governance_tool.state_paths import (
     StatePathError,
+    ValidatedDirectory,
     copy_physical_file_exclusive,
     create_physical_directory_exclusive,
     hash_physical_file,
@@ -206,6 +208,7 @@ class SetupServiceResult:
     error_code: str | None = None
     error_message: str | None = None
     text: str = ""
+    task_ids: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -375,7 +378,7 @@ def _viewer_status(
     )
     if artifact_status == "current" and not maintenance_viewer_succeeded:
         return "repair_required"
-    if artifact_status == "current" and current_snapshot.get("source_schema_version") in {34, 35, 36, 37}:
+    if artifact_status == "current" and current_snapshot.get("source_schema_version") in {34, 35, 36, 37, 38, 39, 40}:
         # Explicit Setup checks the disposable cache too. A current HTML file
         # alone must not hide missing/corrupt bytes or an orphan cache tuple.
         from .viewer_metadata_repository import read_projection_basis
@@ -585,6 +588,7 @@ def _empty_setup_state() -> SetupStorageState:
         maintenance_enabled=False,
         backup_interval_minutes=None,
         backup_generations=None,
+        task_ids=(),
     )
 
 
@@ -1958,14 +1962,19 @@ def run_setup(
     backup_generations: int | None,
     confirmation_token: str | None = None,
     feature_selections: dict[str, bool] | None = None,
+    runner_candidate: bool = False,
 ) -> SetupServiceResult:
+    if runner_candidate:
+        from .setup_feature_config import CANDIDATE_FEATURES
+        if set(feature_selections or {}) - set(CANDIDATE_FEATURES):
+            raise ValueError("Use setup --runner on or --runner off for automation.")
     from .debug_log import operation_scope, allow_output
     with operation_scope(Path(repo), entrypoint=script_path, operation="setup",
                          repo_explicit=repo_explicit, read_only=read_only):
         result = _run_setup(repo=repo, repo_explicit=repo_explicit, script_path=script_path,
             read_only=read_only, backup_interval_minutes=backup_interval_minutes,
             backup_generations=backup_generations, confirmation_token=confirmation_token,
-            feature_selections=feature_selections)
+            feature_selections=feature_selections, runner_candidate=runner_candidate)
         # Fresh/relocated state has no admitted destination before publication.
         # Reuse the successful setup outcome, never perform a diagnostic reread.
         if result.ok and result.data["status"] in {"setup_complete", "already_setup"}:
@@ -1973,9 +1982,36 @@ def run_setup(
         return result
 
 
+def _task_folder_report(project: ValidatedDirectory | None, result: SetupServiceResult, *, read_only: bool) -> dict:
+    # A failed package inspection may itself mean the folder module is absent.
+    if result.ok and project is not None and result.task_ids is not None:
+        try:
+            from .task_work_folders import prepare_task_folders
+            return prepare_task_folders(project, result.task_ids, read_only=read_only, prepare_root=True)
+        except Exception:
+            # This optional stage cannot invalidate an already committed Setup.
+            pass
+    return dict(status="incomplete" if result.ok else "not_attempted",
+                root=TASK_WORK_ROOT, root_status="not_checked",
+                error="inventory_unavailable" if result.ok else None, tasks=[])
+
+
+def _folder_notice(report: dict) -> str:
+    from collections import Counter
+
+    counts = Counter(row["status"] for row in report["tasks"])
+    summary = ", ".join(f"{key}={counts[key]}" for key in sorted(counts))
+    text = f"Task folders: {report['status']} ({report['root']}/ {report['root_status']}, tasks={len(report['tasks'])})"
+    if summary:
+        text += " " + summary
+    if report["error"]:
+        text += f". {report['error']}: check {report['root']}/ and Git exclusions, then rerun setup."
+    return text
+
+
 def _run_setup(
     *, repo, repo_explicit, script_path, read_only, backup_interval_minutes,
-    backup_generations, confirmation_token=None, feature_selections=None,
+    backup_generations, confirmation_token=None, feature_selections=None, runner_candidate=False,
 ) -> SetupServiceResult:
     """Plan or execute setup using only fixed, local stages."""
 
@@ -1984,6 +2020,11 @@ def _run_setup(
         repo_explicit=repo_explicit,
         script_path=script_path,
     )
+    # Retain the admitted project identity, without keeping any handles during core Setup.
+    project = None
+    if inspection.scope is not None and not inspection.issues:
+        with suppress(StatePathError):
+            project = inspect_physical_directory(inspection.scope.canonical_repo)
     result = _run_setup_from_inspection(
         inspection=inspection, repo=repo, repo_explicit=repo_explicit,
         script_path=script_path, read_only=read_only,
@@ -1994,11 +2035,15 @@ def _run_setup(
     result.data["usage"] = setup_usage(inspection, result, read_only=read_only)
     from task_governance_tool.setup_features import setup_features, feature_notice
     features, hooks = setup_features(inspection, result,
-        selections=feature_selections or {}, read_only=read_only)
+        selections=feature_selections or {}, read_only=read_only, runner_candidate=runner_candidate)
     result.data["optional_features"] = features
     result.data["usage_hooks"] = hooks
+    folders = _task_folder_report(project, result, read_only=read_only)
+    result.data["task_folders"] = folders
     from dataclasses import replace
     result = replace(result, text=result.text + "\n" + feature_notice(features))
+    if folders["status"] != "not_attempted":
+        result = replace(result, text=result.text + "\n" + _folder_notice(folders))
     action = result.data["usage_hooks"]["next_action"]
     if action is not None:
         notice = ("Usage hooks: review/trust the project's .codex/hooks.json in Codex after setup; "
@@ -2129,7 +2174,7 @@ def _run_setup_from_inspection(
         if legacy_publish and not resolution.legacy_source.primary_present:
             source_backup = next(item for item in resolution.legacy_source.managed_backups
                                  if item.path == resolution.legacy_source.source_database)
-        state = (inspect_backup_setup_state(target, source_backup)
+        state = (inspect_backup_setup_state(target, source_backup, preview_task_ids=read_only)
                  if source_backup is not None else inspect_setup_state(target)
                  if target is not None else _empty_setup_state())
         if (
@@ -2171,7 +2216,9 @@ def _run_setup_from_inspection(
                     "setup_restore_failed",
                     SETUP_ERROR_MESSAGES["setup_restore_failed"],
                 )
-            planning_state = inspect_backup_setup_state(target, resolution.fixed_recovery.selected)
+            planning_state = inspect_backup_setup_state(
+                target, resolution.fixed_recovery.selected, preview_task_ids=read_only,
+            )
         except Exception as exc:
             code, message = _storage_preflight_code(exc)
             return _preflight_failure(
@@ -2513,6 +2560,7 @@ def _run_setup_from_inspection(
                 relocation=preview_relocation,
             ),
             text="Relocation preview complete",
+            task_ids=planning_state.task_ids,
         )
 
     if (
@@ -2574,6 +2622,7 @@ def _run_setup_from_inspection(
             project_id=resolution.project_id,
             data=data,
             text=text,
+            task_ids=planning_state.task_ids,
         )
 
     completed: list[str] = []
@@ -2731,6 +2780,7 @@ def _run_setup_from_inspection(
         return SetupServiceResult(
             ok=True,
             project_id=target.project.project_id,
+            task_ids=final_state.task_ids,
             data=_setup_data(
                 status="setup_complete",
                 planned_writes=planned_writes,
@@ -2805,6 +2855,7 @@ def _run_setup_from_inspection(
         return SetupServiceResult(
             ok=True,
             project_id=target.project.project_id,
+            task_ids=final_state.task_ids,
             data=_setup_data(
                 status="setup_complete",
                 planned_writes=planned_writes,
@@ -2948,6 +2999,7 @@ def _run_setup_from_inspection(
         return SetupServiceResult(
             ok=True,
             project_id=target.project.project_id if target is not None else None,
+            task_ids=(),
             data=_setup_data(
                 status="setup_complete",
                 planned_writes=planned_writes,
@@ -2963,6 +3015,7 @@ def _run_setup_from_inspection(
             text="Project setup complete",
         )
 
+    task_ids = planning_state.task_ids
     if plan.restore:
         stage = "restore"
         try:
@@ -3032,6 +3085,7 @@ def _run_setup_from_inspection(
                         SETUP_ERROR_MESSAGES["setup_restore_failed"],
                     )
                 restored_state = inspect_setup_state(target)
+                task_ids = restored_state.task_ids
                 current_maintenance = bool(
                     restored_state.maintenance_enabled
                 )
@@ -3250,6 +3304,7 @@ def _run_setup_from_inspection(
     return SetupServiceResult(
         ok=True,
         project_id=target.project.project_id,
+        task_ids=task_ids,
         data=_setup_data(
             status="setup_complete",
             planned_writes=planned_writes,

@@ -67,13 +67,17 @@ def _require_empty_wait(item, parent):
     """Only the observed no-recipient, no-send legacy operation is admissible."""
     _content_complete(item)
     allowed = {"id", "type", "tool", "status", "senderThreadId", "receiverThreadIds",
-               "prompt", "model", "reasoningEffort", "agentsStates", "complete",
+               "prompt", "model", "reasoningEffort", "agentsStates", "startedAtMs", "completedAtMs", "complete",
                "truncated", "isTruncated", "textTruncated", "contentTruncated", "missingContent", "hasMoreContent"}
     if (not item.keys() <= allowed or item.get("tool") != "wait" or item.get("status") != "completed"
             or item.get("senderThreadId") != parent or item.get("receiverThreadIds") != []
             or item.get("agentsStates", {}) != {}
             or any(item.get(key) is not None for key in ("prompt", "model", "reasoningEffort"))):
         _fail("incomplete")
+    for key in ("startedAtMs", "completedAtMs"):
+        value = item.get(key)
+        if value is not None and (type(value) is not int or not -(2**63) <= value < 2**63):
+            _fail("incomplete")
 
 
 def _check_wait_order(items, children):

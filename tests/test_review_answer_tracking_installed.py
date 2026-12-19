@@ -88,6 +88,11 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
     prepared = finalization_fixture.InstalledAnswerFinalizationTests.prepared
     finalize = finalization_fixture.InstalledAnswerFinalizationTests.finalize
 
+    def invoke(self, *args, **kwargs):
+        if args[0] == "prepare-finalization":
+            return self.invoke_legacy_integrated(*args, **kwargs)
+        return super().invoke(*args, **kwargs)
+
     def setUp(self):
         super().setUp()
         self.cli("setup", "--review-answer-collection", "on", "--review-wait", "off")
@@ -118,8 +123,58 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
     def audited_receipts(self):
         return self.cli("task", "show", self.task_id, "--audit")["review_evidence"]["recent_receipts"]
 
+    def test_public_registration_observes_git_before_the_task_fence_and_rechecks_its_index(self):
+        from task_governance_tool.review_answer_handoff import service_for
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import resolve_project_state
+
+        self.assert_collected(self.collect_public([arrival(1), arrival(2)]), [1, 2])
+        originals = self.originals()
+        head = self.git('rev-parse', 'HEAD')
+        name = self.initial['packet_path']
+        task = self.cli('task', 'show', self.task_id)['task']
+        key = task['ownership']['completion_session_id'], self.task_id, task['review_target_generation']
+        resolution = resolve_project_state(skill_root=self.install.skill_root, repo=self.root, operation_local=True)
+        root = PreparationRepository(resolution.paths.review_preparation_store(*key)).read_current()
+        self.assertEqual([basis['version'] for basis in root.collection_bases], [2, 2])
+        repository = service_for(self.root, resolution, root, root.collection_bases[0]).repository
+
+        def result(priority, change_index):
+            completed = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', finalization_fixture.REGISTER_OBSERVATION,
+                str(self.install.skill_root / 'scripts'), str(self.root), name,
+                str(self.install.entrypoint), priority, change_index], cwd=self.root, capture_output=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stdout or completed.stderr)
+            report = json.loads(completed.stdout)
+            self.assertEqual(report['observations'], [[True, priority]], report)
+            return report
+
+        refused = result('high', 'change-index')
+        self.assertNotEqual(refused['code'], 0, refused)
+        self.assertEqual([error['code'] for error in refused['response']['errors']], ['collection_unavailable'])
+        self.assertEqual(self.current_receipts(), [])
+        self.assertEqual([row['registration']['state'] for row in repository.read()], ['not_started'] * 2)
+        self.git('add', 'source.py')
+
+        accepted = result('low', 'keep-index')
+        self.assertEqual(accepted['code'], 0, accepted)
+        self.assertEqual(len(accepted['response']['data']['receipts']), 2)
+        self.assertEqual([row['registration']['state'] for row in repository.read()], ['registered'] * 2)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.originals(), originals)
+
     def check_wait_replay(self, history, route):
         self.cli("setup", "--review-wait", "on")
+        # The public wait is still supported on the explicit manual path.
+        manual = ("prepare", "--repo", str(self.root), "--directory=reviews/manual-wait")
+        targeted = self.invoke(*manual, "target", self.task_id, "--kind=git_snapshot")
+        self.assertEqual(targeted.returncode, 0, targeted.stdout or targeted.stderr)
+        generation = json.loads(targeted.stdout)["source"]["review_target"]["generation"]
+        prepared = self.invoke(*manual, "receipt", self.task_id, "--result=pass", "--duration-ms=1",
+                               "--scope-coverage=full", "--expected-target-generation=" + str(generation))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout or prepared.stderr)
+        handoff = json.loads(prepared.stdout)["handoff"]
+        self.assertEqual(handoff["preparation"]["route"], "manual")
+        originals = tuple(row["result_path"] for row in handoff["review_requests"])
         expected = [[row["id"], row["turn_id"], len(history["items"])] for row in history["reviewers"]]
         for resumed in (False, True):
             request = dict(task_id=self.task_id, route=route, resume=resumed, history=history)
@@ -136,15 +191,19 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
             else:
                 self.assertEqual(result["response"]["status"], "waiting")
                 self.assertTrue(result["response"]["parent_may_end"])
-        ids = None
-        for _ in range(2):
-            completed, report = self.finalize(self.task_id)
-            self.assertEqual(completed.returncode, 0, report)
-            current = report["registered_receipt_ids"]
-            self.assertEqual(len(set(current)), 2)
-            if ids is not None:
-                self.assertEqual(current, ids)
-            ids = current
+        submission = ("submit", "--repo", str(self.root), "--packet", handoff["packet_path"], "--", *originals)
+        submitted = self.invoke(*submission)
+        self.assertEqual(submitted.returncode, 0, submitted.stdout or submitted.stderr)
+        ids = [row["review_receipt_id"] for row in self.current_receipts()]
+        self.assertEqual(len(set(ids)), 2)
+        repeated = self.invoke(*submission)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout or repeated.stderr)
+        self.assertEqual([row["review_receipt_id"] for row in self.current_receipts()], ids)
+        self.git("commit", "-m", "Complete the manual wait fixture")
+        commit = self.git("rev-parse", "HEAD").decode().strip()
+        completed = self.cli("task", "complete", self.task_id, "--verification-complete", "--review-complete",
+                             "--completion-evidence-kind", "git_commit", "--completion-revision", commit)
+        self.assertEqual(completed["task"]["status"], "done")
         receipts = self.audited_receipts()
         self.assertEqual(len(receipts), 2)
         self.assertEqual({row["verdict"] for row in receipts}, {"pass"})
@@ -159,6 +218,9 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
         items = [dict(type="reasoning", id=f"item-{i}") for i in range(58)]
         items[28].update(type="collabAgentToolCall", tool="wait", status="completed",
                          senderThreadId=parent, receiverThreadIds=[])
+        if route == "paged":
+            items[28].update(prompt=None, model=None, reasoningEffort=None, agentsStates={},
+                             startedAtMs=1795363746277, completedAtMs=1795363791286)
         for index, row in enumerate(reviewers, 53):
             items[index].update(type="subAgentActivity", kind="started", agentPath=row["path"],
                                 agentThreadId=row["id"])
@@ -202,8 +264,414 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
         retained = next(row["review_receipt_id"] for row in receipts if row["verdict"] == "pass")
         return prior, retained, originals
 
+    def invalidate_first_saved_source(self, service, registration):
+        from task_governance_tool.review_answer_runtime import collect_bound
+
+        before = service.repository.read()
+        self.assertEqual((before[0]["tracking_state"], before[0]["registration"]["state"]), ("frozen", registration))
+        (self.root / "source.py").write_bytes(b"value = 3\n")
+        self.git("add", "--", "source.py")
+
+        class UnusedHost:
+            def __getattr__(self, name):
+                raise AssertionError(f"obsolete collection should stop before {name}")
+
+        rejection = {"collected": [], "unavailable": [{"slot": 1,
+            "failure": {"class": "binding_mismatch", "field": None, "reason": "identity"}}]}
+        actor = before[0]["binding"]["reviewer_session_id"]
+        self.assertEqual(collect_bound(service, UnusedHost(), (actor,), explicit_recovery=True), rejection)
+        invalidated = service.repository.read()
+        self.assertEqual(invalidated, ({**before[0], "tracking_state": "invalidated"}, before[1]))
+        self.assertEqual(collect_bound(service, UnusedHost(), (actor,), explicit_recovery=True), rejection)
+        self.assertEqual(service.repository.read(), invalidated)
+        return before[0]["registration"]
+
+    def test_explicit_rereview_original_report_observes_registered_invalidated_source(self):
+        from task_governance_tool.review_answer_handoff import service_for
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import resolve_project_state
+
+        prior, retained, originals = self.registered_blocker("changes_requested")
+        task = self.cli("task", "show", self.task_id)["task"]
+        ownership = task["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
+        generation = task["review_target_generation"]
+        scope = resolve_project_state(skill_root=self.install.skill_root, repo=self.root, operation_local=True)
+        key = parent, self.task_id, generation
+        preparation = PreparationRepository(scope.paths.review_preparation_store(*key)).read_current()
+        service = service_for(self.root, scope, preparation, preparation.collection_bases[0])
+        source = self.root / "source.py"
+        before = source.read_bytes()
+        tree = self.git("write-tree")
+        try:
+            invalidated_registration = self.invalidate_first_saved_source(service, "registered")
+            self.assertEqual(invalidated_registration["receipt_id"], prior)
+        finally:
+            source.write_bytes(before)
+            self.git("add", "--", "source.py")
+        self.assertEqual(self.git("write-tree"), tree)
+        self.assertEqual(service.repository.read()[0]["tracking_state"], "invalidated")
+
+        paths = (scope.paths.database, scope.paths.review_finalization_store(*key), service.repository.path,
+                 self.root / preparation.packet_path)
+        read_history = """
+import json
+from dataclasses import replace
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from uuid import uuid4
+scripts, repo, task, parent, generation = sys.argv[1:]
+sys.path.insert(0, scripts)
+from task_governance_tool import review_handoff_originals
+from task_governance_tool.delegated_verification import DelegatedVerification
+from task_governance_tool.delegated_verification_repository import Offer, Progress
+from task_governance_tool.review_answer_finalization import observe_historical_originals
+from task_governance_tool.review_finalization import Finalizer
+from task_governance_tool.review_preparation_repository import PreparationRepository
+from task_governance_tool.session_identity import CallerIdentity
+from task_governance_tool.verification_runner_service import DelegatedRunnerBasis
+
+repo, generation = Path(repo), int(generation)
+finalizer = Finalizer(repo, task, CallerIdentity(parent), generation=generation)
+record = finalizer.journal.read_initial_observation()
+target_generation = finalizer.require_original_report_authority(record.basis, record)
+current = finalizer._originals(record)
+historical, historical_ids = observe_historical_originals(finalizer, record)
+assert historical_ids == list(record.receipt_ids)
+scope = finalizer.resolution
+preparation = PreparationRepository(scope.paths.review_preparation_store(parent, task, generation)).read_current()
+basis = record.basis
+digest = "sha256:" + "a" * 64
+runner = DelegatedRunnerBasis(basis["project_id"], task, basis["execution_id"], basis["ownership_generation"],
+    basis["contract_revision"], generation, basis["target_value"], basis["target_base_revision"],
+    digest, digest, digest, digest)
+offer = Offer(runner, parent, basis["project_path_hash"], basis["project_binding_generation"],
+    str(Path(record.packet_path).parent.as_posix()), len(record.result_paths), record.branch,
+    "tg_verification_runner_attempt_" + "a" * 16, str(uuid4()), commit_message=record.commit_message)
+state = Progress(offer, phase="received", preparation_id=preparation.preparation_id, transport="accepted",
+    receipt=str(uuid4()), finalization_outcome="review_required")
+service = DelegatedVerification(compatible=lambda: True, launch_matches=lambda *_: True)
+
+def replay():
+    reply = service._reported_reply(repo, scope, state)
+    assert (reply["attempt_id"], reply["acknowledged_turn"], reply["parent_may_end"]) == (
+        offer.attempt_id, state.receipt, False), reply
+    return reply["finalization"]
+
+def unconfirmed(report):
+    assert (report["blocking_code"], report["registered_receipt_ids"], report["observed_registered_receipt_ids"],
+            report["reported_receipts"], report["registered_findings"], report["reviews"]) == (
+                "finalization_registration_unknown", [], None, None, None, None), report
+    for item in report["originals"]:
+        assert "registered_receipt_id" not in item and "summary_ref" not in item.get("review", {}), report
+
+def unavailable_native(_core, task_id, submission):
+    assert task_id == record.basis["task_id"] and submission.preparation_id == preparation.preparation_id
+    return dict(status="unknown", preparation_id=submission.preparation_id,
+                submission_digest=submission.submission_digest, current_basis=None, entries=[],
+                reason="inventory_unavailable")
+
+read_batch = review_handoff_originals.read_original_batch
+read_original = review_handoff_originals.read_original
+
+def source_not_dispatched(*args, **kwargs):
+    sources = read_batch(*args, **kwargs)
+    if not kwargs["historical"]:
+        return sources
+    assert sources[0].historical_registration[2] == record.receipt_ids[0]
+    return (replace(sources[0], historical_registration=("not_started", None, None)), *sources[1:])
+
+def historical_batch_unavailable(*args, **kwargs):
+    if kwargs["historical"]:
+        raise PermissionError("separate historical original observation unavailable")
+    return read_batch(*args, **kwargs)
+
+def historical_second_unavailable(repo, packet, path, **kwargs):
+    if kwargs["historical"] and path == record.result_paths[1]:
+        raise PermissionError("separate second original observation unavailable")
+    return read_original(repo, packet, path, **kwargs)
+
+try:
+    if target_generation == generation:
+        same_generation = finalizer.observe_initial_replay(record)
+        assert same_generation["blocking_code"] == "finalization_originals_unavailable", same_generation
+    report = replay()
+    assert report["observed_registered_receipt_ids"] == list(record.receipt_ids), report
+    assert report["registered_receipt_ids"] == list(record.receipt_ids), report
+    assert {row["review_receipt_id"] for row in report["reported_receipts"]} == set(record.receipt_ids), report
+    assert report["originals"] == historical, report
+
+    with patch.object(type(finalizer.core), "collection_registration", autospec=True,
+                      side_effect=unavailable_native) as inventory:
+        report = replay()
+        inventory.assert_called_once()
+        unconfirmed(report)
+        assert report["originals"] == historical, report
+    with patch.object(type(finalizer.core), "collection_registration", side_effect=OSError("native read unavailable")):
+        report = replay()
+        unconfirmed(report)
+        assert report["originals"] == historical, report
+    with patch.object(review_handoff_originals, "read_original_batch", side_effect=source_not_dispatched):
+        report = replay()
+        unconfirmed(report)
+        assert report["originals"] == historical, report
+
+    if target_generation == generation:
+        with (patch.object(review_handoff_originals, "read_original_batch", side_effect=historical_batch_unavailable),
+              patch.object(review_handoff_originals, "read_original", side_effect=historical_second_unavailable),
+              patch.object(type(finalizer.core), "collection_registration",
+                           side_effect=AssertionError("partial history must not check native")) as inventory):
+            report = replay()
+            inventory.assert_not_called()
+            unconfirmed(report)
+            assert report["originals"] == historical, report
+
+        first, second = (repo / path for path in record.result_paths)
+        original, unrelated = first.read_bytes(), second.read_bytes()
+        tracked = (scope.paths.database, finalizer.path, repo / record.packet_path, second)
+        frozen = [path.read_bytes() for path in tracked]
+        try:
+            for replacement in (None, unrelated):
+                if replacement is None:
+                    first.unlink()
+                else:
+                    first.write_bytes(replacement)
+                unknown = replay()
+                unconfirmed(unknown)
+                assert unknown["originals"][0]["status"] == "unavailable", unknown
+                assert unknown["originals"][1] == historical[1], unknown
+                assert [path.read_bytes() for path in tracked] == frozen
+        finally:
+            first.write_bytes(original)
+finally:
+    service.close()
+print(json.dumps(dict(generation=target_generation, ids=record.receipt_ids,
+    current=[item['status'] for item in current], historical=[item['status'] for item in historical])))
+"""
+
+        def assert_original_report(expected_generation):
+            frozen = [path.read_bytes() for path in paths]
+            result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", read_history,
+                str(self.install.skill_root / "scripts"), str(self.root), self.task_id, parent, str(generation)],
+                cwd=self.root, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout or result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report, dict(generation=expected_generation, ids=[prior, retained],
+                current=["unavailable", "available"], historical=["available", "available"]))
+            self.assertEqual([path.read_bytes() for path in paths], frozen)
+            self.assertEqual(self.originals(), originals)
+            self.assertEqual(self.git("write-tree"), tree)
+
+        assert_original_report(generation)
+        successor = self.invoke("prepare-finalization", "--repo", str(self.root), "--directory=reviews/g2",
+            "--commit-message", "Review the same staged fixture again", "target", self.task_id, "--kind=git_snapshot")
+        self.assertEqual(successor.returncode, 0, successor.stdout or successor.stderr)
+        self.assertEqual(json.loads(successor.stdout)["source"]["review_target"]["generation"], generation + 1)
+        assert_original_report(generation + 1)
+
+    def test_historical_initial_registration_requires_physical_parent_originals(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from task_governance_tool import review_handoff_transport
+        from task_governance_tool.review_answer_finalization import prepared_reports
+        from task_governance_tool.review_answer_handoff import service_for
+        from task_governance_tool.review_finalization_repository import FinalizationRepository
+        from task_governance_tool.review_handoff_originals import read_original_batch
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import resolve_project_state
+        from tests.test_delegated_registration_history import observe_installed_registration
+
+        task = self.cli("task", "show", self.task_id)["task"]
+        ownership = task["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
+        prior, retained, _originals = self.registered_blocker("changes_requested")
+        healthy = observe_installed_registration(self, parent)
+        self.assertEqual(healthy.state, "recorded", healthy)
+        self.assertEqual(dict(healthy.initial_results), {prior: "changes_requested", retained: "pass"})
+        self.assertEqual(observe_installed_registration(self, parent, observe_initial_sources=True), healthy)
+
+        scope = resolve_project_state(skill_root=self.install.skill_root, repo=self.root, operation_local=True)
+        key = parent, self.task_id, task["review_target_generation"]
+        path = scope.paths.review_finalization_store(*key)
+        journal = FinalizationRepository(path)
+        record, = journal.read_rounds()
+        finalizer = SimpleNamespace(repo=self.root, resolution=scope, path=path, journal=journal)
+        preparation = PreparationRepository(scope.paths.review_preparation_store(*key)).read_current()
+        service = service_for(self.root, scope, preparation, preparation.collection_bases[0])
+        history_before = read_original_batch(self.root, preparation.packet_path, preparation.result_paths,
+                                            preparation=(scope, preparation), current=False, historical=True)
+        self.assertEqual(service.repository.read()[0]["tracking_state"], "frozen")
+        original_claim = history_before[0].historical_registration
+        self.assertEqual((original_claim[0], original_claim[2]), ("registered", prior))
+        repository_type = type(service.repository)
+        read_records = repository_type.read
+
+        def substitute_registration(reader):
+            rows = read_records(reader)
+            if reader.path != service.repository.path:
+                return rows
+            first = {**rows[0], "registration": {**rows[0]["registration"], "receipt_id": retained}}
+            return (first, *rows[1:])
+
+        with patch.object(repository_type, "read", substitute_registration):
+            wrong_claim = read_original_batch(self.root, preparation.packet_path, preparation.result_paths,
+                                              preparation=(scope, preparation), current=False, historical=True)
+            inconsistent = observe_installed_registration(self, parent)
+        self.assertEqual(wrong_claim[0].historical_registration, ("registered", original_claim[1], retained))
+        self.assertEqual((inconsistent.state, inconsistent.reason), ("unresolved", "registration_mismatch"))
+        self.assertEqual(inconsistent.native_receipt_ids, healthy.native_receipt_ids)
+        self.assertFalse(inconsistent.initial_results)
+        before = self.invalidate_first_saved_source(service, "registered")
+        history_after = read_original_batch(self.root, preparation.packet_path, preparation.result_paths,
+                                           preparation=(scope, preparation), current=False, historical=True)
+        self.assertEqual(history_before, history_after)
+        self.assertEqual(history_after[0].historical_registration,
+                         ("registered", before["submission_digest"], prior))
+        for collect in (False, True):
+            self.assertEqual(observe_installed_registration(self, parent, observe_initial_sources=collect), healthy)
+
+        original = self.root / self.initial_paths[0]
+        read_bounded = review_handoff_transport.read_bounded
+
+        def inaccessible(path, limit):
+            if path == original:
+                raise PermissionError()
+            return read_bounded(path, limit)
+
+        with patch.object(review_handoff_transport, "read_bounded", side_effect=inaccessible):
+            reports = prepared_reports(finalizer, record)
+            denied = observe_installed_registration(self, parent, observe_initial_sources=True)
+        self.assertEqual([row["status"] for row in reports], ["unavailable", "available"])
+        self.assertEqual((denied.state, denied.reason), ("unavailable", "registration_unavailable"))
+        self.assertEqual(denied.native_receipt_ids, healthy.native_receipt_ids)
+        self.assertFalse(denied.initial_results)
+
+        for path in self.initial_paths:
+            (self.root / path).unlink()
+        self.assertEqual([row["status"] for row in prepared_reports(finalizer, record)], ["unavailable", "unavailable"])
+        for collect in (False, True):
+            with self.subTest(collection_metadata=collect):
+                missing = observe_installed_registration(self, parent, observe_initial_sources=collect)
+                self.assertEqual((missing.state, missing.reason), ("unresolved", "registration_mismatch"))
+                self.assertEqual(missing.rounds[0].state, "unresolved")
+                self.assertEqual(missing.native_receipt_ids, healthy.native_receipt_ids)
+                self.assertFalse(missing.initial_results)
+
+    def test_finalization_report_excludes_invalidated_unregistered_original(self):
+        from types import SimpleNamespace
+        from task_governance_tool.review_answer_finalization import prepared_reports
+        from task_governance_tool.review_answer_handoff import service_for
+        from task_governance_tool.review_finalization_repository import FinalizationRepository
+        from task_governance_tool.review_handoff_originals import read_original_batch
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+        from task_governance_tool.state_resolver import resolve_project_state
+        from tests.test_delegated_registration_history import observe_installed_registration
+
+        task = self.cli("task", "show", self.task_id)["task"]
+        ownership = task["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
+        self.assert_collected(self.collect_public([arrival(1, "changes_requested"), arrival(2)]), [1, 2])
+        scope = resolve_project_state(skill_root=self.install.skill_root, repo=self.root, operation_local=True)
+        key = parent, self.task_id, task["review_target_generation"]
+        path = scope.paths.review_finalization_store(*key)
+        journal = FinalizationRepository(path)
+        record, = journal.read_rounds()
+        finalizer = SimpleNamespace(repo=self.root, resolution=scope, path=path, journal=journal)
+        preparation = PreparationRepository(scope.paths.review_preparation_store(*key)).read_current()
+        service = service_for(self.root, scope, preparation, preparation.collection_bases[0])
+        self.assertEqual((record.registration, tuple(self.current_receipts())), ("not_started", ()))
+        before = prepared_reports(finalizer, record)
+        self.assertEqual([row["status"] for row in before], ["available", "available"])
+        self.assertEqual(before[0]["review"]["verdict"], "changes_requested")
+        self.invalidate_first_saved_source(service, "not_started")
+        store_before = service.repository.path.read_bytes()
+        after = prepared_reports(finalizer, record)
+        self.assertEqual((after[0]["status"], "review" in after[0]), ("unavailable", False))
+        self.assertEqual(after[1], before[1])
+        historical = read_original_batch(self.root, preparation.packet_path, preparation.result_paths,
+                                         preparation=(scope, preparation), current=False, historical=True)
+        self.assertEqual(historical[0].historical_registration, ("not_started", None, None))
+        self.assertFalse(observe_installed_registration(self, parent).native_receipt_ids)
+        self.assertEqual(service.repository.path.read_bytes(), store_before)
+
+    def assert_history_rechecks_collected_material(self, parent, paths, healthy, round_index):
+        from unittest.mock import patch
+        from task_governance_tool import review_handoff_originals, review_handoff_transport
+        from tests.test_delegated_registration_history import observe_installed_registration
+
+        ignore = self.root / ".gitignore"
+        original_ignore = ignore.read_bytes()
+        lf_ignore = original_ignore.replace(b"\r\n", b"\n")
+        self.assertIn(b"/reviews/\n", lf_ignore)
+        self.assertTrue(all(not (self.root / (name + ".session.json")).exists() for name in paths))
+        unignored = lf_ignore.replace(b"/reviews/\n", b"/reviews/**\n!/reviews/**/\n" + f"!/{paths[0]}\n".encode())
+        read_original = review_handoff_originals.read_original
+        read_bytes = review_handoff_transport.read_bounded
+        run = review_handoff_transport.subprocess.run
+
+        for outcome in ("observed", "conflict", "unavailable"):
+            with self.subTest(historical_round=round_index, closing_git=outcome):
+                packet = None
+                closing = False
+                checked = False
+
+                def record_source(repo, packet_path, result_path, **kwargs):
+                    nonlocal packet
+                    source = read_original(repo, packet_path, result_path, **kwargs)
+                    if result_path == paths[-1]:
+                        packet = packet_path
+                    return source
+
+                def finish_packet(path, limit):
+                    nonlocal closing
+                    raw = read_bytes(path, limit)
+                    if packet is not None and path == self.root / packet and not closing:
+                        closing = True
+                        if outcome == "conflict":
+                            ignore.write_bytes(unignored)
+                            for name, code in ((paths[0], 1), (packet, 0), *((name, 0) for name in paths[1:])):
+                                actual = run(["git", "check-ignore", "--quiet", "--", name], cwd=self.root, check=False)
+                                self.assertEqual(actual.returncode, code)
+                    return raw
+
+                def check_material(command, *args, **kwargs):
+                    nonlocal checked
+                    if closing and "check-ignore" in command and "--stdin" in command:
+                        expected = b"\0".join(name.encode("utf-8") for name in (packet, *paths)) + b"\0"
+                        if kwargs["input"] == expected:
+                            checked = True
+                            if outcome == "unavailable":
+                                return subprocess.CompletedProcess(command, 128, b"")
+                    return run(command, *args, **kwargs)
+
+                try:
+                    with patch.object(review_handoff_originals, "read_original", side_effect=record_source), \
+                         patch.object(review_handoff_transport, "read_bounded", side_effect=finish_packet), \
+                         patch.object(review_handoff_transport.subprocess, "run", side_effect=check_material):
+                        observed = observe_installed_registration(self, parent)
+                    self.assertTrue(checked, "the closing Git query must include every consumed physical original")
+                    self.assertEqual(observed.native_receipt_ids, healthy.native_receipt_ids)
+                    if outcome == "observed":
+                        self.assertEqual(observed, healthy)
+                    else:
+                        expected = (("unresolved", "registration_mismatch") if outcome == "conflict"
+                                    else ("unavailable", "registration_unavailable"))
+                        self.assertEqual((observed.state, observed.reason), expected)
+                        self.assertFalse(observed.rounds[round_index].receipt_ids)
+                finally:
+                    ignore.write_bytes(original_ignore)
+
     def assert_reassessment_completes(self, verdict):
+        from tests.test_delegated_registration_history import observe_installed_registration
+
+        ownership = self.cli("task", "show", self.task_id)["task"]["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
         prior, retained, originals = self.registered_blocker(verdict)
+        initial_history = observe_installed_registration(self, parent)
+        self.assertEqual(initial_history.state, "recorded", initial_history)
+        self.assertEqual(set(initial_history.native_receipt_ids), {prior, retained})
+        self.assert_history_rechecks_collected_material(parent, self.initial_paths, initial_history, 0)
         self.continue_reviewer(prior)
         path = self.handoff["review_requests"][0]["result_path"]
         # A fresh continuation cannot reuse the initial child-binding admission.
@@ -235,6 +703,15 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
         self.assertNotIn(prior, [row["review_receipt_id"] for row in receipts])
         successor = next(row for row in receipts if row["review_receipt_id"] != retained)
         self.assertEqual(successor["judgment_revision"], 2)
+        history = observe_installed_registration(self, parent)
+        self.assertEqual(history.state, "recorded", history)
+        self.assertEqual([row.state for row in history.rounds], ["recorded", "recorded"])
+        self.assertEqual(set(history.initial_results), {(prior, verdict), (retained, "pass")})
+        self.assertEqual(set(history.effective_results), {(successor["review_receipt_id"], "pass"), (retained, "pass")})
+        self.assertEqual(set(history.native_receipt_ids), {prior, retained, successor["review_receipt_id"]})
+        self.assert_history_rechecks_collected_material(parent, (path,), history, 1)
+        borrowed = observe_installed_registration(self, parent, retained_receipt_id=prior)
+        self.assertEqual(borrowed.state, "unresolved")
         audited = next(row for row in self.audited_receipts()
             if row["review_receipt_id"] == successor["review_receipt_id"])
         observed = audited["review_provenance"]["host_observation"]
@@ -367,7 +844,7 @@ class InstalledAnswerTrackingTests(fixtures.PreparationFixture):
     def test_new_target_rejects_outstanding_answers_before_publication(self):
         self.bind_pending()
         changed = self.invoke("prepare-finalization", "--repo", str(self.root), "--directory=reviews/g2",
-            "target", self.task_id, "--kind=git_snapshot")
+            "--commit-message", "Update the staged fixture again", "target", self.task_id, "--kind=git_snapshot")
         self.assertEqual(changed.returncode, 0, changed.stdout or changed.stderr)
         self.assertEqual(json.loads(changed.stdout)["source"]["review_target"]["generation"], 2)
         self.assert_stale_unpublished()

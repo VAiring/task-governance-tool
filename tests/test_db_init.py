@@ -242,6 +242,51 @@ def create_v5_review_database(db, repo):
 
 
 class StorageInitializationTests(unittest.TestCase):
+    def test_empty_schema_cleanup_recognizes_37_and_requires_the_38_origin_guard(self):
+        from tests.test_review_session_migration import candidate_runtime
+        from task_governance_tool import schema_integrated_subject as schema, storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "empty.sqlite"
+            with closing(storage.connect(path)) as connection:
+                with candidate_runtime(37):
+                    apply_migrations(connection)
+                self.assertEqual(storage.current_schema_version(connection), 37)
+                self.assertTrue(storage._is_exact_empty_completion_history_database(path))
+                self.assertTrue(schema.migrate(connection))
+                self.assertEqual(storage.current_schema_version(connection), 38)
+                self.assertTrue(storage._is_exact_empty_completion_history_database(path))
+
+                connection.execute(f"DROP TRIGGER {schema.MIGRATION_ORIGIN_GUARD}")
+                connection.commit()
+                self.assertFalse(storage._is_exact_empty_completion_history_database(path))
+                connection.execute(
+                    f"CREATE TRIGGER {schema.MIGRATION_ORIGIN_GUARD} BEFORE INSERT ON artifact_manifests "
+                    "BEGIN SELECT 1; END"
+                )
+                connection.commit()
+                self.assertFalse(storage._is_exact_empty_completion_history_database(path))
+
+    def test_empty_schema_cleanup_preserves_foreign_tables_and_project_records(self):
+        from task_governance_tool import storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "empty.sqlite"
+            with closing(storage.connect(path)) as connection:
+                apply_migrations(connection)
+                connection.execute("CREATE TABLE sqliteXnotes (note TEXT)")
+                connection.execute("INSERT INTO sqliteXnotes VALUES ('keep this note')")
+                connection.commit()
+                self.assertFalse(storage._is_exact_empty_completion_history_database(path))
+                self.assertEqual(connection.execute("SELECT note FROM sqliteXnotes").fetchone()[0], "keep this note")
+
+                connection.execute("DROP TABLE sqliteXnotes")
+                project = project_identity(Path(tmp))
+                ensure_project_meta(connection, project)
+                connection.commit()
+                self.assertFalse(storage._is_exact_empty_completion_history_database(path))
+                self.assertEqual(connection.execute("SELECT project_id FROM project_meta").fetchone()[0], project.project_id)
+
     def test_initialize_rejects_incomplete_migration_history_without_false_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "taskgov.sqlite"
@@ -271,7 +316,7 @@ class StorageInitializationTests(unittest.TestCase):
                 ]
             self.assertEqual(
                 versions,
-            [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+            [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
             )
 
     def test_initialize_migrates_schema_v1_database_through_current_schema(self):
@@ -317,9 +362,9 @@ class StorageInitializationTests(unittest.TestCase):
             self.assertFalse(result.created)
             self.assertEqual(
                 result.migrations_applied,
-            [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+            [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
             )
-            self.assertEqual(result.schema_version, 37)
+            self.assertEqual(result.schema_version, 40)
             with closing(sqlite3.connect(db)) as connection:
                 connection.row_factory = sqlite3.Row
                 task = connection.execute(
@@ -338,7 +383,7 @@ class StorageInitializationTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     versions,
-                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
                 )
             self.assertEqual(task["completion_commit_required"], 1)
             self.assertEqual(task["completion_commit_hash"], "")
@@ -358,9 +403,9 @@ class StorageInitializationTests(unittest.TestCase):
             result = initialize_database(target)
             self.assertEqual(
                 result.migrations_applied,
-            [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+            [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
             )
-            self.assertEqual(result.schema_version, 37)
+            self.assertEqual(result.schema_version, 40)
             with closing(sqlite3.connect(db)) as connection:
                 connection.row_factory = sqlite3.Row
                 task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", ("tg_task_test",)).fetchone()
@@ -377,7 +422,7 @@ class StorageInitializationTests(unittest.TestCase):
                 foreign_key_rows = connection.execute("PRAGMA foreign_key_check").fetchall()
                 self.assertEqual(
                     versions,
-                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
                 )
             self.assertEqual(task["pause_reason"], "")
             self.assertEqual(event["task_id"], "tg_task_test")
@@ -595,7 +640,7 @@ class StorageInitializationTests(unittest.TestCase):
             result = initialize_database(target)
             self.assertEqual(
                 result.migrations_applied,
-            [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+            [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
             )
             self.assertEqual(
                 result.warnings[0]["code"],
@@ -920,9 +965,9 @@ class StorageInitializationTests(unittest.TestCase):
             migrated = initialize_database(target)
             self.assertEqual(
                 migrated.migrations_applied,
-            [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+            [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
             )
-            self.assertEqual(migrated.schema_version, 37)
+            self.assertEqual(migrated.schema_version, 40)
 
             with closing(sqlite3.connect(db)) as connection:
                 connection.row_factory = sqlite3.Row
@@ -1160,7 +1205,7 @@ class ProjectMaintenanceMigrationTests(unittest.TestCase):
                         connection.execute("PRAGMA foreign_key_check").fetchall(),
                         [],
                     )
-        self.assertEqual(SCHEMA_VERSION, 37)
+        self.assertEqual(SCHEMA_VERSION, 40)
 
 
 class ManagedBackupGenerationMigrationTests(unittest.TestCase):

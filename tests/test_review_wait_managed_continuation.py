@@ -376,6 +376,8 @@ class ManagedContinuationTests(unittest.TestCase):
         return self.journal.read_admission()
 
     def test_registered_active_manual_wait_cleans_up_in_later_parent_turn(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+
         before = self.registered_active_wait()
         self.current_parent = ChildTurn(fixtures.PARENT, fixtures.NEW_TURN, "inProgress", "active")
         result = self.call(metadata={"threadId": fixtures.PARENT, "turnId": fixtures.NEW_TURN})
@@ -384,8 +386,105 @@ class ManagedContinuationTests(unittest.TestCase):
         attempt, request, rounds = self.journal.read_admission()
         self.assertEqual((attempt, request.reviewers, rounds), (before[0], before[1].reviewers, before[2]))
         self.assertEqual(request.phase, "closed")
+        placement = self.basis.project_id, self.basis.project_path_hash, self.basis.project_binding_generation
+        proof = observe_closed_occurrence(self.paths, fixtures.PARENT, fixtures.TASK, request,
+                                          expected_placement=placement)
+        self.assertEqual(proof.state, "settled", proof)
         self.assertEqual(self.effects, ["create", "arm", "pause", "delete"])
         self.assertEqual(self.admission_child_reads, [])
+
+    def test_prior_notice_observes_managed_effects_only_when_the_occurrence_is_closed(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+
+        _, active, _ = self.registered_active_wait()
+        placement = self.basis.project_id, self.basis.project_path_hash, self.basis.project_binding_generation
+        observe = lambda attempt, project=placement: observe_closed_occurrence(
+            self.paths, fixtures.PARENT, fixtures.TASK, attempt, expected_placement=project)
+        self.assertEqual(observe(active).state, "unknown")
+        self.current_parent = ChildTurn(fixtures.PARENT, fixtures.NEW_TURN, "inProgress", "active")
+        self.fail_delete = True
+        result = self.call(metadata={"threadId": fixtures.PARENT, "turnId": fixtures.NEW_TURN})
+        self.assertFalse(result["ok"], result)
+        failed = self.journal.read()[1]
+        self.assertNotEqual(failed.phase, "closed")
+        self.assertEqual(observe(failed).state, "unknown")
+        self.assertEqual(self.effects, ["create", "arm", "pause", "delete"])
+
+    def test_prior_notice_distinguishes_closed_before_prepare_from_missing_worker_state(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+        from task_governance_tool.review_wait_runtime.review_wait_direct_repository import marker_path
+
+        class Interrupted(BaseException):
+            pass
+
+        with mock.patch.object(self.session, "_session", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.call()
+        journal = RequestRepository(self.paths.review_wait_request_store(fixtures.PARENT, fixtures.TASK))
+        self.assertEqual(journal.read()[1].phase, "created")
+        placement = self.basis.project_id, self.basis.project_path_hash, self.basis.project_binding_generation
+
+        def observe(request, bases):
+            return observe_closed_occurrence(self.paths, fixtures.PARENT, fixtures.TASK, request,
+                expected_placement=placement, preworker_bases=bases).state
+
+        created = journal.read()[1]
+        digest = basis_digest(self.basis)
+        self.assertEqual(observe(created, {digest}), "unknown")
+        self.assertEqual(self.call("stop")["status"], "stopped")
+        closed = journal.read()[1]
+        self.assertEqual(closed.phase, "closed")
+        self.assertEqual(observe(closed, {digest}), "settled")
+        self.assertEqual(observe(closed, {"f" * 64}), "unknown")
+        wait_path = self.paths.review_wait_store(closed.automation_id)
+        for path in (wait_path, marker_path(wait_path)):
+            residue = path.with_name(path.name + ".lock")
+            residue.write_bytes(b"\x00")
+            try:
+                self.assertEqual(observe(closed, {digest}), "unknown")
+            finally:
+                residue.unlink()
+        self.assertEqual(self.effects, ["create", "delete"])
+
+    def test_prior_notice_uses_closed_ordinary_wait_with_matching_prepared_controller(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import observe_closed_occurrence
+        from task_governance_tool.review_wait_runtime.review_wait_direct_repository import marker_path
+
+        class Interrupted(BaseException):
+            pass
+
+        original = RequestRepository.advance
+
+        def interrupt_prepared(repository, lease, phase, **options):
+            if phase == "prepared":
+                raise Interrupted
+            return original(repository, lease, phase, **options)
+
+        with mock.patch.object(RequestRepository, "advance", autospec=True, side_effect=interrupt_prepared):
+            with self.assertRaises(Interrupted):
+                self.call()
+        journal = RequestRepository(self.paths.review_wait_request_store(fixtures.PARENT, fixtures.TASK))
+        _, created = journal.read()
+        self.assertEqual(created.phase, "created")
+        wait_path = self.paths.review_wait_store(created.automation_id)
+        self.assertTrue(wait_path.exists())
+        self.assertEqual(self.call("stop")["status"], "stopped")
+        closed = journal.read()[1]
+        digest = basis_digest(self.basis)
+        attempts, rounds = journal.read_round_history()
+        self.assertEqual((attempts, rounds), ((closed,), ()))
+        placement = self.basis.project_id, self.basis.project_path_hash, self.basis.project_binding_generation
+
+        def observe(request):
+            return observe_closed_occurrence(self.paths, fixtures.PARENT, fixtures.TASK, request,
+                expected_placement=placement, preworker_bases={digest}).state
+
+        self.assertEqual(observe(closed), "settled")
+        self.assertEqual(observe(replace(closed, reviewers=((fixtures.CHILD, fixtures.NEW_TURN),))), "unknown")
+        direct = marker_path(wait_path)
+        direct.with_name(direct.name + ".lock").write_bytes(b"\x00")
+        self.assertEqual(observe(closed), "unknown")
+        self.assertEqual(self.effects, ["create", "delete"])
 
     def test_registered_active_manual_wait_same_turn_keeps_readiness_duplicate(self):
         before = self.registered_active_wait()

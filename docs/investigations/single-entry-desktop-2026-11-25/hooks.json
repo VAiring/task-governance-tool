@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "taskgov_entry_proof",
+            "tool": "taskgov_proof_observe_start",
+            "input": {
+              "event": "${hook_event_name}",
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}",
+              "tool_use_id": "${tool_use_id}"
+            },
+            "timeout": 45,
+            "statusMessage": "Confirming the isolated Taskgov verification entry"
+          }
+        ]
+      }
+    ]
+  }
+}

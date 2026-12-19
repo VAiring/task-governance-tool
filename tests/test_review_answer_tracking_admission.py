@@ -81,7 +81,7 @@ class TrackingOriginalAssignmentTests(unittest.TestCase):
         self.current = CollectionService(self.repo, continuation_repository,
             original_paths=(".tmp-review/continued.json",), admit_basis=Mock())
         self.group = runtime.SourceGroup(self.current, (B,), (1,), (1,))
-        self.root = SimpleNamespace(collection_bases=deepcopy(self.bases))
+        self.root = SimpleNamespace(collection_bases=deepcopy(self.bases), worker_attempt_id=None)
         self.binding = SimpleNamespace(parent_thread_id=metadata["binding"]["parent_session_id"])
         self.host = Mock()
         self.host.observe_tracking_baseline.return_value = dict(turn_id=TURN2, terminal="completed",

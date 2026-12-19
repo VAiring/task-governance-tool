@@ -20,10 +20,42 @@ introduces no schema or live-ledger write. Its separately consistent core/Usage
 copies keep their admitted schemas. Recovery rehearsal normalizes only private
 copies; missing Usage anchors cannot acquire another execution's attribution.
 
+## Conditional Automatic Completion Persistence
+
+The [automatic completion candidate](automatic-completion-redesign-plan.md#storage)
+uses two [progress tables](database-design.md#conditional-automatic-completion-storage)
+in an isolated copy of the business database. Supported schemas, setup,
+admission, Viewer visibility and the current runtime remain unchanged.
+
+One project can reserve a destination only once, across Tasks and parents.
+On Windows, use stable long names for new automatic reservations.
+Reject aliases and components resembling generated short names even
+when present. An alias can be reassigned while a reservation survives.
+If a Windows parent changes its case rule, refuse reservations and replay
+where the distinction depends on that rule. Names already distinguished
+by a common case-sensitive parent can use different rules below it.
+Only the original spelling and fixed request return that reservation.
+Replay grants no new execution. At most one attempt per project and Task
+holds execution rights. Releasing them preserves the destination, identity,
+planned generation, stop category and outstanding work. A pending parent
+notice alone does not prevent a new attempt.
+
+The original notification UUID belongs to that attempt from reservation
+onward. Only its parent notice can use it. Automatic and shared business
+operations use separate identifiers, including after resolution.
+
+The service verifies current authority and commits business and progress
+changes together. Only a newly issued operation with a confirmed commit
+may run outside that transaction. After interruption, reconcile the exact
+operation against its owner. An identical result has one effect and a
+conflicting result cannot replace it. Neither a late result nor a read
+restores execution rights. Progress holds bounded identities, categories
+and references only. It cannot establish a verdict, publication or completion.
+
 ## Conditional Review Continuation Persistence
 
 Schema 29 introduces migration `review_continuations`; the current combined
-implementation supports schema 37 with the collected-answer extension,
+implementation supports schema 40 with the collected-answer extension,
 criterion-link repair, combined-slot and own-review lookups below.
 Actual upgrade remains explicit Setup; managed host activation requires the
 combined verification/review and host gates in the
@@ -355,8 +387,8 @@ Missing state is `db_not_initialized`; supported older state is
 `migration_required`; a newer schema is `schema_too_new`. Old binaries reject
 newer state and never downgrade/write it.
 
-Fresh setup creates schema v37. Structurally complete contiguous source schemas
-v1-v36 are setup-only migration inputs; v37 is idempotent current state.
+Fresh setup creates schema v40. Structurally complete contiguous source schemas
+v1-v39 are setup-only migration inputs; v40 is idempotent current state.
 Schema sequence is:
 
 | Version | Durable addition |
@@ -395,6 +427,9 @@ Schema sequence is:
 | v35 | non-unique Runner reverse-edge, generation-scoped Reference and criterion-link lookup indexes; source-35 Bundle/cycle discriminator |
 | v36 | non-unique Finding-by-Receipt and cycle-by-Task lookup indexes for selected Viewer validation; source-36 Bundle/cycle discriminator |
 | v37 | non-unique project/source identity lookup for Evidence Reference reverse ownership; source-37 Bundle/cycle discriminator |
+| v38 | internal integrated subject reference on the captured artifact manifest; source-38 Bundle/cycle discriminator |
+| v39 | exact Task Contract/criterion-bound approved verification procedures and source-39 Bundle/cycle discriminator |
+| v40 | Task ID indexes on collected dispatch entries and answer sources and the source-40 Bundle/cycle discriminator |
 
 Each migration is transactional, idempotent, rollback-tested, validates
 contiguous history and required objects/rows, preserves project/business IDs
@@ -504,8 +539,8 @@ every cycle/Bundle Runner-observation pointer remains null; native Bundle-v2
 This check occurs before any database or sidecar write, migration backup,
 recovery copy/publication, Viewer publication, or managed-backup write. A complete v19 source alone may invoke migration
 20; a complete v20 source continues through migrations 21 and 22, and a complete
-v21 source invokes migration 22, followed by 23 through 37. Each later complete
-predecessor invokes its remaining ordered migrations through 37; exact v37
+v21 source invokes migration 22, followed by 23 through 40. Each later complete
+predecessor invokes its remaining ordered migrations through 40; exact v40
 receives validation-only reentry. Unrelated extra
 objects retain the existing policy, including deliberate removal of
 unsupported unowned indexes/triggers attached to the rebuilt Bundle table and
@@ -534,9 +569,15 @@ qualifying Runner protocol with explicit manual fallback.
 
 <a id="current-schema-v36-persistence-contract"></a>
 
-## Current Schema-v37 Persistence Contract
+<a id="current-schema-v37-persistence-contract"></a>
 
-Schema v37 is the public setup target. Its predecessor migration `24/task_session_ownership`
+<a id="current-schema-v38-persistence-contract"></a>
+
+<a id="current-schema-v39-persistence-contract"></a>
+
+## Current Schema-v40 Persistence Contract
+
+Schema v40 is the public setup target. Its predecessor migration `24/task_session_ownership`
 adds `task_executions`, `task_ownership`, `task_owner_transitions` and
 `task_execution_cycles` (39 tables, 45 explicit indexes, 67 triggers).
 Execution/transition/cycle links are append-only. The one current ownership row
@@ -555,7 +596,7 @@ Only the Bundle table and its coupled native-cycle guard are rebuilt to admit
 source 24/format 2. New native completion must link its execution to its exact cycle
 within the same transaction. Older Bundles/cycles remain unlinked and unchanged;
 format 2 is retained and the index reports the actual container. No per-caller display or
-usage fields are added to sealed Evidence or Viewer v4. Viewer accepts v5-v37.
+usage fields are added to sealed Evidence or Viewer v4. Viewer accepts v5-v40.
 Reentry validates exact DDL, markers, retained graph and integrity without repair.
 Setup retains its existing backup/rollback protocol; no normal command migrates.
 Unsupported attached residue/hybrid state fails closed before writes. Global
@@ -566,7 +607,7 @@ existing verification-field-local exception.
 
 ### Preservation Across Review Migrations
 
-The supported Setup transitions 28 to 29, 29 to 30, 30 to 31, 31 to 32, 32 to 33, 33 to 34, 34 to 35, 35 to 36 and 36 to 37 preserve every
+The supported Setup transitions 28 to 29, 29 to 30, 30 to 31, 31 to 32, 32 to 33, 33 to 34, 34 to 35, 35 to 36, 36 to 37, 37 to 38, 38 to 39 and 39 to 40 preserve every
 predecessor business and unrelated user table's column values and row identities,
 including tables not rebuilt. Each identity remains associated with its original
 values. Existing `sqlite_sequence` rows remain unchanged, preserving unrelated
@@ -586,6 +627,18 @@ the exact destination marker with its chosen timestamp. Marker-triggered changes
 to predecessor data, old history or the new marker fail and roll back the whole
 transition. Current-schema reentry validates without replaying earlier migrations
 or retrospectively repairing their data.
+
+### Collected Registration Task Lookup
+
+Explicit Setup migrates an admitted schema 39 to schema 40. It creates two
+non-unique expression indexes on the Task ID in the dispatch entry and in the
+collected source execution basis. Each index covers existing and future rows.
+Either record can identify the Task independently of its dispatch header.
+
+New completions record source schema 40 in Bundle format 4 and index format 3.
+The Bundle table and its native-cycle guard admit that discriminator. Setup
+applies the [review migration preservation rules](#review-migration-preservation)
+to the existing rows, sealed Evidence, schema objects and final migration marker.
 
 ### Collected Answer Persistence
 
@@ -655,7 +708,7 @@ current consumer's registration. Existing captures and their physical metadata,
 projection, rank and one-time Receipt links remain unchanged. This transport
 extension adds no physical schema migration or native capture-repair operation.
 
-Source-30, source-31, source-32, source-33, source-34, source-35, source-36 and source-37 completions seal Bundle 4 and project index 3 under the
+Source-30 through source-40 completions seal Bundle 4 and project index 3 under the
 [versioned Evidence contract](evidence-specification.md#collected-answer-evidence).
 They retain the mandatory exact execution/cycle link: global admission
 and recovery reject a missing link without repairing it. This does not require
@@ -804,6 +857,43 @@ index, marker or validation failure rolls back the whole migration. Reentry is
 read-only validation. Backup, recovery, relocation, Evidence and Viewer admit
 actual source 35; normal commands never migrate. No new gate or host operation
 is introduced.
+
+### Integrated Subject Reference
+
+Setup migration `38/integrated_subject_reference` adds the nullable TEXT column
+`artifact_manifests.integrated_subject_reference`. A new integrated Git
+snapshot records the SHA-256 of the preparation binding followed by the SHA-256
+of the reserved subject record. Each digest consists of 64 lowercase hexadecimal
+characters. Migration sets `migrated_schema_37` on each complete Git snapshot
+present in the admitted schema-37 database. Other predecessor rows retain NULL.
+New native verification-required complete Git snapshots captured without a
+subject and without a Runner record the domain-separated manual-origin reference
+defined below.
+Other subjectless captures retain NULL, and new inserts cannot claim migration
+origin. Each non-null value requires a complete Git snapshot.
+The reference is immutable with the manifest. Its value survives a core-only
+backup and restore. If the reserved subject record is missing, recovery needs
+a retained subject whose preparation binding and record digest match this
+reference. A changed reservation or a missing matching subject prevents
+integrated recovery. The existing public manifest digest, Evidence
+References, Receipt and Bundle payloads retain their existing fields.
+
+The existing 128-hex column also admits a manual-origin reference: the SHA-256
+of ASCII `taskgov:manual-target-without-runner:v1`, followed by the SHA-256 of
+the canonical native Manifest header. `review_capture_origin` defines its
+exact header member set and sorted compact ASCII JSON encoding. The native
+target writer emits this reference only with Runner basis zero and no reserved
+integrated subject, in the same transaction as the Manifest and its Evidence
+Reference. The header binds the Manifest identity, Task, generation, target,
+authority, criteria and content. It is an immutable positive observation at
+capture time, independent of the later mutable Task row. It is not a commit
+subject reservation or a verification result. Existing NULL and migration
+sentinels remain unchanged; absence of a Runner record never backfills proof.
+This encoding uses the current schema without a migration or new public field.
+
+Schema 38 has 52 tables, 64 explicit indexes and 108 triggers. The Bundle
+and cycle guards accept source 38 with Bundle 4/index 3. Prior bundles retain
+their source version and sealed bytes.
 
 ### Evidence Reference Source Lookup
 
@@ -966,9 +1056,9 @@ or general migration framework is added.
 
 ## Numerical Usage Store
 
-Numerical collection uses independent schema 10 in the resolver-owned
+Numerical collection uses independent schema 11 in the resolver-owned
 `current/taskgov-usage.sqlite`, not the main schema sequence. Explicit setup
-initializes an absent store, migrates exact schema 1 through 9, and validates
+initializes an absent store, migrates exact schema 1 through 10, and validates
 current state. Normal reads and
 collection never initialize, migrate or semantically repair it. Incompatible structure,
 WAL, corruption, contention or project/binding mismatch produces unavailable
@@ -976,6 +1066,38 @@ usage, never a core admission failure or a weakened quality gate. Existing
 core backup/restore does not copy this store or claim a paired numerical
 snapshot. Attribution revalidates Task/execution references against restored
 core state; immutable cycle-linked snapshots follow the contract below.
+
+Schema 11 (`integer_reconciliation_keys`) changes only the physical reason,
+response and thread references in unknown membership and dyadic range bins.
+Three shared dictionaries retain exact natural keys; public IDs, original
+counters, attribution and immutable history retain their meanings. Setup and
+ordinary numerical factories select this layout. Ordinary access to a prior
+layout reports unavailable rather than migrating it; older packages reject 11.
+
+Explicit Setup builds a compact sibling store from an exclusively locked,
+exactly admitted schema-10 source. It preserves every unaffected value and
+insertion rowid, including gaps, and the stored AUTOINCREMENT frontier even
+after its highest row or entire queue was deleted. It converts the two tables
+without replaying attribution. Indexes and input triggers are installed after
+copying data, so copying does not emit new input changes. The complete migration history,
+binding, integrity and foreign keys are checked before atomic SQLite backup
+publication into the locked original file. No path swap or VACUUM is used.
+Only a fully validated image is published. Failure before or during publication
+leaves a consistent old or complete new store; rerunning Setup resumes from
+that durable state. Exact schemas 1–9 first follow their retained migration and
+contextual-replay rules to 10. A later failure may leave that consistent 10.
+Numerical schema change still invalidates an old capture through the existing
+fresh identity fence; saved originals, queues and history are not discarded.
+
+Compaction can reclaim actual file pages at publication, rather than treating
+the freelist as recovered disk space. Dictionary overhead may instead increase
+a small store; reduction depends on its contents. Setup needs space for the
+complete compact sibling and SQLite's destination rollback journal, including
+page-record/header overhead and filesystem allocation rounding, in addition
+to the existing file and source-conversion work for older
+schemas. Capacity or publication failure is numerical unavailability; it does
+not roll back successful core Setup. No live numerical migration is authorized
+by ordinary Task work or by this format's implementation alone.
 
 After an exact native `SQLITE_READONLY_ROLLBACK` failure at read admission,
 an already permitted Hook, a worker with valid unfinished accepted intent, or
@@ -1188,7 +1310,7 @@ separate. Unchanged numerical aggregates are reused. Catch-up has the same
 response-key unions, model totals, diagnostics and period association as full
 projection for the same admitted input/basis. Global diagnostic changes may
 require broad recomputation. The retained schema-5 through schema-9 full-replay
-implementations select structural metadata in a full pass. Current schema-10
+implementations select structural metadata in a full pass. Current schema-11
 selection uses [reconciliation tracking](database-design.md#usage-reconciliation-tracking);
 necessary dependency expansion is not limited to appended bytes.
 
@@ -1199,7 +1321,7 @@ guard retain the boundaries in [immutable usage evidence](#immutable-usage-evide
 Within one response-attribution call, the geometry classification uses the same
 response identity rows for boundary matching and typed response
 identities. Retained full attribution reads all response columns separately and
-its publication guard obtains its own response observation. Current schema-10
+its publication guard obtains its own response observation. Current schema-11
 publication instead checks fresh admission, generations and pending work under
 the [reconciliation fence](database-design.md#usage-reconciliation-tracking).
 
@@ -1345,7 +1467,7 @@ requires its Receipt, Evidence Reference, execution and session checks,
 including direct registration and legacy handoff Receipts as well as collected
 endpoints. Endpoint-only validation cannot replace those relationship checks.
 The full-replay implementation obtains these inputs afresh per capture/read.
-Current schema-10 reconciliation retains only the validated structural inputs
+Current schema-11 reconciliation retains only the validated structural inputs
 with their consumed core revision. Later registration or a changed revision
 invalidates the capture until selected revalidation completes. Standalone reads
 and final publication use fresh physical/schema/binding admission and the
@@ -1697,11 +1819,12 @@ Candidate resolution remains inside the existing snapshot/member/edge/cycle
 link and adoption transaction, with cooperative budget checks and a repeated-ID
 guard. Failure rolls back that unit and preserves last-good publication;
 stable finite inputs can be retried without a new history pointer or schema.
-Current schema 10 resolves only selected candidates and their indexed relations;
+Current schema 11 resolves only selected candidates and their indexed relations;
 unrelated history does not enlarge these reads. Retained older schemas,
 including schema 9 without the successor-first index, retain their existing
 full-scan validation strategy and the same correctness rules. The bounded-read
-performance requirement applies to schema 10, not those retained paths.
+performance requirement applies to schema 11 and its schema-10 predecessor,
+not those retained paths.
 
 Snapshot format `taskgov-usage-snapshot-v1` and algorithm
 `inclusive-turn-components-v1` contain only project ID, execution IDs,
@@ -1724,7 +1847,7 @@ snapshot inputs. Unreconciled changes remain unavailable.
 A core-basis mismatch after restore or later transitions returns unavailable
 until replay; missing references are never rebound to the newest Task cycle.
 Restored numerical state with a different project/path binding stays unavailable.
-The main schema is independently versioned (currently 37); no numerical table joins a core transaction or gate.
+The main schema is independently versioned. No numerical table joins a core transaction or gate.
 Optional lifecycle invocation follows the separate Setup/state contract and
 cannot alter these quality or completion boundaries.
 
@@ -1851,3 +1974,67 @@ bytes, membership, cycle links and schema-6 collection continuations. A newly
 introduced publication cursor creates no trusted result for earlier history;
 its first publication starts an audit from the beginning. The schema-8 locator
 delta preserves an already existing publication cursor and its exact basis.
+
+## Conditional Runner Persistence
+
+[R2 and R4](automatic-completion-redesign-plan.md#runner-redesign) operate
+on isolated candidates. Existing supported schemas and backup readers
+remain authoritative until the reviewed transition. Store exactly one
+current resolved definition per project and Task together with its
+Contract and verification criterion, approval, retained shared scope and
+selection. Preserve the [selection disposition](task-operation-specification.md#conditional-procedure-approval)
+independently of approval. An unbound Task can have an approved procedure.
+An invalidated selection remains identifiable even after the criterion is
+cleared. A pending legacy approval confers no execution authority.
+
+Compare the addressed record under the same writer as the Task update
+or authenticated initial capture. Advance its revision once per effective
+change, including detach and subsequent reselection of identical steps.
+Preserve the revision on replay. An absent detach creates no record.
+Retain the saved definition on invalidation or detach. Recheck the saved
+scope against the new criterion on explicit rebind. Treat inconsistent
+state as unreadable. No attempt, selection or settings row independently
+proves verification.
+
+For legacy import compare the exact Task, Contract, criterion and ordered
+step semantics including old limits before any transformation. Apply the
+[draft privacy guard](runner-plan-authoring-specification.md#conditional-runner-input)
+to every imported definition, including Plan-only entries, before any
+durable copy. Legacy readability and later reapproval cannot replace this
+check. On rejection hold the affected migration, preserve the original
+source and evidence in place and leave no partial import. Report only a
+sanitized reason. Never copy rejected values into business records,
+backups, public output or diagnostics.
+
+Match both sources to a single retained definition. DB-only stays
+unselected. Keep Plan-only material within its proven scope. Hold conflicts, duplicate
+bases, unresolved publication and uncertain effects for explicit resolution.
+Preserve whether a binding existed, but require [reapproval](task-operation-specification.md#conditional-procedure-approval)
+before executing any legacy steps under changed limits. Never infer consent
+from a successful past run. Preserve original evidence and completed,
+cancelled and reopened Task history.
+
+At cutover the [shared request](automatic-completion-redesign-plan.md#request)
+identifies the route and target. For [published commit reassessment](review-completion-specification.md#reviewing-a-published-commit)
+retain separate references to the original publication and the
+[answer disposition](review-completion-specification.md#disposition-of-pending-answers).
+Keep actual Receipt IDs where registered. For a verified manual publication
+before registration, preserve the confirmed absence and its basis with
+the original request's closure. A missing Receipt is never that proof.
+For automatic requests link the reserved attempt. Bind the new manifest
+and any Runner intent to the request at capture in the same transaction.
+Check the links against the original records on read, including after
+restore. A matching generation or object ID alone is insufficient.
+
+Keep [subject references](#integrated-subject-reference) snapshot-only.
+A `git_commit` still has NULL. Only a positively bound automatic request
+for this confirmed publication permits subjectless integrated preparation.
+Preserve the original capture and its subject proof. Existing records
+keep their original interpretation. Neither NULL nor missing operational
+files prove a route, permission or absence of execution.
+
+[Unit 07](automatic-completion-redesign-plan.md#migration) must demonstrate
+transaction rollback, repeated Setup, old-version rejection, backup and
+restore. Reconcile external configuration and effects before admitting
+work. Do not revive a former owner's grant, issue work on restore, broaden
+publication or require an inventory scan at ordinary Task entry.

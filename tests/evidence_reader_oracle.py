@@ -49,6 +49,8 @@ INDEX_MAX_ENTRIES = 100_000
 _RUNNER_POSIX_POLICY_DIGEST = (
     "sha256:37872a1957f5428b3b18014dbb447722731f91aec86e88c324354a72d7fbffa4"
 )
+_PROCEDURE_WINDOWS = "sha256:ec919b8d9b72ae40f61a72e9abec230e3ebfcb67cb97741881d71d951532d888"
+_PROCEDURE_POSIX = "sha256:2f3921567b8eb36ae1bc3a7e5e53d12b7b901c30725d0472bbe9370927534605"
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_OBJECT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -393,7 +395,7 @@ _VERIFICATION_BASIS_KEYS = (
     "runner_observation_id",
     "verification_receipt_id",
 )
-_RUNNER_OBSERVATION_KEYS = (
+_RUNNER_COMMON_KEYS = (
     "observation_id",
     "gate_eligibility_version",
     "route",
@@ -410,16 +412,17 @@ _RUNNER_OBSERVATION_KEYS = (
     "cpu_time_ms",
     "peak_job_memory_bytes",
     "total_process_count",
-    "plan_blob_object_id",
-    "plan_raw_digest",
-    "plan_id",
-    "plan_version",
-    "plan_semantic_digest",
     "runner_implementation_version",
     "runner_implementation_digest",
     "runner_policy_digest",
     "runtime_digest",
     "sanitized_result_digest",
+)
+_PLAN_OBSERVATION_KEYS = _RUNNER_COMMON_KEYS + (
+    "plan_blob_object_id", "plan_raw_digest", "plan_id", "plan_version", "plan_semantic_digest",
+)
+_PROCEDURE_OBSERVATION_KEYS = _RUNNER_COMMON_KEYS + (
+    "procedure_version", "procedure_digest", "binding_digest", "grant_revision",
 )
 _ARTIFACT_KEYS = (
     "artifact_manifest_id",
@@ -1264,7 +1267,7 @@ def _validate_source_basis(value: object, *, source_kind: str) -> dict[str, Any]
         _integer(basis["source_schema_version"]),
         _integer(basis["index_format_version"]),
     )
-    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (30, 3), (31, 3), (32, 3), (33, 3), (34, 3), (35, 3), (36, 3), (37, 3)}:
+    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (30, 3), (31, 3), (32, 3), (33, 3), (34, 3), (35, 3), (36, 3), (37, 3), (38, 3), (39, 3), (40, 3)}:
         _invalid()
     _project_id(basis["project_id"])
     _integer(basis["projection_generation"])
@@ -1292,7 +1295,7 @@ def _validate_index_envelope(value: object) -> dict[str, Any]:
         _integer(payload["source_schema_version"]),
         _integer(envelope["format_version"]),
     )
-    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (30, 3), (31, 3), (32, 3), (33, 3), (34, 3), (35, 3), (36, 3), (37, 3)}:
+    if version_pair not in {(19, 1), (20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (30, 3), (31, 3), (32, 3), (33, 3), (34, 3), (35, 3), (36, 3), (37, 3), (38, 3), (39, 3), (40, 3)}:
         _invalid()
     index_format_version = version_pair[1]
     _integer(payload["projection_generation"])
@@ -1616,7 +1619,25 @@ def _reference_source_projection(
 
 
 def _validate_runner_observation(value: object) -> dict[str, Any]:
-    runner = _mapping(value, _RUNNER_OBSERVATION_KEYS)
+    procedure = isinstance(value, Mapping) and "procedure_version" in value
+    runner = _mapping(value, _PROCEDURE_OBSERVATION_KEYS if procedure else _PLAN_OBSERVATION_KEYS)
+    policy = _digest(runner["runner_policy_digest"])
+    if procedure:
+        _digest(runner["procedure_digest"])
+        _digest(runner["binding_digest"])
+        if (_integer(runner["procedure_version"]) != 3
+                or policy not in (_PROCEDURE_WINDOWS, _PROCEDURE_POSIX)
+                or type(runner["grant_revision"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{32}", runner["grant_revision"])):
+            _invalid()
+    else:
+        _digest(runner["plan_raw_digest"])
+        _digest(runner["plan_semantic_digest"])
+        if (runner["plan_blob_object_id"] is not None
+                or _identifier(runner["plan_id"], _RUNNER_PLAN_IDENTIFIER) != runner["plan_id"]
+                or _integer(runner["plan_version"]) not in {1, 2}
+                or policy in (_PROCEDURE_WINDOWS, _PROCEDURE_POSIX)):
+            _invalid()
     total_steps = _integer(runner["total_step_count"], minimum=1)
     completed_steps = _integer(runner["completed_step_count"])
     started_at = _utc_second(runner["started_at"])
@@ -1629,14 +1650,9 @@ def _validate_runner_observation(value: object) -> dict[str, Any]:
     for field in optional_nonnegative:
         if runner[field] is not None:
             _integer(runner[field])
-    for field in (
-        "plan_raw_digest",
-        "plan_semantic_digest",
-        "runner_implementation_digest",
-        "runner_policy_digest",
-        "sanitized_result_digest",
-    ):
-        _digest(runner[field])
+    _digest(runner["runner_implementation_digest"])
+    _digest(runner["sanitized_result_digest"])
+    posix = policy in (_RUNNER_POSIX_POLICY_DIGEST, _PROCEDURE_POSIX)
     if (
         _identifier(runner["observation_id"], _RUNNER_OBSERVATION_ID)
         != runner["observation_id"]
@@ -1652,7 +1668,7 @@ def _validate_runner_observation(value: object) -> dict[str, Any]:
         or finished_at < started_at
         or _integer(runner["duration_ms"]) < 0
         or (
-            runner["runner_policy_digest"] == _RUNNER_POSIX_POLICY_DIGEST
+            posix
             and (
                 runner["cpu_time_ms"] is None
                 or runner["cpu_time_ms"] > 0x7FFFFFFFFFFFFFFF
@@ -1661,13 +1677,9 @@ def _validate_runner_observation(value: object) -> dict[str, Any]:
             )
         )
         or (
-            runner["runner_policy_digest"] != _RUNNER_POSIX_POLICY_DIGEST
+            not posix
             and any(runner[field] is None for field in optional_nonnegative)
         )
-        or runner["plan_blob_object_id"] is not None
-        or _identifier(runner["plan_id"], _RUNNER_PLAN_IDENTIFIER)
-        != runner["plan_id"]
-        or _integer(runner["plan_version"]) not in {1, 2}
         or runner["runner_implementation_version"]
         != "taskgov-verification-runner/1"
         or runner["runtime_digest"] is not None
@@ -2022,7 +2034,7 @@ def _validate_bundle_payload(
         _invalid()
     if (
         maximum_source_schema_version is not None
-        and maximum_source_schema_version not in {19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}
+        and maximum_source_schema_version not in {19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}
     ):
         _invalid()
     payload = _mapping(
@@ -2046,7 +2058,7 @@ def _validate_bundle_payload(
             and observed_version_pair not in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2)}
         )
         or (bundle_format_version == 3 and observed_version_pair != (29, 3))
-        or (bundle_format_version == 4 and observed_version_pair not in {(30, 4), (31, 4), (32, 4), (33, 4), (34, 4), (35, 4), (36, 4), (37, 4)})
+        or (bundle_format_version == 4 and observed_version_pair not in {(30, 4), (31, 4), (32, 4), (33, 4), (34, 4), (35, 4), (36, 4), (37, 4), (38,4),(39,4),(40,4)})
         or (
             maximum_source_schema_version is not None
             and observed_version_pair[0] > maximum_source_schema_version
@@ -2252,8 +2264,10 @@ def _validate_bundle_payload(
                 payload["runner_observation"]
             )
             runner_id = verification_basis["runner_observation_id"]
+            if "procedure_version" in runner and observed_version_pair != (40, 4):
+                _invalid()
             if (
-                observed_version_pair not in {(21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30, 4), (31, 4), (32, 4), (33, 4), (34, 4), (35, 4), (36, 4), (37, 4)}
+                observed_version_pair not in {(21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30, 4), (31, 4), (32, 4), (33, 4), (34, 4), (35, 4), (36, 4), (37, 4), (38,4),(39,4),(40,4)}
                 or verification_basis["verification_receipt_id"] is not None
                 or type(runner_id) is not str
                 or runner_id != runner["observation_id"]

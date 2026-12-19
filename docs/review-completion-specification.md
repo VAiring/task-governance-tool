@@ -37,7 +37,8 @@ collection may supply all reviewers in one effect guard, with fresh admission
 on the next guard; this does not replace original-file confirmation or native
 registration/completion checks.
 One synchronous selection/readback may observe the common preparation, native
-Task basis/history and Git target once for its complete bounded source group.
+Task basis/history, shared continuation transition and Git target once for
+its complete bounded source group.
 Each source still proves its independent issuance, policy and selection; each
 distinct Packet is checked after source reads, and the complete operational
 records are confirmed afterwards. Batched original readback brackets the byte
@@ -137,7 +138,7 @@ target/generation and review tier, so these are not repeated here. Gate retains
 `required_independent_passes`, `qualifying_independent_passes`, `fallback_kind`,
 and `satisfied`. Counts retains `receipts_current_generation`,
 `changes_requested_current_generation`, and `open_high`, `open_medium`, `open_low`.
-Schemas 30 through 37 additionally report `unable_current_generation`, counting effective
+From schema 30, counts additionally report `unable_current_generation`, counting effective
 unsuspended unable judgments for the exact current basis. The shared gate,
 manual completion and integrated finalizer return `review_unable` while this
 count is nonzero, even with two other PASS receipts. An unable result is valid
@@ -395,7 +396,7 @@ helper below performs caller-owned transport without changing this writer.
 
 ### Collected Review Answers
 
-An explicitly opted-in preparation on current schema 37 fixes protocol
+An explicitly opted-in preparation on current schema 40 fixes protocol
 `review-answer-v1` and attestation `assigned-independent-review-v1` in its
 immutable request basis. The reviewer returns exactly:
 
@@ -535,15 +536,18 @@ source or digest latches conflict without replacing the first original. Each
 publication compares to its own attempt's digest; a correction's initial digest
 compares only to ordinal zero. Unknown effects are inspected, never replayed.
 
-Newly issued collection bases use version two: dedicated-reviewer tracking
-until the first successfully observed, valid, completed answer. This is the
+Newly issued collection bases use version two. Parent-dispatched reviews
+track the dedicated reviewer until the first successfully observed, valid,
+completed answer. This is the
 first answer admitted by observation, not a claim to find the chronologically
 first answer in inaccessible history. A valid `changes_requested` or
 `unable_to_review` is also a result: freeze it and stop tracking; it does not
 satisfy the PASS gate. Format-invalid responses are not adopted. Retain only
 bounded sanitized failure/source facts while awaiting a later answer, without
 an automatic correction send. A frozen answer is never replaced by a newer
-turn. Further review requires an explicit new continuation; prior results and
+turn. A [worker-launched review](#worker-launched-initial-reviews) admits only
+its assigned first turn and returns a malformed answer to the parent as a
+bounded failure. Further review requires an explicit new continuation; prior results and
 Findings retain their history and existing reassessment rules.
 
 Failure classes remain distinct through hook, helper, CLI and parent report:
@@ -617,6 +621,10 @@ registration, commit or completion after known success.
 
 #### Collected Answer Host Boundary
 
+Initial assignment has two origins. A parent dispatch uses the public
+parent/child evidence below. An expressly authorized worker launch uses the
+[worker's own launch and first-turn evidence](#worker-launched-initial-reviews).
+
 Each newly generated collected-review request, initial or continuation, includes
 one connection-preparation instruction before its fixed material read. The
 reviewer uses its own tool context to call the configured project's existing
@@ -657,8 +665,10 @@ rejects the assignment. Later contact follows the saved answer and continuation
 rules. Both readers admit a completed legacy `collabAgentToolCall` wait from
 the same parent with an explicitly empty recipient list and no send effect
 only before the first start of any requested reviewer. Its ID and position
-count toward the observation boundary. Missing recipients, unknown effects
-and a legacy wait between or after requested starts leave assignment unconfirmed.
+count toward the observation boundary. The host may also report when the wait
+started or completed. Only the item's position establishes its dispatch order.
+Missing recipients, unknown effects and a legacy wait between or after
+requested starts leave assignment unconfirmed.
 Missing pages, ambiguous identity or an exhausted read budget leave the
 assignment unconfirmed. Explicit legacy history or an unsupported initial
 pagination method permits a bounded complete Desktop read. A whole parent
@@ -748,7 +758,7 @@ Reused-session continuation likewise cannot use fresh-child admission; without
 an independently admitted exact follow-up binding, collection is unavailable.
 No implementation or fixture PASS certifies real-host follow-up support.
 
-Version-two tracking preserves the initial dedicated-child assignment proof
+On the parent-dispatch route, version-two tracking preserves the initial dedicated-child assignment proof
 above, but does not require each subsequent response to be paired with an
 observed parent dispatch. It fixes the actual reviewer, complete current basis,
 and a turn boundary before selecting an answer. Initial assignment includes
@@ -783,6 +793,41 @@ Neither path requires a nonexistent initial collection store. A new previously
 undeclared legacy reviewer requires the explicit flag. Native collected
 preparations retain their strict initial-assignment checks; missing or corrupt
 native proof is not a legacy-migration fallback.
+
+For a worker-issued integrated preparation, the original launch journal can
+prove the assignment when the first turn ended without an initial answer
+binding. Explicit continuation accepts only selected reviewers whose original
+offer, preparation, Packet, slot, issued request, actual reviewer and first
+turn match the recorded launch. When the parent
+[recovered an unissued automatic preparation](runner-execution-specification.md#delegated-integrated-verification),
+this proof includes the recovery journal bound to the original failed offer,
+its attempt, parent turn and recovered preparation. A recorded worker binding
+mismatch for that slot prevents continuation issuance, arming and fresh
+collection. Eligibility can resume when the recovered initial original proves
+the same issuance, first turn and saved bytes under the
+[original result reconciliation rules](runner-execution-specification.md#delegated-integrated-verification).
+A new explicit continuation verifies current Worker progress before creating
+its missing operational journals. It checks again before fencing and retains
+that same attempt's qualification until the local preparation
+publishes the selected requests. Concurrent settlement cannot invalidate that
+qualification between the read and publication. An incomplete local preparation
+still requires current qualification before writing its missing stage, even
+when its saved Packet digest precludes returning requests again. Once the
+current native round, Packet, request and applicable collection and finalization
+records agree, the exact repeated selection returns its saved response without
+new requests or preparation writes. That read-only response does not require
+current Worker qualification.
+A later terminal observation alone leaves the mismatch unresolved. Before the
+follow-up send, arming observes and excludes that reviewer's latest terminal
+turn. The original slot, its outcome and sibling results retain their existing
+records.
+
+For a Worker-issued preparation, a new follow-up arm, publication or explicit
+adoption checks that same attempt's current progress after any host observation.
+The check holds through the short local effect and original-file confirmation.
+If a first-turn mismatch was recorded first, the operation saves no new arm or
+original and does not advance an unconfirmed publication. A busy or failed
+observation does not establish successful publication or permission to resend.
 
 Arming is idempotent for the same issued slot and never moves its boundary.
 It sends no reviewer message. An unknown arm or send outcome is inspected
@@ -926,6 +971,175 @@ usage-hook dependency. Setup selection, hook preparation, host trust/execution,
 collection, correction sending, Git and Task completion remain distinct
 permissions. Optional host model/Skill/method facts stay unknown; this contract
 does not claim runtime hooks enabled or an unverified host activated.
+
+#### Worker-Launched Initial Reviews
+
+For an authorized integrated snapshot, the owner may select
+`--launch-reviewers` on the [delegated verification offer](runner-execution-specification.md#delegated-integrated-verification).
+This requires authority to create the independent reviewer chats and send
+their issued initial requests, enabled project review waiting and effective
+answer collection. The optional `--reviewer-model` and `--reviewer-effort`
+apply to this offer's reviewers and require the launch option. Their values
+record requested settings. An offer without reviewer launch ends at the
+published preparation. Reviewer launch alone ends when the originals are
+ready. The owner selects `--auto-finalize` together with reviewer launch
+to entrust the existing integrated finish and its result notification to the
+worker. Each saved offer retains the authority granted at issuance.
+
+A qualifying Runner PASS and its exact current integrated preparation admit
+one independent reviewer for each issued request. Publication fixes the worker
+as the assignment source for every initial slot, including the interval before
+any reviewer starts. Parent dispatch admission rejects these slots. Binding
+and result registration require the actual reviewer and first turn recorded
+for that slot's launch intent in the selected attempt. Before launch the worker
+binds each slot to its request, Packet, preparation and execution/target
+basis. It records the actual chat and first turn supplied for that slot.
+The recorded intent and the returned IDs distinguish slots even when issued
+texts are identical or answers arrive in reverse order. A partial start,
+restart or lost response keeps the original assignments. An outstanding launch
+with an unknown effect goes back to the parent for inspection.
+While the original caller holds the reservation, a temporary failure in a
+pre-dispatch check can be retried. Issuing the request requires the same
+reservation and current authority. If a local lock delays this check, the
+worker confirms the chat is still empty before resuming it or sending its
+first request. A confirmed refusal before dispatch records the reason on
+that slot. Once the host request has been issued, a lost response
+consumes its reservation and requires reconciliation.
+If the host confirms an existing turn before sending the initial request,
+the slot retains `binding_mismatch` and its consumed send reservation.
+Each new host effect requires a current Runner result, Git target, integrated
+preparation and issued slot. A parent re-presenting the ready handoff during
+collection receives the current readiness judgment. A refusal of the
+preparation carries its original reason and recovery action.
+
+The worker checks the public history of each assigned chat for its sole first
+turn, the exact issued request and its complete final answer. Each accepted
+original retains the worker as its source under the
+[collected value contract](database-design.md#collected-answer-value-schemas).
+Valid `changes_requested` and `unable_to_review` answers retain their full
+payload and keep their ordinary gate effect. If all originals are available,
+`answers_ready` makes them available to the existing integrated finalizer.
+Registration, commit and Task completion remain separate operations.
+For an auto-finalizing offer, the worker submits the confirmed initial
+originals through its bound finalization intent. A repair request or
+inconclusive verdict is registered and returned to the parent with the
+actual gate result. On success, the same parent receives the registered
+reviews, the published local commit and the recorded Task outcome.
+If answer collection becomes unavailable after the originals are ready,
+the worker stops automatic finalization. While delivery is authorized, it
+reports the observed registration, commit and completion stages and the reason
+to the original parent once. A result already recorded before the change is
+still deliverable. During report preparation the worker retains the result
+of every Git ignore check for the Packet, the original files and the project
+state directory. If any location is confirmed unignored, it leaves the send
+right unused. If a check is unavailable, it retries the report under current
+authority.
+Once the originals are collected, re-presentation checks the same bound
+report before registration, during partial finalization and before delivery.
+The parent may end its turn when the worker can continue the original
+intent or deliver its actual blocker. A confirmed unignored location returns
+`handoff_ignore_required` and preserves the outstanding work and send right.
+An inconclusive read keeps the re-presenting parent active for reconciliation.
+Once the original paths are eligible again, the same offer resumes from its
+recorded stages. A damaged original remains reportable with its available siblings.
+Both finalization and slot-attention notices advise the original parent to
+identify the cause and expected condition, inspect other affected entry points
+and states within the Task, and verify the fix before rereview. Include this
+advice only for a current change request. Use the native effective judgment
+after registration. Before registration a delegated original must match its
+issued slot, reviewer, turn and saved bytes. Loss of the last such basis removes
+the advice from an otherwise deliverable slot notice. A compact notice can
+carry the advice even when its omitted facts cannot demonstrate registration.
+Reading existing results for delivery grants no collection or registration right.
+A confirmed database read conflict while checking the original inputs or
+the Task at a stage boundary leaves the same offer available for recovery.
+The worker rechecks the intent and authority before continuing an undispatched
+stage. If a read-only Git command cannot start or its response is temporarily
+unavailable, the same check protects the registered reviews and the saved
+candidate. Once the branch and candidate match, the worker can publish that
+candidate and complete the Task. A confirmed change of target stops publication.
+If a read conflicts while assembling the result after execution or
+building the notification, the worker reads the report again. It retains the
+operation's error and the recorded stages, including any outstanding dispatch.
+After the final idle-parent read, the worker rechecks delivery authority and
+the actual materials it will use. It confirms the bound initial preparation,
+current Task and round, Git ignore coverage for the issued files, and the
+physical and recorded evidence supporting the report. Any confirmed ignore
+loss observed while reading a Packet, original or sidecar refuses the whole
+notice, even when an individual fallback read later succeeds. Replacement of
+the Task target or round closes the old finalization offer's unused send right.
+An independently deliverable slot-attention notice may retain its existing
+slot facts and omit repair advice when the original target or repair basis
+has changed. It still requires delivery authority and applicable ignore
+coverage. After reading the materials and selecting either notice body, the
+worker confirms that delivery is still authorized before recording its send
+intent. A confirmed withdrawal leaves the intent unused. An unavailable
+authorization check defers delivery for fresh observation under current
+authority. Fixed failures before preparation follow the
+[Runner notice contract](runner-execution-specification.md#delegated-integrated-verification).
+While checking the local basis for a finalization notice or slot-attention
+advice, a temporary failure to read required state leaves the send right
+unused. The worker releases its dispatch lease and repeats the observation
+under current delivery authority.
+If saving the send intent encounters SQLite contention, the worker confirms
+that the write rolled back before releasing its lease and repeating the checks.
+The final report uses the Task outcome observed after the last parent read.
+The reservation binds the exact selected source body to the original parent,
+notification and pre-send turn. It records the exact initial Receipt IDs only
+if the actual body includes those IDs, the effective registered repair fact
+and the repair guidance within the parent read limit. Other current reservations
+record an explicit absence of this proof. Older reservations have no proof
+field. Correlation of a shortened event does not establish its unseen evidence.
+The worker rechecks shutdown and any applicable monotonic deadline immediately
+before calling the host. A committed reservation remains consumed if stopping
+at that check. After a host response, recovery records the bounded transport
+outcome or receipt without another send.
+Ownership release by the original, confirmed Task completion
+permits delivery of that result. A reconstructed report includes observed maintenance
+warnings and lists `prior_maintenance_warnings` in `unavailable` when
+earlier warnings cannot be recovered. The recorded stages retain their
+observed outcomes.
+If an earlier collection issue already required a parent notice, the
+parent continues through the existing finalization command after recovery.
+
+An invalid format leaves the slot unregistered and retains its bounded
+failure. The original parent decides whether to request a follow-up, including
+when answer correction is enabled. Once the worker has accounted for the
+issued slots, its single authorized same-parent attention notice lists each
+affected slot and reason in `review_issues`. That notice has
+`status=attention_required` and `reason=review_answer_attention`.
+If the worker cannot observe the parent's eligibility for the notice or
+confirm its receipt, it continues collecting running siblings from their
+assigned turns. The saved notification state governs any later dispatch.
+Only the live sender can match a variable finalization or slot-attention
+notice against the [structured receiving event](#structured-parent-notification-receipt).
+Losing its exact attempted body leaves receipt unconfirmed and never
+permits a resend. A previously saved receipt remains valid.
+After a temporary history-read failure or confirmed SQLite contention, the
+worker rechecks authority and the saved slot before reading the same turn
+again. On restart, the saved chat and first-turn assignment identifies the
+turn to recover, including before the first parent notice. A temporary lock
+while checking collection permission, the Task or the review target leaves
+that assignment and any saved original available for reconciliation.
+Retrying a write after contention requires a confirmed rollback.
+A rolled-back launch reservation can be acquired while the slot is still
+unused. Once the host returns a chat or turn ID, recovery of its record
+uses that ID and the original reservation. A lost write reply requires
+reconciling the saved result. If collection remains pending, the parent can
+present the original offer to resume it. The notice distinguishes `collection_pending`,
+an uncertain launch and a still-running turn. Recovery preserves the original
+send fence and any completed sibling answers. A temporary failure to read a
+notified slot preserves its last known running or collection-pending status.
+Once all originals are confirmed,
+the same offer returns `answers_ready` even when the earlier notice has no
+confirmed receipt. The reply retains its actual transport and acknowledgment.
+
+Each request for reviewer history requires current collection permission,
+including empty-history checks on a new or resumed chat and each page of an answer.
+When a complete, uniquely identified final answer exceeds the collection
+limit, the worker retains its source identifiers and capacity refusal only.
+Capacity, privacy, binding and uncertain save or registration outcomes retain
+their distinct collection classifications.
 
 #### Exact Collected Registration Inspection
 
@@ -1175,11 +1389,16 @@ Failure guidance distinguishes same-basis continuation from a changed-material
 fresh target, and never treats an unknown effect as permission to replace it.
 
 Manual continuation returns its generated submit command and retains authorized
-manual completion. Only the matching existing integrated intent returns finalize;
-continue creates neither an intent nor commit authority. All successful old
+manual completion. The matching existing integrated intent returns a read-only
+finalization command and the explicit Desktop resume command for that exact round. Continuation
+retains the saved intent and its commit authority. All successful old
 registration, candidate/publication and completion stages remain monotone.
 Unknown effects block replacement. The old worker must actually exit and known
 timer/send cleanup settle before publishing a new selected-reviewer occurrence.
+For a worker-issued preparation, a known qualification refusal creates no
+new continuation journal or request journal. First initialization for issuance
+is inside the same qualification boundary as the new fence. Previously
+observed uncertain effects still require reconciliation.
 An earlier target's closed request may remain the latest per-Task request.
 Explicit continuation validates that request and its native historical binding
 against its own saved basis, separately from the new current preparation basis.
@@ -1223,6 +1442,28 @@ before the atomic writer. The complete retained/new inventory must still fit
 one through eight original slots and the existing input byte bound. The writer
 rechecks expected heads and full basis, validates all originals, skips only
 exact already-registered immutable originals and publishes one batch.
+For a worker-issued preparation, every submitted original used for a new
+Receipt must have current proof of the actual reviewer's original dedication.
+This applies to selected, captured and late initial originals in both
+collected and legacy continuation registration. Legacy `save` records the
+original and its binding under its existing admission and creates no Receipt.
+A valid capture preserves the original and its binding. A known first-turn
+binding mismatch still requires exact proof of the saved first-turn answer under the worker
+contract before that reviewer can contribute a new Receipt. Inspection and
+acknowledgement retain the exact original, selection and registration checks.
+A complete matching current native inventory can be acknowledged even when
+later worker progress makes an actor ineligible for a new Receipt.
+For new registration, the same attempt's progress stays stable from
+qualification through the short native transaction. For both continuation
+formats, a refused new registration qualification leaves an unstarted
+integrated intent unstarted. Collected registration reserves that intent after
+source admission and Worker qualification, immediately before marking any
+source dispatched. A recorded reservation or a possibly dispatched writer
+still requires its existing recovery proof. When a separate authorized result
+registration already recorded the exact collected batch, an unstarted
+finalizer may acknowledge the complete matching native inventory and issued
+originals. That acknowledgement uses the existing parent and Task admission
+without requiring new reviewer activity, Worker eligibility or dispatch.
 Its write-free preparation may share one fully validated continuation history
 and exact-basis judgment graph across legacy and collected registration checks.
 The sharing is confined to the same connection, Task and transaction scope;
@@ -1419,6 +1660,24 @@ declarations, a different or uncertain role requires the existing full-Packet
 route, not an inferred declaration. Collected answers instead use the explicit
 unable/attestation rules above. Direct complete-Packet transport and legitimate fallback/Tier-0
 paths remain available with their existing rules and external approval boundary.
+
+For new staged Git snapshot requests, the reviewer can locate the saved Packet
+and the caller's optional snapshot index from the initial request itself. The
+request supplies the expected SHA-256 of the exact Packet bytes and the location
+of `../material.json` relative to the Packet directory. When the fixed reader
+or live Git is inaccessible, the reviewer may read these files within the
+existing permissions. The caller supplies the export before dispatch when
+relying on this route. Handoff preparation never copies repository content
+into the Packet, state store, or export.
+
+The reviewer must match the Packet digest, Task and complete target, authenticate
+the base commit and its tree, recompute the stage-0 fingerprint, and inspect the
+complete changed entries and diffs against the corresponding Git objects. The
+export must cover the governing sections and dependencies required for judgment.
+Unavailable live checks remain explicit limitations. Confirmed staleness,
+mismatched content or missing required proof prevents PASS. A saved verification
+summary retains its preparation-time meaning. Already issued requests retain
+their original bytes and collection bindings.
 
 The display adds `context_check=matched_at_read`, sanitized public `warnings`,
 `review_material`, and fixed `verification_guidance`. Its `verification_evidence`
@@ -1892,35 +2151,88 @@ The [approved integration plan](review-finalization-plan.md) defines this
 conditional execution boundary. The implementation and two independent review
 gates must pass before host activation; saving this contract is not activation.
 
-`review_handoff.py prepare-finalization` takes the same arguments and closed
-source actions as `prepare`, replacing that one ordinary preparation call when
-the caller is authorized to register results, make the fixed local commit and
-complete this Task. Commit authority follows the project's operating rules and
-existing user instructions. There is no approval flag, prose permission parser,
-second material argument or approval re-ask. Neither PASS, a Task's commit-required
-metadata nor enabled review waiting creates permission. Ordinary `prepare`,
-`save`, `submit` and manual completion retain their existing behavior. An
-unauthorized integrated operation is not invoked; the caller uses the manual
-route and reports the outstanding permission boundary.
+`review_handoff.py prepare-finalization ... target <task> --kind git_snapshot`
+is the standard automatic verification entry. The caller supplies one commit
+subject. Eligibility requires the exact configured Runner Plan and existing
+Git, independent-review, completion and host permissions. Review PASS and
+Task metadata grant no permission. Manual `prepare`, `save`, `submit` and
+explicit manual completion retain their existing behavior.
 
-Consumer guidance applies the normal priority before the first target/Receipt
-preparation. Authorized supported snapshot work uses `prepare-finalization` for
-both source actions. When reviews still need waiting and the selected service
-is enabled, available and authorized, the caller delegates through the existing
-[normal wait](#host-owned-review-waiting) and ends its turn on confirmed readiness.
-It does not omit the worker merely by preference. Waiting OFF/unavailable,
-already-ended reviews or an explicit user request for parent-managed waiting
-retain workerless continuation of the same integrated intent. No unnecessary
-wait reservation or additional status query is required for already-ended reviews.
-Explicit manual completion selection, unsupported targets/environments and required
-hooks/signing retain `prepare` and manual completion. Missing permission remains
-required on every route; only already-authorized steps may proceed. Manual Git
-completion and direct transport do not themselves disable permitted automatic
-waiting. The ready integrated
-handoff includes `finalization={status:prepared,task_id,target_generation}` and
-`finalization_command`, and omits `submit_command`; ordinary `prepare` retains
-its submit field and behavior. The finalizer owns registration for its intent,
-so separate parent submission is not a competing ordinary next action.
+On a new integrated target or delegated offer, the caller supplies one
+`--commit-message` describing the change in the target project's language.
+The subject must fit the 8,192-byte bound for its ASCII JSON string representation
+and the complete preparation records, and pass the existing checks for sensitive
+text. The Git message itself uses UTF-8. Horizontal
+tabs are allowed within a subject, while other control characters are rejected.
+A missing, whitespace-only or multiline subject is rejected before target,
+offer, Packet or Runner effects. The subject remains bound to that preparation
+and its Task and target generation through verification, reviews, continuation
+and recovery. Re-presentation cannot replace it. Both parent and worker use
+the supplied subject verbatim, followed by a blank line and one final
+`Task: <Task ID>` trailer derived from the bound Task. A preparation saved by
+an earlier version without a subject retains its original message on recovery.
+This includes an ordinary Git target already saved before migration to schema
+38 while waiting for a verification Receipt, before an offer or finalization
+intent existed. A new ordinary target created on schema 38 or later continues on its
+manual route. An integrated Receipt or recovery call for that target is
+refused before recording a Receipt or publishing a Packet, even if the caller
+supplies a subject at that point. If a restore replaces the checked manifest
+before the Receipt is written, the operation stops before saving a Receipt,
+even when the staged contents, owner and target generation still match.
+Integrated preparation checks its source manifest and verification evidence
+against the canonical database before publishing the Packet, saving the intent
+and selecting the ready preparation. Each check and its publication are
+serialized with [Setup's managed restore](setup-state-specification.md#setup-recovery-evidence-backup-and-viewer-maintenance).
+If Setup restores first, the restored database must satisfy the same checks.
+Contention stops the affected publication before it takes effect.
+Restoring an earlier database and recapturing identical staged contents under
+the same owner, generation and subject cannot transfer the earlier
+verification result to the new manifest.
+If verification evidence changes after the intent is saved, the preparation
+returns a failed handoff with no reviewer requests. A Packet file or intent
+already written is retained under the existing failed-write recovery rules.
+If a delegated Runner passed and the original Packet and unstarted
+finalization intent were saved before preparation publication failed, the
+original parent can use the authenticated integrated resume operation to issue
+the missing preparation. The operation checks the same project, ownership,
+target, Runner attempt, Packet and unstarted intent. If the original offer
+selected automatic completion, the same hook admits the recovered preparation
+to the existing review and completion worker. Once accepted, the parent can
+end the turn and receives the worker's result on the same chat. The worker
+uses the recovered ID and existing launch records to reconcile any known or
+uncertain dispatch. A slot can start only when its record permits first
+dispatch. Neither verification nor any previously issued review is repeated.
+An originally manual offer retains its parent-managed handoff and returns the
+same preparation while its slots are unused. Missing or changed evidence and
+earlier downstream effects follow their existing recovery or refusal paths.
+
+Rewriting the Git index, Runner Plan or current Setup and hook configuration
+with the same staging or the same file contents can retain the recovered
+preparation. An observed physical change requires a bounded revalidation.
+A different target, pending merge, changed Plan, withdrawal of permission or
+unavailable comparison prevents the affected readiness or publication.
+Once a subject-bearing target is captured, a change of execution or ownership
+on that same target prevents integrated Receipt admission and recovery, even
+when the parent thread is unchanged. An unused offer for different staged
+material permits a new ordinary preparation in a separate unused directory.
+The captured target retains its subject requirement through a core database
+backup and restore. Integrated recovery needs the original, verifiable subject.
+An inconsistent finalization intent stops further effects and preserves
+completed stages and any saved candidate for recovery.
+The operation adds no subject input to the MCP control, finalizer or manual
+completion command.
+
+Setup defaults to the single automatic route. The shell stores a pending
+offer. The trusted PostToolUse hook joins that offer to the public command
+record of the authenticated parent turn, then admits the existing worker.
+The parent makes no dedicated MCP call, offer-ID transfer, intermediate
+verification query or reviewer dispatch. Once accepted, the worker owns all
+stages and sends the result once to the original parent. A missing prerequisite
+gives its reason without an older automatic fallback. Explicit manual selection
+uses ordinary preparation and can retain authorized manual review waiting.
+Integrated ready material carries an observation command and omits
+`submit_command`. Earlier integrated preparation and delegation cannot resume
+or launch automatic effects.
 
 Integrated preparation requires a current owned `git_snapshot`, an exact
 Packet and one set of named original paths. It binds the actual parent,
@@ -1974,18 +2286,42 @@ again when consuming it. HEAD/branch equality, current index, ref/index locks,
 old-ID publication, current Task/Contract/owner/target, all-severity Findings,
 exact registered originals and native writer admission remain fresh.
 The value expires at execution exit, including failure. Recovery and standalone
-checks validate the saved candidate anew; manual calls do not inherit an active
-finalizer's value. There is no persistent cache, public bypass or evidence change.
+checks validate any candidate they use anew. Manual calls do not inherit an
+active finalizer's value. There is no persistent cache, public bypass or evidence
+change.
 
 Registration, commit publication, completion and notification have separate
 not-started, successful and uncertain outcomes. A failed later stage never undoes
-earlier success. A published commit is reused for completion recovery; an unknown
-effect is observed before any retry. Changed material/base/generation/owner is
-not permission to recapture or reuse older evidence. No raw command output,
+earlier success. Recovery compares the original checked-out branch ref with
+the reviewed base and the validated candidate. A candidate saved before Git's
+ref commit request can still be unpublished. If that request might have been
+sent, an exact published candidate can settle it. Seeing the old base again
+leaves the request unresolved. A confirmed publication still requires the
+original branch history, the exact single-parent Git snapshot and the native Task's
+Contract, target and execution ownership before completion can proceed.
+For a recorded successful publication with an open Task, the original branch
+may still point to that revision or to a descendant containing it. Recovery
+uses that same validated revision for native completion and freshly checks
+its membership before dispatch. Existence only on another branch does not
+qualify. Confirmed absence is reported as `commit_observation=not_published`,
+separately from the retained successful commit stage; an unavailable or changing
+ref/history observation remains unavailable. Neither case completes the Task,
+re-registers reviews, creates another candidate, republishes, or rewrites a ref.
+An uncertain publication retains its stricter existing reconciliation; ancestry
+alone does not settle a dispatched but unconfirmed ref write. Already completed
+Tasks are never rolled back by these observations.
+Final pre-dispatch observations finish before the completion dispatch is
+recorded. If these observations fail, an eligible recovery can still perform
+the unstarted native completion. An unresolved native completion dispatch
+stays pending in both worker execution and explicit resume. Exact native
+completion evidence permits recovery of its result without a second dispatch.
+Changed material/base/generation/owner gives no authority to recapture or
+reuse older evidence. No raw command output,
 environment, exception, original body or notification body is added to durable
 operational state. Only structural bindings, references, digests, IDs, bounded
 exact reviewer/turn/status observations, closed blocking codes and phases
-are retained under the canonical resolver's operational subtree.
+are retained under the canonical resolver's operational subtree, together with
+the explicitly supplied commit subject for new integrated preparations.
 Observed failed/interrupted, unavailable or changed reviewer turns remain blockers
 on that intent across lost notifications, `--check` and explicit retries. Missing
 later host information is not a successful reviewer observation. For unchanged
@@ -2002,26 +2338,210 @@ readiness and immediate retention; no separate reviewer-set read precedes it.
 Every subsequent effect boundary still obtains fresh observations, including
 after deferral. This shares neither observations across boundaries nor a batch
 saved only after all children have been read.
+On explicit resume, reserve each required reviewer observation durably before
+the host read. An interrupted read or a failure to retain its outcome leaves
+an unresolved blocker, even after registration succeeded. A later call cannot
+use an older completed observation to clear it. Recording another observation
+and obtaining a successor judgment for that observation cannot settle the
+outstanding read. After the last reviewer read,
+confirm the service is open and recheck runtime, policy and the original
+active parent command before admitting the effect. Revalidate runtime and
+policy after the parent read, even when no new reviewer is selected.
+Before resumed registration, Git publication and completion, reconfirm
+service availability and the enabling policy after the last material checks.
+Renew canonical binding and effective state exclusion before operational
+writes, including reservations and settlements on opposite sides of host I/O.
+Refusal leaves outstanding reservations unresolved. A service that closes
+during claim publication must not launch the recovery worker.
+Check current permission before reserving each reviewer observation and
+again before requesting that reviewer's history. If permission is withdrawn
+after reservation but before the request, release only that fresh reservation
+without recording a reviewer failure. Confirmed database contention during
+project, source or authority admission stops the operation with `database_busy`.
+Before registration succeeds the journal must contain no newly issued Receipt
+IDs. A pending dispatch binds the ordered originals, their continuation
+locations and the exact retained Receipt IDs, including an empty inventory.
+Reject disagreement before writing or acknowledging an existing batch.
 Preparation's fresh child reads belong to the same admission and retain the
 captured pairs even if later startup fails. A closed ordinary manual wait without
 an integrated intent does not pin reviewer turns for a new explicit association.
 An unavailable initial read retains the blocking reason without inventing a
-turn; later observations cannot clear it. A scheduled `reviews_ended` return
+turn. A successor judgment for another reviewer cannot clear that failure,
+regardless of which read failed first. A scheduled `reviews_ended` return
 therefore cannot bypass an already observed failure through retained `finalize`.
 
 The retained `finalization_command` invokes `finalize --repo <project>
---task-id <task> --target-generation <generation>` without selecting new material.
-After all reviewers end, it is the ordinary explicit continuation when waiting
-was unnecessary or no worker was used under the exceptions above, or a scheduled
-wait returned review end without a finalization report,
-as well as the recovery entry. Missing notification is not evidence of no effect.
-`--check` returns the complete bound report without registration, Git or completion
-writes. Explicit recovery first observes immutable receipt bindings, the saved
-candidate and actual Task completion. A still-unpublished candidate may be
-published only after observing the original base and exact index and rechecking
-all gates, using the same old-ID comparison; never create a replacement candidate.
-An unknown or changed observation blocks that stage. A lost completion response
-is reconciled through the exact completion revision and released original owner.
+--task-id <task> --target-generation <generation>`. With or without `--check`,
+it observes only the original bound report, without registration, publication,
+completion or host send. Explicit `prepare-finalization ... resume <task>
+--target-generation <generation>` uses the same Desktop entry and verified
+original parent. A continued round requires its generated `--continuation-id`.
+The shell and the effect lease both validate the original round, and replacement
+with a newer round invalidates the earlier command and any pending selector.
+The report uses the same round and verifies it again before returning results.
+It reuses all successful stages, including an exact saved
+registration confirmed against the native inventory after a lost response. A
+saved initial batch or explicitly prepared continuation whose registration has
+never started can register its complete originals after the hook confirms the
+bound reviewer turns and current permission. A collected original identifies
+its authenticated turn. A save-based original needs an existing exact completed
+turn observation from its issuing round. A continuation can use that
+round's evidence for a retained original only if the binding is exact
+and the observations agree. Before registering on explicit resume, a fresh host read
+must confirm the exact reviewer and latest bound turn as completed with
+an idle or unloaded (`notLoaded`) thread. An active or error-state thread,
+a changed turn, or an unavailable observation cannot qualify. This does not
+change the parent command check. This covers every new Receipt in the batch,
+including captured or late initial originals in a continuation. Already
+registered heads retained by ID require no new reviewer activity.
+New legacy registration reserves the outer intent only after
+its current qualification is established. A dispatched outer reservation can enter that path if complete
+source proof establishes that registration was never issued. For a complete
+integrated batch of collected answers already marked `dispatched` or `unknown`,
+the authenticated resume may request the same settled-effect recovery as the
+retained worker. It checks the original completed turns and current authority
+before the writer repeats admission and proves absence under all source leases
+and the core writer lock. Neither a busy error nor an empty inspection alone
+authorizes a write. An unresolved dispatch stays pending. A dispatched legacy
+registration requires its exact native inventory for confirmation. An unpublished candidate
+with no Git commit request can advance after observing the original base and
+index and rechecking gates with the same old-ID comparison.
+
+An explicit resume returns a `resume_id` derived from the original parent
+and command call. For an interrupted automatic registration with a retained
+delegation, `dispatching` intent and bound originals, the authenticated hook
+hands execution to a service-owned worker after checking the current command,
+policy, runtime and round. Ordinary delegation requires automatic finalization
+progress matching the issued preparation and initial intent. A manual offer,
+unconfirmed delegation or a parent takeover after review-answer attention
+does not select the worker. Later settlement of all answers preserves that
+takeover. The ordinary finalizer still checks its own admission requirements.
+Confirmed nonblocking read contention on the delegation or issued preparation
+returns `observation_busy` with `parent_may_end=false`. It starts neither the
+ordinary finalizer nor a worker. A subsequent authority read under the
+finalization lease reports confirmed SQLite contention as `database_busy`
+and likewise stops intake. After intake, confirmed native SQLite read
+contention during explicit finalization, including reads of preparation
+and continuation records, retains `database_busy` through source admission,
+including the second inventory check for an earlier dispatch. This also
+applies when rechecking a worker's original assignment before and at writer
+admission or reconciling prior originals and legacy registration history.
+Ordinary historical inspection keeps its existing unavailable projection.
+After a busy batch read, individual reads may recover originals for the
+report. They cannot clear the stop or permit subsequent effects. If the
+synchronous report itself cannot be read due to database contention, the
+hook returns `database_busy` with `parent_may_end=false`.
+`resume_accepted` confirms launch only.
+`parent_may_end` remains false. Keep the original turn active for the fresh
+command and child checks. This path never launches verification or reviewers
+and never sends another notification. A busy service, an uncertain claim or
+an uncertain start gives no permission to replay the operation. A new explicit
+call must still qualify against the retained intent. Both claim and result
+must be confirmed absent for that ID before a new claim. Preserve any
+surviving record even when its sibling is missing. Service restart never
+launches a saved claim. A recovered automatic preparation with an interrupted
+registration follows this same registration path after validating its recovered
+progress. If that recovery registered the batch and stopped before completion,
+the next authenticated resume uses the same worker to confirm the saved
+registration and reconcile the remaining Git and completion stages.
+The prior notification fence and its result stay intact.
+For a definite refusal (`resume_busy`, `service_closed` or confirmed
+`database_busy` during claim admission), no worker was
+launched by this call. Inspect the existing work or the ordinary read-only
+report after it settles. Uncertain claims or starts may have no terminal
+observation and do not establish absence of effects.
+
+The existing read-only `finalize` command accepts `--resume-id` with that
+64-character lowercase hexadecimal digest. A validated `resume_observation`
+for the exact parent, Task, generation, round and call returns `outcome=returned`
+with a processing stage, closed reason (null on success) and elapsed milliseconds
+alongside current evidence. A successful return has stage `result` and a null
+reason. A stopped worker has another stage and a recognized worker reason.
+Confirmed contention remains the public stop reason after the contention
+clears, even when an earlier original failure determines the diagnostic.
+Contradictory pairs and intake-only reasons are malformed observations.
+Reconstructed reports with or without this
+selector and synchronous resume reports identify unavailable prior
+maintenance warnings. Terminal storage
+requires a fresh matching project binding and effective Git exclusion.
+If either check fails or execution observed exclusion loss, preserve the
+business outcome and leave the observation unavailable.
+A missing, interrupted, malformed or mismatched
+observation, including unavailable project admission or an unreadable journal
+for a valid selector, returns `ok=false`, `status=unavailable`, `resume_observation`
+with the supplied ID and `outcome=unknown`, and `next_action`. This response
+omits the business report to keep the observation from competing for the
+worker's finalization lease. Missing output cannot distinguish an active worker
+from an interrupted one. After a confirmed interruption the ordinary read-only
+command without the selector remains available. Stage decisions always use the fresh
+native report. An observation cannot prove registration, authorize a retry,
+change a gate or grant completion. Other finalization routes retain their
+existing behavior.
+
+Before the automated ref commit request, an ordinary Git publication on the
+original branch can supply the revision. The actual commit must have exactly
+the reviewed parent and snapshot. It can have a different ID from a saved
+candidate, even when that unused candidate is no longer available. Publication
+observation checks the actual branch ref first. Candidate material and message
+remain required whenever the operation relies on the candidate. While the
+original branch remains at the base and no ref request is pending, the report
+uses the same candidate validation as recovery. It retains the unpublished ref
+observation when a saved candidate is missing or inconsistent, and gives the
+blocking reason for that candidate.
+When the Task remains open, the existing finalization authorization and all its
+gates apply to the completion tail. When the native completion writer already
+finished, recovery checks that its recorded Git revision matches the observed
+publication and that the original execution released ownership. It can then
+reconcile the saved stages without repeating the native writer. A manual
+completion uses its ordinary review, verification and evidence requirements.
+Manual verification evidence remains eligible under those requirements.
+For an issued delegated Runner preparation, ordinary worker finalization and
+explicit resume use that exact observed revision for the existing native
+completion check and writer. Runner verification retains its original attempt,
+Plan, policy, implementation and material requirements. A same-offer replay
+observes the same Git publication without issuing effects. Before publication,
+the original staged basis remains required for new registration and Git
+publication. New legacy and collected registrations require the original
+branch to remain checked out at its base through writer admission, even when
+another checkout has identical staged content. This applies to version-one
+collected originals too. Redirection through an intermediate symbolic ref
+invalidates the observation. Through registration admission, each supplied
+original, its issuing Packet and any required legacy sidecar must remain
+physically present, unchanged from submission assembly and positively
+excluded by Git. Unavailable or changed staged material prevents new
+registration at the writer, while
+exact native confirmation remains available. An ordinary publication alone
+cannot admit a new registration.
+Recovery can recognize a manually registered initial or continued batch whose
+integrated registration stage is unsettled. It checks the original ref before
+reconciling the registration. An open Task can still be at its original base.
+An exact batch observed after publication can reconcile a registration whose
+outer acknowledgement was lost. The worker and explicit resume use the same
+readback requirements before continuing completion.
+It first compares the required physical originals and their saved source
+bindings with the exact native registration for that preparation and round.
+Each original remains bound to its issuing Packet's saved location and byte
+digest and to its own issued result path. This physical check applies to both
+collected and legacy continuations, including originals issued in earlier rounds.
+Collected and mixed batches require the complete ordered native dispatch;
+save-based batches require the issued originals, their exact sidecars and
+native Receipt attribution for the complete round, including retained sources.
+Recovery reads the originals and receipt IDs in the confirmed round's order.
+An original newly registered in that round remains part of its inventory even
+after becoming an effective head. An earlier retained judgment keeps its
+separate Receipt reference. A save-based original requiring explicit approval
+is available only if its exact native Receipt proves that approval for the
+same reviewer, original digest and binding. Later original checks and reports
+repeat this comparison against the saved Receipt ID.
+Turn observation for new registration applies only when admitting that
+writer. An open Task requires the current execution, ownership and native
+registration basis. Its existing completion gates still apply and recovery
+invokes only the completion tail. A completed Task requires the original
+execution's proven ownership release and completion revision for the same read.
+Unconfirmed native registration or ref publication grants no authority to
+repeat either write. The read leaves active registration admission unchanged.
+Exceptional recovery projects the report in the original invocation and sends
+no new host message.
 
 A successful registration journal is not evidence that its Receipts survived a
 core restoration. Before candidate creation, each publication preflight and
@@ -2047,7 +2567,16 @@ ordinary show/context and registration context omit it under the Task read
 contract. Native writer checks, completion gates and report content are unchanged.
 
 Reports distinguish journal intent from observed registration IDs, Git publication
-and Task status. They include every registered Finding, including resolved low
+and Task status. Git observation can establish candidate-only, publication or an
+unavailable outcome even if the index has changed since the original review.
+The observed published ID can differ from the separately reported candidate.
+A matched Task can report a verified manual publication while the registration
+phase remains unstarted or unresolved. An unavailable or conflicting Git ref
+produces an attention report for Git reconciliation. A verified published
+revision remains visible if the matched native completion needs reconciliation,
+including when a core restore leaves the Task open after recorded completion.
+The report directs recovery to the native completion and preserves both stages.
+Reports include every registered Finding, including resolved low
 Findings, and all available original verdicts/summaries. `completion_gate`, when
 present, carries `observation=before_completion`: its retained status/decision
 describes the pre-completion check, not the current Task. Its old
@@ -2183,8 +2712,9 @@ They are recovery/compatibility controls, not the normal wait procedure.
 Their discovery descriptions identify that role and point to the corresponding
 normal wait, diagnosis or stop control; normal receipt is automatic. All nine
 wait controls remain discoverable with unchanged inputs and execution semantics.
-The separate [answer-collection control](#collected-answer-host-boundary) adds
-no wait operation or replacement notification path.
+The same service separately accepts [answer collection](#collected-answer-host-boundary)
+and [delegated verification](runner-execution-specification.md#delegated-integrated-verification).
+Neither operation reserves a review wait.
 Normal guidance selects the exact `review_wait_wait` tool in the connected MCP
 namespace and reuses an available complete definition; broad catalogue display
 or rediscovery is not a prerequisite. Host-qualified names follow the actual
@@ -2198,7 +2728,10 @@ Reviewer references are canonical UUIDs or exact returned `/root/...` handles.
 Ordinary reviewer state checks use dedicated fresh public `read_thread` lookups
 with the minimum current-state arguments, no cursor and no history traversal. Validate every requested
 chat ID, latest turn ID/state and chat state; missing, conflicting or mismatched
-observations fail closed. A completed earlier turn while the chat is active is
+observations fail closed. For both reads and waits, a non-null turn error
+contradicts `completed` or `inProgress`. Reject it before projecting status.
+An explicit resume retains the unresolved reviewer observation without the
+error body. A completed earlier turn while the chat is active is
 not an ended reviewer or an idle parent. Failed/interrupted turns may be ended
 but never prove review PASS. Preparation, pre-effect and finalization guards
 remain; ordinary observation follows the bounded cycle below. The existing parent status read retains its bounded
@@ -2377,6 +2910,16 @@ confirmed deletion may precede one fresh-guarded send within the original outer
 deadline. Failure suppression retains its existing known-ACTIVE cleanup; it
 does not replay pending/unknown effects or change normal due-time observation.
 Neither preparing a manual handoff nor merely enabling waiting grants this intent.
+When the integrated result reports one or more current-generation requests
+for changes, the original parent's notification includes
+「指摘箇所を修正する際は、今回のTaskの範囲で、同じ原因の不具合がほかの処理経路にもないか確認してください。」 once.
+This includes an available, bound independent original requesting changes
+before batch registration, even when another original is missing. A legacy
+original whose reviewer key, kind or verdict contains surrounding whitespace
+uses the same comparison as registration. Registered
+reviews use their current effective judgments. Earlier-generation or
+superseded requests, inability to review, and communication or collection
+failures alone do not trigger the sentence.
 The complete available result is sent in one notification. A history-read cap
 is not a send limit and never authorizes omitting work, verification, verdicts,
 Findings or other required fields. Source data unavailable for a result remains
@@ -2386,6 +2929,22 @@ fields and retained read-only recovery; it is not successful full delivery.
 The current local relay's encoded-frame bound is such a constraint, distinct
 from any host send limit. No assumed host limit, split send or routine parent
 retrieval is introduced.
+
+Delegated-result re-presentation over MCP stdio also admits the complete
+JSON-RPC response frame against its existing 262,144-byte bound, including
+UTF-8, escaping, request identity and newline. A valid result that exceeds
+that bound returns an explicitly incomplete response naming
+`mcp_response_frame_limit`, the omitted fields, and the retained
+`finalization_command --check` for read-only full-result recovery. It preserves
+the observed Task identity, target, registration/publication/completion stages,
+Receipt IDs and Task status; incomplete presentation is not full delivery or
+permission to end the parent turn. It never repeats a business effect. The
+same connection remains available for subsequent calls such as ping. Normal
+responses retain their full body; invalid text is not a size-only fallback.
+If even the incomplete response cannot fit, a bounded protocol error replaces
+that response without ending the connection.
+
+<a id="structured-parent-notification-receipt"></a>
 
 Host acceptance, notification correlation and full-body observation remain
 separate. `delivery.source_body` describes complete or incomplete composition
@@ -2599,6 +3158,11 @@ routing therefore distinguishes the reviewer from its original parent:
 | Original parent current state | Dedicated bounded `read_thread` lookup; validated original parent, latest turn and both states, without using turn-item bodies for the state decision |
 | Reviewer handle identity | Dedicated structured dispatch/interact lookup under the existing nearest-dispatch and conflict checks; a known UUID skips this lookup |
 | Notification receipt | Dedicated structured event lookup under the existing notification identity, pre-send fence and correlation rules |
+
+When a parent's dispatch history spans item pages, handle resolution checks all
+pages of the same turn for conflicting assignments before using a match or
+consulting an older turn. Partial history, an unconfirmed current assignment or
+an exhausted read budget leaves identity unconfirmed and prevents wait creation.
 
 The two state routes use their own admitted target ID while preserving the
 genuine calling parent/turn metadata. The host may cancel `wait_threads`, even
@@ -3252,7 +3816,7 @@ repeating timer changes, Task completion or review registration.
 
 ### Reviewer Session Binding
 
-This section applies from schema 25 (retained by current schema 37) under the
+This section applies from schema 25 (retained by current schema 40) under the
 [approved participation design](session-usage-plan.md#reviewer-participation-without-new-manual-steps)
 and preserves the version-1 reviewer's judgment template. Schema migration
 remains setup-only; numerical collection and lifecycle integration are separate.
@@ -3566,9 +4130,12 @@ Target-path Git observation uses at most 10 subprocesses. A live Runner target
 also uses the existing Runner selector's separately bounded physical-basis
 checks to establish current verification context; it never launches verification.
 
-Four common focus rows are Contract compliance; state/completion integrity;
-privacy/target safety; and verification/regression. The fifth mechanically
-states the exact snapshot, commit, supplied diff-fingerprint material, or
+Five common focus rows cover Contract compliance, state/completion integrity,
+privacy/target safety, verification/regression, and performance. For performance,
+trace the changed operation as input or history grows. Look for repeated reads,
+validation and full scans. Use available evidence to distinguish observed cost
+from projected growth. This focus adds no mandatory benchmark or completion gate.
+The final target-specific row states the exact snapshot, commit, supplied diff-fingerprint material, or
 supplied external material boundary. Required output requests completion of the
 template according to its supplied result instructions. Those instructions
 retain one reviewer's version-1 result, unchanged identity and all reporting
@@ -4302,3 +4869,205 @@ Any rejected call writes no Receipt or Reference and invokes no maintenance.
 Successful replay is rejected by the existing one-Receipt-per-generation rule;
 a failed, timeout or partial run needs a fresh target before another run. This
 mode adds no command leaf, setup, schema, normal-loop call or completion branch.
+
+## Conditional Verification Decision
+
+In the [redesign candidate](automatic-completion-redesign-plan.md#runner-redesign),
+target setting, preparation, readiness, publication and both completion
+entries consume the same [verification selection](runner-execution-specification.md#selecting-a-new-verification).
+Validate the required current graph even when all its rows are absent.
+For a Runner attempt check the exact target generation, material, criterion,
+selected procedure, policy, implementation and terminal result against the
+[Runner evidence contract](evidence-specification.md#conditional-runner-provenance).
+Do not resolve Python again for this comparison. A later interpreter change
+alone cannot invalidate a PASS or create a no-launch exception. A change
+to another Task's procedure cannot change that decision. Revalidate current
+permission for each action.
+
+For an open request, a change **only** to the project permission or Task
+selection after the result was recorded leaves the manual evidence decision
+intact. This includes OFF followed by ON and detach followed by reselection
+of the same approved procedure. Compare the original target, current
+approval, Contract and criterion, implementation, policy and complete
+result. A proved no-launch exception still needs the qualifying Receipt.
+The change grants no new execution right and cannot revive the old
+automatic request. After [withdrawal and closure](automatic-completion-redesign-plan.md#closure)
+no previous pass qualifies, even in the same generation.
+
+For manual completion retain the full exact Receipt, explicit waiver and
+qualifying Runner arms, and only the existing proved no-launch exception
+for runtime unavailability or process setup failure. Preserve explicit
+attestation. For the automatic path distinguish two decisions.
+
+- **Initial dispatch.** A current complete Runner PASS and the matching
+  authorized preparation for a [snapshot](#worker-launched-initial-reviews)
+  or [published commit](#reviewing-a-published-commit)
+  allow the single assigned group to start with zero current reviews.
+  Preserve all request, permission and conflict checks. A replay does
+  not start another group.
+- **Git publication and completion.** Recheck that PASS and require the
+  applicable independent passes from registered judgments and all other
+  completion gates at each boundary. Dispatch or receipt of an answer
+  alone satisfies none of these review requirements.
+
+Partial execution, limit exhaustion, a missing terminal or uncertain
+cleanup cannot qualify as a Runner PASS. Neither
+a manual Receipt nor changing the project choice, detaching or handing off
+the request can override an existing failed or incomplete run. Keep its
+evidence bound to that run. Apply the [restart conditions](runner-execution-specification.md#restarting-verification)
+independently of its verdict. A fresh run must supply its own evidence.
+
+### Disposition of pending answers
+
+At cutover the registration owner reports the outcome to
+[closure](automatic-completion-redesign-plan.md#closure) for manual,
+file and automated submissions, including supplements. Determine the
+outcome for each authorized submission under the existing exclusion.
+Treat an indivisible batch as one submission. Keep earlier individual
+registrations separate. Apply these rules in actual commit order.
+
+| Registration | Required evidence and action |
+|---|---|
+| Confirmed | Match the exact submission and its complete native registration under the original assignment and authority. Keep the Receipt IDs even after a lost acknowledgement, change of owner or publication. Never resubmit. |
+| Confirmed absent | Establish that no writer can still commit the operation and that it was never issued or was reconciled with no effect. Check the original sources and native inventory for the applicable route. Register an eligible submission intact. Otherwise apply the termination rule below. |
+| Unresolved | Hold conflicting work on an outstanding write, partial batch match, contradictory evidence or missing proof, including after restore. Reconcile with the original operation. Neither registration nor termination may proceed on that uncertainty. |
+
+Zero visible Receipts, an unstarted journal stage, a refusal or Git
+publication alone cannot prove absence. For a complete set of valid
+answers allow the same user-approved termination as for irrecoverable
+partial answers only when registration is confirmed absent for the pending
+submission and its governing rules permanently preclude registering those
+originals. Identify the failed requirement:
+
+- The captured target was invalidated by a procedure, criterion or
+  Contract change, or the submission requires a superseded execution or
+  [ownership generation](task-operation-specification.md#session-ownership-and-recovery).
+  Reacquiring the same Task as the same parent cannot revive that authority.
+  Check the actual route. A change of owner alone cannot retire a still
+  eligible submission or transfer the original assignment.
+- A verified [manual publication](#integrated-review-finalization) of the
+  reviewed snapshot preceded registration and the original writer requires
+  the unpublished base. A changed checkout alone is insufficient.
+- The indivisible batch exceeds its combined Finding or serialized byte
+  limit. Check the fixed originals with the required framing for
+  [structured results](#structured-review-results) or
+  [collected answers](#collected-review-answers). Never trim findings or
+  replace valid answers to fit.
+
+Optional padding, a transient failure or a clipped input cannot establish
+permanent ineligibility. Never split a batch, rebind answers or use a
+different entry to bypass the original requirements. At closure the
+currently authorized owner rechecks the disposition and any required user
+approval under the same exclusion. Retain every admitted original by
+reference and all findings with their sources, including earlier
+individual registrations. Clear the pending obligation only with the
+recorded disposition. No synthetic Receipts or
+Finding IDs, new storage of rejected content or eligibility from unregistered
+answers. Retain the [completion restrictions](automatic-completion-redesign-plan.md#closure)
+through edits, handoff and restore.
+
+### Reviewing unchanged work
+
+At cutover apply one [restart rule](runner-execution-specification.md#restarting-verification)
+before and after Git publication. After seeing answers, each new group
+for the same work requires explicit user approval, even after an approved
+termination without registration. Changing only the base, revising the
+Contract or intervening attempts without answers cannot clear that
+requirement. A supplement stays with its original group. This adds no
+approval or selector to ordinary first verification or a retry before
+any answers.
+
+1. Confirm [closure](automatic-completion-redesign-plan.md#closure) of
+   the preceding request by ID. Check actual registrations and dispositions
+   against their original assignments and authority. Distinguish confirmed
+   zero registrations from missing evidence or unsettled effects. Any
+   missing proof of expected registration or unsettled effect blocks
+   the conflicting request.
+2. When any slot has been registered for this work, retain the generation
+   check through later withdrawals and failed verifications. The automatic
+   `--rereview-of-generation` selector names the **last actual capture**,
+   even if it has zero registrations. Check the earlier registration
+   separately. Manual entry checks the same predecessor through its bound
+   request. If no slot has ever been registered for this work, check
+   the approved termination of any retained answers without requiring a
+   generation argument.
+3. A [change of authority](task-operation-specification.md#conditional-procedure-approval)
+   may advance the counter repeatedly without capturing a target. These
+   empty numbers cannot be selected and create no requests to close.
+   A rolled-back capture consumes no number. Replace the current adjacency
+   and same-Contract requirements with the last capture check and fresh
+   authorization under current conditions. Allocate the current counter
+   plus one. Preserve earlier findings and require new verification and
+   independent judgments. Old permissions and passes do not transfer.
+
+Choose the capture from the work being reviewed and the established
+publication history. Reconcile uncertain effects first. If this Task
+already published the work, apply the [published commit rule](#reviewing-a-published-commit)
+on either route. Otherwise, with completion unstarted and no outstanding
+publication, retain the original kind and its [completion binding](#git-snapshot-and-target-binding)
+on both completion entries.
+
+| Target | Fresh capture of unchanged work | Required completion evidence |
+|---|---|---|
+| `git_snapshot` | Compare the [staged material](runner-execution-specification.md#delegated-integrated-verification) and capture against the current base. | Matching single-parent commit under the existing Git checks. Only the authorized integrated snapshot path creates a commit. |
+| Direct `git_commit` | Resolve the identical canonical commit read-only. | That exact commit. A prior Task publication is unnecessary. |
+| `external_revision` | Capture the exact external value. | Identical external revision, reason and explicit `--external-revision-approved`. |
+| `diff_fingerprint` | Capture the identical fingerprint. | Explicit `commit_not_required` only when no managed material changed. |
+
+The last three are independent manual targets. Never substitute staged
+files, require a commit subject, publish a commit or grant automatic
+preparation for them. A manual Runner PASS alone does not change the route.
+Retain all other eligibility, evidence and approval requirements.
+
+### Reviewing a published commit
+
+At cutover distinguish continuation from a [new review after withdrawal](automatic-completion-redesign-plan.md#published-review).
+For an uninterrupted request or a permitted resume without withdrawal,
+retain the [existing publication check](#integrated-review-finalization).
+Only a confirmed qualifying registration permits the original completion
+tail. Withdrawal or approved termination ends that authority.
+Reconcile any outstanding operation first. An unknown publication or
+completion blocks conflicting work. If completion is confirmed, report
+it and use the normal reopen rules for later work.
+
+After closure with confirmed publication and no Task completion,
+apply the [shared checks](#reviewing-unchanged-work) at every restart.
+Verify the publication for this Task independently of the
+[registration outcome](#disposition-of-pending-answers). A verified
+manual publication can precede all registrations. If none occurred,
+verify confirmed absence and closure, including preservation and approved
+termination of any permanently unregistrable answers. No Receipt is due
+for an unissued submission. Always verify any actual or expected
+registrations, including those after publication. Missing publication or
+registration evidence cannot establish a manual publication with zero
+registrations.
+
+Obtain the exact commit from that publication. Reuse the original branch,
+single-parent and tree checks, including when the branch has advanced.
+A candidate alone, another commit with the same tree or an unconfirmed
+ref update cannot supply this proof.
+
+Even after a Contract revision, the original records establish only that
+this Task already published that commit. Preserve the original reference
+and bind that same commit as the new `git_commit` target.
+Manual capture stays manual. For automatic reassessment only, use the
+standard authenticated target entry with `--kind git_commit`. Apply the
+[same generation selector rule](#reviewing-unchanged-work) regardless
+of publication. Resolve the revision solely from
+the bound publication. Reject a supplied revision or commit message.
+For this case the preparation below replaces the snapshot, current
+index and new subject requirements in [integrated finalization](#integrated-review-finalization).
+Keep the existing permissions for the operations actually requested.
+
+Require the [automatic request binding](database-specification.md#conditional-runner-persistence)
+and its [preparation checks](runner-execution-design.md#conditional-runner-execution-design)
+through dispatch, continuation, registration and finalization. There is
+no new subject to reserve or recover. Use the commit reader and the
+same fixed commit in the Packet, including when unrelated changes are
+staged. Missing required material or proof holds the affected operation.
+The existing all-severity Finding check still applies to automatic completion.
+
+For both manual completion entries and automatic completion, recheck
+the publication and all current gates before recording that same commit.
+There is no candidate creation or ref update for this request. That
+restriction survives interruption, further withdrawal and restore.

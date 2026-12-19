@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from time import monotonic
 import unittest
 
 from tests import test_usage_evidence_install as evidence_support
@@ -16,6 +17,24 @@ from tests import test_review_session_install as review_support
 from tests.test_review_session_repository import OWNER, REVIEWER, SECOND
 from task_governance_tool.state_resolver import resolve_project_state
 from task_governance_tool.usage_evidence_service import repository_for
+from task_governance_tool import usage_continuation_state as state
+from task_governance_tool.usage_continuation import run_slice
+from task_governance_tool.usage_sources import source_roots
+
+
+def finish_stop(target, host):
+    """Run the service opportunities for an installed Stop without a later event."""
+    with state.lease(target, "state") as root:
+        saved = state.read(root, target)
+    if saved["status"] != "requested" or not any(item["event"] == "Stop" for item in saved["intakes"]):
+        raise AssertionError("Stop intake missing")
+    roots = source_roots({"CODEX_HOME": str(host)})
+    repository = repository_for(target)
+    for _ in range(30):
+        saved = run_slice(target, repository, roots, saved, deadline=monotonic() + 20)
+        if saved["status"] == "caught_up":
+            return
+    raise AssertionError((saved["status"], saved["round"]["phase"]))
 
 
 class UsageLifecycleInstallTests(unittest.TestCase):
@@ -157,6 +176,8 @@ class UsageLifecycleInstallTests(unittest.TestCase):
         core = self.target.db_path.read_bytes()
         evidence = file_snapshot(self.target.resolved_evidence_root)
         self.hook()
+        self.assertEqual(self.repository.summary()["models"], [])
+        finish_stop(self.target, self.host)
         result = self.cli("task", "show", task, "--audit")["data"]["usage"]
         # Review-pending retains the owner interval through the completion turn.
         self.assertEqual(result["periods"][0]["models"][0]["total_tokens"], 4 * 120)
@@ -255,6 +276,7 @@ class UsageLifecycleReviewInstallTests(unittest.TestCase):
         core = target.db_path.read_bytes()
         evidence = file_snapshot(target.resolved_evidence_root)
         hook()
+        finish_stop(target, host)
         initial = self.cli("task", "show", self.task, "--audit")["data"]["usage"]
         self.assertEqual(initial["periods"][0]["response_count"], 6)
         cycle = initial["cycle_links"][0]["completion_cycle_id"]
@@ -295,6 +317,7 @@ class UsageLifecycleReviewInstallTests(unittest.TestCase):
                     if not name.startswith("runtime/")}
 
         from task_governance_tool import usage_continuation_state
+        hook()
         with usage_continuation_state.lease(target, "state") as runtime:
             previous_request = usage_continuation_state.read(runtime, target)
         stable = numerical_artifacts()
@@ -308,12 +331,16 @@ class UsageLifecycleReviewInstallTests(unittest.TestCase):
         self.assertEqual(replay_request["intakes"], previous_request["intakes"])
         self.assertEqual({key: value for key, value in replay_request.items() if key != "request"},
                          {key: value for key, value in previous_request.items() if key != "request"})
+        finish_stop(target, host)
+        assert_current()
         with segment.open("ab") as stream:
             stream.write(json.dumps(usage("parent-late", thread=OWNER.session_id, turn=turn(5))).encode() + b"\n")
         expected.add(("openai", "parent-late"))
         hook()
+        finish_stop(target, host)
         assert_current()
         hook()
+        finish_stop(target, host)
         assert_current()
 
     def test_read_is_readonly_saved_child_collects_but_needs_core_receipt(self):

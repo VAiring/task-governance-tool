@@ -15,15 +15,6 @@ def read_latest_completion_cycle(
     project_id: str,
     task_id: str,
 ) -> _storage.CompletionCycle | None:
-    from task_governance_tool.evidence_validation_repository import (
-        _validate_selected_completion_cycle_evidence,
-        _validate_selected_schema21_completion_bundle_history,
-    )
-    from task_governance_tool.storage import (
-        _cycle_from_row,
-        _validate_cycle_receipts,
-    )
-
     row = connection.execute(
         """
         SELECT *
@@ -34,17 +25,66 @@ def read_latest_completion_cycle(
         """,
         (project_id, task_id),
     ).fetchone()
-    if row is None:
+    return _validated_cycle(connection, row, project_id) if row is not None else None
+
+
+def read_completion_cycle_for_target(connection, *, project_id, task_id, target_generation):
+    """Read an exact cycle, its native execution link and its validated independent passes."""
+    from task_governance_tool.storage import completion_history_inconsistent
+
+    rows = connection.execute(
+        """
+        SELECT cycle.*, link.execution_id AS finished_execution_id
+          FROM task_completion_cycles AS cycle
+          LEFT JOIN task_execution_cycles AS link
+            ON link.completion_cycle_id = cycle.completion_cycle_id
+           AND link.project_id = cycle.project_id AND link.task_id = cycle.task_id
+         WHERE cycle.project_id = ? AND cycle.task_id = ? AND cycle.review_target_generation = ?
+         LIMIT 2
+        """,
+        (project_id, task_id, target_generation),
+    ).fetchall()
+    if not rows:
         return None
+    if len(rows) != 1:
+        raise completion_history_inconsistent()
+    row = rows[0]
+    cycle, passes = _validated_cycle_and_passes(connection, row, project_id)
+    return cycle, row["finished_execution_id"], passes
+
+
+def completion_predates_execution_links(connection, cycle):
+    """Classify an already validated native cycle using its immutable source."""
+    if cycle.evidence_basis_version == 0:
+        return True  # Native cycles before completion Bundles predate ownership.
+    row = connection.execute(
+        "SELECT source_schema_version FROM completion_evidence_bundles "
+        "WHERE completion_evidence_bundle_id = ? AND completion_cycle_id = ?",
+        (cycle.completion_evidence_bundle_id, cycle.completion_cycle_id),
+    ).fetchone()
+    return row is not None and row[0] < 24
+
+
+def _validated_cycle(connection, row, project_id):
+    return _validated_cycle_and_passes(connection, row, project_id)[0]
+
+
+def _validated_cycle_and_passes(connection, row, project_id):
+    from task_governance_tool.evidence_validation_repository import (
+        _validate_selected_completion_cycle_evidence,
+        _validate_selected_schema21_completion_bundle_history,
+    )
+    from task_governance_tool.storage import _cycle_from_row, _validate_cycle_receipts
+
     cycle = _cycle_from_row(row)
-    _validate_cycle_receipts(connection, cycle)
+    passes = _validate_cycle_receipts(connection, cycle)
     _validate_selected_completion_cycle_evidence(
         connection,
         project_id=project_id,
         cycles=(cycle,),
     )
     _validate_selected_schema21_completion_bundle_history(connection, cycles=(cycle,))
-    return cycle
+    return cycle, passes
 
 
 def _completion_history_metadata(

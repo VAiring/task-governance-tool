@@ -1,22 +1,24 @@
 """Publish a ready physical handoff's bounded locator; no core or host writes."""
 
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from hashlib import sha256
 import secrets
 
 from . import review_handoff_transport as files
 from .review_handoff_scope import resolve
 from .review_finalization_repository import FinalizationRepository
-from .review_preparation_repository import PreparationRecord, PreparationRepository
-from .review_wait_basis_repository import read_preparation_basis, read_review_basis
+from .review_preparation_repository import PreparationPublication, PreparationRecord, PreparationRepository
+from .review_wait_basis_repository import observe_preparation_basis, read_preparation_basis, read_review_basis
+from .review_wait_runtime.review_wait_repository import review_read
+from .review_effect_scope import review_restore_guard
 from .state_paths import create_physical_directory_exclusive, inspect_physical_directory, path_lexically_exists
 from .storage import connect_initialized_readonly, current_schema_version, utc_now, validate_task_review_storage
 from .verification_declaration import verification_requirement
 
 
-def _basis(target, task_id, caller):
-    with closing(connect_initialized_readonly(target, operation_local=True, review_task_id=task_id)) as connection:
-        return read_preparation_basis(connection, project_id=target.project.project_id, task_id=task_id, caller=caller)
+def _basis(connection, target, task_id, caller, *, packet_proof, runner_attempt_id):
+    return read_preparation_basis(connection, project_id=target.project.project_id, task_id=task_id, caller=caller,
+                                  packet_proof=packet_proof, runner_attempt_id=runner_attempt_id)
 
 
 @contextmanager
@@ -56,7 +58,9 @@ def _replacement_collection_fence(paths, current):
         yield
 
 
-def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_requests=()):
+def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_requests=(), worker_attempt_id=None,
+                  packet_proof=None, runner_attempt_id=None, recovery_id=None, recovery_admission=nullcontext,
+                  recovery_packet=None, recovery_observation=None, recovery_policy=None):
     """Called only after complete preparation, and after integrated intent creation.
 
     Schema 28 can publish the forward-compatible structural locator; it does
@@ -65,14 +69,17 @@ def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_
     claims readiness or retries a possibly created finalization intent.
     """
     resolution = resolve(repo, writing=True)
-    with closing(connect_initialized_readonly(resolution.target, operation_local=True)) as connection:
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True)) as connection:
         if current_schema_version(connection) < 28:
             return None
-        raw = files.read_bounded(files.checked_path(repo, packet_path), files.PACKET_LIMIT)
-        packet = files.decode_packet(raw)
-        if (packet.get("review_session_context", {}).get("execution_id") is None
-            or caller.session_id is None):
-            return None  # Legacy absence remains absence, never inferred binding.
+    raw = (files.read_bounded(files.checked_path(repo, packet_path), files.PACKET_LIMIT)
+           if recovery_id is None else recovery_packet)
+    packet = files.decode_packet(raw)
+    if (packet.get("review_session_context", {}).get("execution_id") is None
+        or caller.session_id is None):
+        return None  # Legacy absence remains absence, never inferred binding.
+    with review_read(connect_initialized_readonly(resolution.target, operation_local=True,
+                                              review_task_id=packet["task"]["task_id"])) as connection:
         validate_task_review_storage(connection, project_id=resolution.target.project.project_id,
             task_id=packet["task"]["task_id"], source_schema_version=current_schema_version(connection))
         basis = read_preparation_basis(connection, project_id=resolution.target.project.project_id,
@@ -86,14 +93,17 @@ def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_
         or any(packet["review_target"][key] != basis["target_" + key] for key in ("kind", "value", "base_revision", "generation"))
         or context.get("project_id") != basis["project_id"] or context.get("execution_id") != basis["execution_id"]):
         files.fail("review_continuation_basis_changed")
-    for path in result_paths:
-        if path_lexically_exists(files.checked_path(repo, path)):
-            files.fail("handoff_destination_exists")
+    if recovery_id is None:
+        for path in result_paths:
+            if path_lexically_exists(files.checked_path(repo, path)):
+                files.fail("handoff_destination_exists")
     paths = resolution.paths
     finalization_store = None
+    finalization = intent = None
     if route == "integrated":
         finalization_path = paths.review_finalization_store(caller.require(), basis["task_id"], basis["target_generation"])
-        intent = FinalizationRepository(finalization_path).read()
+        finalization = FinalizationRepository(finalization_path)
+        intent = finalization.read()
         expected = {key: value for key, value in basis.items() if key in intent.basis}
         expected["parent_thread_id"] = basis["parent_session_id"]
         if (any(intent.basis[key] != value for key, value in expected.items())
@@ -103,7 +113,7 @@ def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_
             or intent.candidate is not None):
             files.fail("review_continuation_conflict")
         finalization_store = finalization_path.name
-    preparation_id = "tg_review_preparation_" + secrets.token_hex(8)
+    preparation_id = recovery_id or "tg_review_preparation_" + secrets.token_hex(8)
     collection_bases = ()
     if collection_requests:
         from .review_answer_preparation import PROTOCOL, ATTESTATION
@@ -116,36 +126,142 @@ def publish_ready(repo, packet_path, result_paths, caller, *, route, collection_
             protocol=PROTOCOL, attestation=ATTESTATION, route=route,
             continuation=None, execution_basis=basis) for request in collection_requests)
     record = PreparationRecord(2 if collection_bases else 1, preparation_id, basis, route, packet_path,
-        sha256(raw).hexdigest(), tuple(result_paths), finalization_store, utc_now(), collection_bases)
+        sha256(raw).hexdigest(), tuple(result_paths), finalization_store, utc_now(), collection_bases, worker_attempt_id)
     if not path_lexically_exists(paths.review_wait_root):
         create_physical_directory_exclusive(paths.review_wait_root, root=paths.fixed_root)
     inspect_physical_directory(paths.review_wait_root, root=paths.fixed_root)
     journal = PreparationRepository(paths.review_preparation_store(caller.require(), basis["task_id"], basis["target_generation"]))
-    fresh = not path_lexically_exists(journal.path)
+    fresh = journal.is_unissued() if recovery_id is not None else not path_lexically_exists(journal.path)
+    if recovery_id is not None and not fresh:
+        files.fail("review_continuation_conflict")
+
+    def observe_files():
+        names = (packet_path, *result_paths)
+        inputs = files.ignore_inputs(repo, names)
+        parents = tuple(files.observe_parents(files.relative_path(repo, name)) for name in names)
+        packet_file, *outputs = (files.checked_path(repo, name) for name in names)
+        ignored = files.confirm_ignore_observation(inputs)
+
+        def check_files():
+            files.require_current_ignore(ignored)
+            for observed in parents:
+                files.check_parents(observed)
+            if files.read_bounded(packet_file, files.PACKET_LIMIT) != raw:
+                files.fail("review_continuation_basis_changed")
+            if any(path_lexically_exists(path) for path in outputs):
+                files.fail("handoff_destination_exists")
+
+        return check_files
+
     # Validate again under publication admission; another physical preparation
     # or core change cannot silently replace the admitted exact location.
-    def admit():
-        if _basis(resolution.target, basis["task_id"], caller) != basis or files.read_bounded(files.checked_path(repo, packet_path), files.PACKET_LIMIT) != raw:
-            files.fail("review_continuation_basis_changed")
-        for path in result_paths:
-            if path_lexically_exists(files.checked_path(repo, path)):
-                files.fail("handoff_destination_exists")
+    @contextmanager
+    def admit(check_files, *, publishing, before_commit=None):
+        with recovery_admission() as recovery:
+            if recovery is None:
+                check_files()
+                if finalization is not None and finalization.read() != intent:
+                    files.fail("review_continuation_conflict")
+            guard = review_restore_guard(resolution.target) if route == "integrated" else nullcontext()
+            # Only publication keeps the proof open across a write. The
+            # provisional collection check owns its read through close.
+            with guard, (ExitStack() if publishing else nullcontext()) as hold:
+                snapshot = connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=basis["task_id"])
+                with review_read(snapshot, retain=hold) as connection:
+                    if recovery is None:
+                        if _basis(connection, resolution.target, basis["task_id"], caller,
+                                  packet_proof=packet_proof, runner_attempt_id=runner_attempt_id) != basis:
+                            files.fail("review_continuation_basis_changed")
+                    else:
+                        observed = observe_preparation_basis(connection, project_id=resolution.target.project.project_id,
+                            task_id=basis["task_id"], caller=caller, packet_proof=packet_proof, runner_attempt_id=runner_attempt_id)
+                        if observed.basis != basis:
+                            files.fail("review_continuation_basis_changed")
+                        recovery(connection, observed)
+                        if before_commit is None:
+                            recovery_policy()
+                yield check_files if recovery is None else before_commit
+    from .review_effect_scope import generation_effect
+
+    def effect():
+        return generation_effect(resolution.target, basis["task_id"], basis["target_generation"])
+
+    def observe_and_publish(publish, can_renew):
+        if recovery_id is not None:
+            publish(None)
+            return
+        try:
+            publish(observe_files())
+        except files.HandoffCheckoutStorageChanged:
+            if not can_renew():
+                raise
+            # Observe again only after the preceding write scopes have exited.
+            publish(observe_files())
+
+    collection_started = False
+
+    def initialize_collection(check_files):
+        nonlocal collection_started
+        with effect():
+            with admit(check_files, publishing=False):
+                pass  # The collection's existence alone does not publish the preparation.
+            from .review_answer_collection_repository import CollectionRepository, initial_record
+            collection_started = True
+            slots = CollectionRepository(paths.review_answer_collection_store(caller.require(), basis["task_id"],
+                basis["target_generation"], preparation_id)).initialize(collection_bases, recover_unissued=recovery_id is not None)
+            if recovery_id is not None and slots != tuple(initial_record(slot) for slot in collection_bases):
+                files.fail("review_continuation_conflict")
+
     if collection_bases:
-        admit()
-        from .review_answer_collection_repository import CollectionRepository
-        CollectionRepository(paths.review_answer_collection_store(caller.require(), basis["task_id"],
-            basis["target_generation"], preparation_id)).initialize(collection_bases)
-    with journal.serial(initial=record if fresh else None, admit=admit) as lease:
-        if not fresh:
-            current = journal.read_current()
-            with _replacement_collection_fence(paths, current):
-                admit()
-                journal.publish(lease, record)
+        observe_and_publish(initialize_collection, lambda: not collection_started)
+
+    admission = {"recover_unissued": True} if recovery_id is not None else {}
+
+    def issue(before_commit=None):
+        publication = PreparationPublication(journal, record) if recovery_id is None else None
+        prior = None
+
+        def publish(check_files):
+            nonlocal prior
+            def admission_for_publication():
+                return admit(check_files, publishing=True, before_commit=before_commit)
+
+            with journal.serial(initial=record if fresh else None, admit=admission_for_publication,
+                                write_scope=effect,
+                                publication=publication, **admission) as lease:
+                if not fresh:
+                    current = journal.read_current()
+                    if prior is not None and current != prior:
+                        files.fail("review_continuation_basis_changed")
+                    prior = current
+                    with _replacement_collection_fence(paths, current), admission_for_publication() as confirm:
+                        journal.publish(lease, record, before_commit=confirm, publication=publication)
+
+        # The prepared collection's observation does not authorize publishing
+        # the selected locator. Refresh this stage independently.
+        observe_and_publish(publish, lambda: not publication.write_started)
+
+    if recovery_id is None:
+        issue()
+    else:
+        from .review_finalization_git import retry_recovery_observation
+
+        def publish(outputs_exist, confirm_local):
+            if outputs_exist:
+                files.fail("handoff_destination_exists")
+
+            def before_commit():
+                if confirm_local():
+                    files.fail("handoff_destination_exists")
+
+            issue(before_commit)
+
+        retry_recovery_observation(lambda: recovery_observation(publish))
     return {"preparation_id": record.preparation_id, "route": route}
 
 
 @contextmanager
-def save_admission(repo, packet_path, raw, packet, output, caller):
+def save_admission(repo, packet_path, raw, packet, output, caller, *, observe=None):
     """Serialize complete Save with continuation admission; no core write.
 
     Legacy absence remains the existing transport, with no inferred locator.
@@ -155,7 +271,7 @@ def save_admission(repo, packet_path, raw, packet, output, caller):
     if context is None or context.get("execution_id") is None:
         yield
         return
-    resolution = resolve(repo, writing=False)
+    resolution = resolve(repo, writing=True)
     with closing(connect_initialized_readonly(resolution.target, operation_local=True, review_task_id=packet["task"]["task_id"])) as connection:
         if current_schema_version(connection) < 28:
             yield
@@ -169,7 +285,10 @@ def save_admission(repo, packet_path, raw, packet, output, caller):
         yield
         return
     journal = PreparationRepository(path)
-    with journal.serial():
+    from .review_effect_scope import task_effect
+
+    prepared, confirm = observe() if observe is not None else (None, None)
+    with task_effect(resolution.target, basis["task_id"]) as effect, journal.serial():
         current = journal.read_current()
         if context["version"] == 1 and current.version == 2:
             files.fail("review_answer_save_not_allowed")
@@ -205,4 +324,8 @@ def save_admission(repo, packet_path, raw, packet, output, caller):
                 files.fail("review_packet_stale")
             if rounds[0].answer_protocol == "review-answer-v1":
                 files.fail("review_answer_save_not_allowed")
-        yield
+        if confirm is not None:
+            confirm()
+        if effect is not None and packet["review_target"]["generation"]:
+            effect.mark(packet["review_target"]["generation"])
+        yield prepared

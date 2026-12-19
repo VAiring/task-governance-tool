@@ -1,6 +1,8 @@
-"""Keep application-owned raw readers from cancelling POSIX SQLite locks.
+"""Close owned native cursors, and preserve POSIX SQLite reader locks.
 
 All product SQLite openers supply their physical path to ``connect_guarded``.
+Explicit connection close finalizes its outstanding cursors on every platform;
+otherwise SQLite may defer its physical file close until cursor collection.
 Open/close registration and raw descriptor ownership share one short mutex;
 SQL execution and file reads do not hold it. Entries contain no content or
 validation proof and disappear after their last connection and reader close.
@@ -62,8 +64,11 @@ class GuardedConnection(sqlite3.Connection):
     """Native transaction semantics, with explicit physical-file close ownership."""
 
     def _remember_cursor(self, cursor):
-        if getattr(self, "_file_guard_key", None) is not None:
-            self._file_guard_cursors.add(cursor)
+        cursors = getattr(self, "_file_guard_cursors", None)
+        if cursors is None:
+            cursors = self._file_guard_cursors = weakref.WeakValueDictionary()
+        # Custom native Cursor subclasses need not be hashable.
+        cursors[id(cursor)] = cursor
         return cursor
 
     def cursor(self, *args, **kwargs):
@@ -81,14 +86,16 @@ class GuardedConnection(sqlite3.Connection):
     def close(self):
         with _mutex:
             key = getattr(self, "_file_guard_key", None)
-            if key is not None:
+            cursors = getattr(self, "_file_guard_cursors", None)
+            if key is not None or cursors:
                 # Enforce native thread/open checks before touching cursors.
                 sqlite3.Connection.cursor(self).close()
                 # sqlite3_close_v2 can otherwise leave a zombie native reader
                 # behind an unconsumed cursor, even after Connection.close().
-                for cursor in list(self._file_guard_cursors):
+                for cursor in list(cursors.values()) if cursors else ():
                     sqlite3.Cursor.close(cursor)
             super().close()  # Failed/wrong-thread close retains protection.
+            self._file_guard_cursors = None
             if key is not None:
                 self._file_guard_key = None
                 entry = _files[key]
@@ -100,8 +107,9 @@ class GuardedConnection(sqlite3.Connection):
         # same-thread abandonment. If native close fails, retain descriptors
         # rather than risk releasing another connection's process-wide locks.
         try:
-            if getattr(self, "_file_guard_key", None) is not None:
-                self.close()
+            # Windows has no inode registration, but this Python finalizer
+            # still replaces the native connection's cleanup fallback.
+            self.close()
         except BaseException:
             pass
 
@@ -109,7 +117,9 @@ class GuardedConnection(sqlite3.Connection):
 def connect_guarded(path: Path | None, opener):
     """Run the existing opener once, without changing its transaction settings."""
     if not _POSIX or path is None:
-        return opener(False)
+        # Cursor lifetime is also required on Windows. Only the physical
+        # descriptor registry and its POSIX lock protection are conditional.
+        return opener(path is not None)
     with _mutex:
         try:
             before = _identity(path.stat())
@@ -121,7 +131,8 @@ def connect_guarded(path: Path | None, opener):
             if before is not None and after != before:
                 raise OSError("database file changed during open")
             entry = _files.setdefault(after, _File())
-            connection._file_guard_cursors = weakref.WeakSet()
+            if getattr(connection, "_file_guard_cursors", None) is None:
+                connection._file_guard_cursors = weakref.WeakValueDictionary()
             connection._file_guard_key = after
             entry.connections += 1
         except BaseException:

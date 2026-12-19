@@ -5,8 +5,8 @@ keeping long-running work resumable, reviewable, and bounded. It stores local
 task state without replacing the target project's `AGENTS.md`, specifications,
 design documents, tests, or current user decisions.
 
-Release `0.13.0` uses SQLite schema v37 and Viewer snapshot v4 with
-source schemas 5 through 37 as the current unpublished local candidate contract. No
+Release `0.13.0` uses SQLite schema v40 and Viewer snapshot v4 with
+source schemas 5 through 40 as the current unpublished local candidate contract. No
 exact final candidate commit, tag, archive, checksum, or GitHub Release identity
 is fixed. An ordinary push to `main` is CI input, not release publication. The
 immutable published release remains v0.10.0 at its recorded commit, tag, and
@@ -63,6 +63,11 @@ The rules cover only generated state and the explicitly authored local Runner
 Plan. An enclosing worktree rule for the same paths is also accepted. A non-Git
 directory is also a valid governed project and needs no Git ignore check.
 
+For [Task work folders](docs/setup-state-specification.md#task-work-folders),
+also keep `task-work/` untracked and effectively ignored under Git
+(for example, with `/task-work/` in the project's `.gitignore`).
+Setup leaves Git rules unchanged.
+
 From the target-project root, preview and then perform setup:
 
 ```powershell
@@ -76,6 +81,18 @@ On Linux/macOS, use the same physical package and arguments with `python3`:
 python3 .agents/skills/task-governance-tool/scripts/taskgov.py setup --read-only --json
 python3 .agents/skills/task-governance-tool/scripts/taskgov.py setup --json
 ```
+
+Check `data.task_folders` separately from core success. Explicit setup
+prepares `task-work/` and fills missing Task directories, preserving existing
+materials. Preview creates nothing. If preparation is incomplete, address
+the reported cause and rerun setup. Back up working materials separately.
+
+After a single or batch registration commits, Taskgov prepares only the
+new Tasks' folders under that existing root. If `data.task_folders` reports
+a problem, use setup to fill the gaps. Repeating registration creates
+duplicates. Use the selected Task's `task_folder_path` in the existing context
+for working notes and comparisons. Formal deliverables, evidence and review
+materials keep their prescribed locations.
 
 `setup` is the only initializer and migrator. It also performs the one-way
 opt-in to project-local maintenance and publishes or repairs the canonical
@@ -176,9 +193,9 @@ single bounded effective-ignore preflight may inspect Git. Doctor is optional
 and is not a prerequisite for setup or normal task work.
 
 Candidate validation rehearses the isolated transition from the exact legacy
-v0.1.0/schema-v2 baseline to v0.13.0/schema v37. Paired rollback restores the
+v0.1.0/schema-v2 baseline to v0.13.0/schema v40. Paired rollback restores the
 matched pre-migration package, database, and managed artifacts together; it
-never runs legacy code against schema v37 or treats a Git checkout alone as
+never runs legacy code against schema v40 or treats a Git checkout alone as
 state rollback. The published v0.10.0/schema-v16 and unpublished
 v0.11.0/schema-v17 and v0.12.0/schema-v21 rehearsal records remain immutable
 lineage and do not satisfy the current candidate gate. See
@@ -279,7 +296,9 @@ prioritize, synchronize, or create external Issues.
 
 First [choose the completion route](task-governance-tool/references/task_workflow.md#choose-the-completion-route).
 Authorized local `git_snapshot` work at the Git root on an existing attached
-branch, without required hooks/signing, uses `prepare-finalization`. Stage only
+branch, without required hooks/signing, uses `prepare-finalization`. Supply a
+one-line change summary with `--commit-message` on the initial target or
+delegated offer. Taskgov appends the Task ID as a commit trailer. Stage only
 the intended changes through the project's own Git process, then
 [capture the exact review target](task-governance-tool/references/task_workflow.md#set-the-review-target)
 with that preparation route. Interpret its response before proceeding.
@@ -448,7 +467,7 @@ bounded newest-first completion history as `task show --audit`. Sources 5-14 are
 honestly as empty legacy-incomplete history. The Viewer contains only sanitized
 task/review/audit projections and has no write controls or network dependency.
 It validates schema-v18+ subject/provenance/capture bindings, the schema-v19
-through schema-v37 Bundle discriminators, and the source-appropriate Bundle-v2/v3/v4
+through schema-v40 Bundle discriminators, and the source-appropriate Bundle-v2/v3/v4
 and Runner tagged graph, but adds no provenance/Bundle field, panel, filter, or
 other snapshot-v4 UI surface.
 
@@ -523,7 +542,8 @@ legacy exception and is strictly revalidated before `task show` or Viewer
 output.
 
 It is local-first; ordinary Task operations need no network service. Writes
-stay within their authorized boundaries: canonical local Task state and
+stay within their authorized boundaries: canonical local Task state,
+[registration work folders](docs/task-operation-specification.md#registration-work-folders),
 [Setup/maintenance](docs/setup-state-specification.md#setup-recovery-evidence-backup-and-viewer-maintenance),
 explicit [Runner Plan authoring](#explicit-runner-plan-authoring), and the fixed
 reviewed local commit under [integrated completion](docs/review-completion-specification.md#integrated-review-finalization).
@@ -733,6 +753,12 @@ an unassigned, duplicate, or stale test module fails before execution. The
 `all` lane preserves the ordered test IDs and suite from
 `python -m unittest discover -s tests`.
 
+For private diagnostic probes that need the same directory layout as the
+suite, use `tests/local_probe_<name>.py`. This keeps the probe available for
+explicit discovery by filename without importing it during ordinary runs.
+Keep project regression tests under `test_*.py` and assign their modules to
+a lane.
+
 The trusted-local Runner is explicitly opt-in. Only a selected repository that
 the user already trusts may be eligible; untrusted, external, or unsupported
 targets use the existing manual verification path and are never executed by
@@ -780,8 +806,9 @@ dispatch, push, tag, or publication.
 
 An additional platform job runs CLI startup, common processing, and
 applicable artifact-operation checks on Ubuntu 24.04 x86-64 and macOS 15
-Apple Silicon with Python 3.12. Both hosts also run selected existing physical-install,
-ordinary Task completion, Evidence, Viewer, Backup, and recovery integration tests.
+Apple Silicon with Python 3.12. Both hosts also test physical installation,
+Task folder parent substitution, ordinary Task completion, Evidence, Viewer,
+Backup, and recovery.
 Both hosts additionally run the public Runner-to-completion/Evidence tests and
 existing cleanup/pending/stale gate cases. These selected platform tests must
 execute without SKIP; the exhaustive Windows suite still permits tests that are

@@ -323,6 +323,28 @@ class PhysicalPlanCaptureTests(VerificationRunnerPlanTestCase):
                 source=True,
             )
 
+    def test_plan_git_read_errors_preserve_the_source_error_and_publisher_refusal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo, package = self.make_repo(temporary)
+            plan = self.write_physical_plan(package, b"{}")
+            timeout = subprocess.TimeoutExpired("git", 2)
+            for tracked, ignored, unknown in (
+                (timeout, 0, True), (128, 0, True), (1, OSError(), True), (1, 128, True),
+                (0, 0, False), (1, 1, False), (timeout, 1, False),
+            ):
+                def status(args, **kwargs):
+                    result = tracked if "ls-files" in args else ignored
+                    if isinstance(result, Exception):
+                        raise result
+                    return subprocess.CompletedProcess(args, result)
+
+                with (self.subTest(tracked=tracked, ignored=ignored),
+                      mock.patch.object(subprocess, "run", side_effect=status)):
+                    error = self.assert_plan_error(lambda: capture_verification_runner_plan(repo, package),
+                                                   "plan_source_invalid", source=True)
+                    self.assertEqual(isinstance(error, plan_module.VerificationRunnerPlanGitUnavailable), unknown)
+                    self.assertFalse(plan_module.verification_runner_plan_is_local_only(repo, plan))
+
     def test_capture_rejects_hardlink_and_case_variant_index_aliases(self):
         raw = canonical_json_bytes(plan_payload())
         with tempfile.TemporaryDirectory() as temporary:

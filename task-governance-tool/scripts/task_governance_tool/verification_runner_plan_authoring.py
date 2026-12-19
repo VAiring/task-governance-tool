@@ -12,14 +12,15 @@ from typing import Any
 from task_governance_tool.task_values import reject_private_or_raw_content
 from task_governance_tool.verification_runner import RUNNER_PLAN_VERSIONS
 from task_governance_tool.verification_runner_plan import (
-    PLAN_BLOB_UTF8_BYTE_LIMIT,
     PLAN_STEP_LIMIT,
     PLAN_TOTAL_TIMEOUT_SECONDS,
+    ProcedureStep,
     VerificationRunnerPlan,
     VerificationRunnerPlanBasis,
     VerificationRunnerPlanEntry,
     VerificationRunnerPlanError,
     VerificationRunnerPlanStep,
+    decode_procedure_step,
     decode_verification_runner_json,
     decode_verification_runner_plan_steps,
     encode_verification_runner_plan,
@@ -29,6 +30,7 @@ from task_governance_tool.verification_runner_plan import (
 
 
 DRAFT_KEYS = frozenset({"version", "steps"})
+PROCEDURE_VERSION = 3
 INITIAL_PLAN_ID = "taskgov-local-plan"
 PRIVACY_FIELD = "Runner Plan draft"
 INVALID_ARGUMENT_MESSAGE = "arguments are invalid"
@@ -112,23 +114,38 @@ def _exact_draft(value: Any) -> dict[str, Any]:
     return value
 
 
+def check_draft_literals(document: object, *, procedure: bool) -> dict[str, Any]:
+    """Recognize every step before scanning literals, independently of version eligibility."""
+    value = _exact_draft(document)
+    string_leaves = tuple(
+        leaf
+        for step in value["steps"]
+        for leaf in verification_runner_plan_step_string_leaves(step, procedure=procedure)
+    )
+    for leaf in string_leaves:
+        reject_private_or_raw_content(PRIVACY_FIELD, leaf)
+    return value
+
+
+def decode_procedure_draft(document: object) -> tuple[ProcedureStep, ...]:
+    """Validate a resolved procedure independently of the physical Plan."""
+
+    value = check_draft_literals(document, procedure=True)
+    if value["version"] != PROCEDURE_VERSION or not 1 <= len(value["steps"]) <= PLAN_STEP_LIMIT:
+        raise _invalid_argument()
+    steps = tuple(decode_procedure_step(step, i) for i, step in enumerate(value["steps"], start=1))
+    if len({step.step_id for step in steps}) != len(steps):
+        raise _invalid_argument()
+    return steps
+
+
 def decode_runner_plan_draft(raw_blob: bytes) -> RunnerPlanDraft:
     """Decode one bounded draft with privacy before leaf grammar and bounds."""
 
-    if type(raw_blob) is not bytes or len(raw_blob) > PLAN_BLOB_UTF8_BYTE_LIMIT:
-        raise _invalid_argument()
     try:
-        value = _exact_draft(decode_verification_runner_json(raw_blob))
-        string_leaves = tuple(
-            leaf
-            for step in value["steps"]
-            for leaf in verification_runner_plan_step_string_leaves(step)
-        )
+        value = check_draft_literals(decode_verification_runner_json(raw_blob), procedure=False)
     except VerificationRunnerPlanError as exc:
         raise _invalid_argument() from exc
-
-    for leaf in string_leaves:
-        reject_private_or_raw_content(PRIVACY_FIELD, leaf)
 
     if value["version"] not in RUNNER_PLAN_VERSIONS:
         raise _invalid_argument()
@@ -233,6 +250,25 @@ def replace_verification_runner_plan(
     if candidate_plan == plan:
         return RunnerPlanActionResult(plan=plan, candidate_bytes=None)
     return _changed_result(candidate_plan)
+
+
+def append_approved_task_entry(
+    plan: VerificationRunnerPlan, *, basis: VerificationRunnerPlanBasis, draft: RunnerPlanDraft,
+) -> bytes:
+    """Append the missing entry using the enabled source's existing Plan version."""
+    if (type(plan) is not VerificationRunnerPlan or not plan.trusted_local
+            or type(draft) is not RunnerPlanDraft or getattr(draft, "_admission", None) is not _DRAFT_ADMISSION
+            or any(entry.task_id == basis.task_id for entry in plan.entries)):
+        raise _invalid_argument()
+    if plan.version == 1 and any(step.memory_mib is None for step in draft.steps):
+        raise _authoring_error(
+            "plan_version_incompatible", "The approved procedure requires a version 2 Runner Plan",
+        )
+    candidate = _build_candidate_plan(
+        version=plan.version, plan_id=plan.plan_id, trusted_local=True,
+        entries=(*plan.entries, _entry_from_basis(basis, draft.steps)),
+    )
+    return encode_verification_runner_plan(candidate)
 
 
 def rebind_verification_runner_plan(

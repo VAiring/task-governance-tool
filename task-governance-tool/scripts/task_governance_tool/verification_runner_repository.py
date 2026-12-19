@@ -11,10 +11,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from task_governance_tool.verification_runner import (
+    PROCEDURE_FIELDS,
+    RUNNER_CANDIDATE_POLICY_DIGESTS,
     RUNNER_PLAN_VERSIONS,
     RUNNER_POLICY_DIGESTS,
     runner_accounting_valid,
@@ -56,13 +60,19 @@ _RUNNER_EDGES = (
 )
 
 
-def _selected_runner_rows(connection, key):
+def _selected_runner_rows(connection, key, *, selected_generations=None):
     """Select both identity arms, refusing aliases before semantic validation."""
     from .storage import evidence_ledger_inconsistent
-    scope = 'project_id=? AND task_id=? AND target_generation=?'
+    if selected_generations is None:
+        scope = 'project_id=? AND task_id=? AND target_generation=?'
+        parameters_key, expected = key, {key}
+    else:
+        scope = 'project_id=? AND task_id=? AND target_generation IN (SELECT value FROM json_each(?))'
+        parameters_key = (*key[:2], json.dumps([item[2] for item in selected_generations]))
+        expected = set(selected_generations)
     result = []
     for name, table in _RUNNER_TABLES.items():
-        selections, parameters = [f'SELECT rowid FROM {table} WHERE {scope}'], list(key)
+        selections, parameters = [f'SELECT rowid FROM {table} WHERE {scope}'], list(parameters_key)
         relations = set()
         for child, parent, child_key, parent_key, _nullable in _RUNNER_EDGES:
             if child == name:
@@ -72,19 +82,19 @@ def _selected_runner_rows(connection, key):
         for field, other, other_field in sorted(relations):
             selections.append(f'SELECT rowid FROM {table} WHERE {field} IN '
                 f'(SELECT {other_field} FROM {_RUNNER_TABLES[other]} WHERE {scope})')
-            parameters.extend(key)
+            parameters.extend(parameters_key)
         # Union indexed row identities before sorting the bounded closure.
         # A single OR plus ORDER BY can choose a whole primary-key scan.
         rows = connection.execute(f'SELECT * FROM {table} WHERE rowid IN (' +
-            ' UNION '.join(selections) + f') ORDER BY {_RUNNER_IDS[name]} LIMIT 2', parameters).fetchall()
-        if len(rows) > 1 or any(tuple(row[field] for field in
-                ('project_id', 'task_id', 'target_generation')) != key for row in rows):
+            ' UNION '.join(selections) + f') ORDER BY {_RUNNER_IDS[name]} LIMIT {len(expected) + 1}', parameters).fetchall()
+        identities = [tuple(row[field] for field in ('project_id', 'task_id', 'target_generation')) for row in rows]
+        if len(identities) != len(set(identities)) or any(identity not in expected for identity in identities):
             raise evidence_ledger_inconsistent()
         result.append(rows)
     return result
 
 
-def _runner_reference_rows(connection, selected_generation, observation_rows):
+def _runner_reference_rows(connection, selected_generation, observation_rows, *, selected_generations=None):
     """Owner-generation plus reverse source identity, without unrelated history."""
     if selected_generation is None:
         return connection.execute(
@@ -92,6 +102,16 @@ def _runner_reference_rows(connection, selected_generation, observation_rows):
             "WHERE source_kind = 'runner_observation' "
             "ORDER BY source_id, evidence_reference_id"
         ).fetchall()
+    elif selected_generations is not None:
+        return connection.execute(
+            "SELECT * FROM evidence_references WHERE rowid IN ("
+            "SELECT rowid FROM evidence_references WHERE project_id=? AND task_id=? "
+            "AND target_generation IN (SELECT value FROM json_each(?)) AND source_kind='runner_observation' "
+            "UNION SELECT rowid FROM evidence_references WHERE source_id IN (SELECT value FROM json_each(?))) "
+            "ORDER BY source_id,evidence_reference_id LIMIT ?",
+            (*selected_generation[:2], json.dumps([item[2] for item in selected_generations]),
+             json.dumps([row['verification_runner_observation_id'] for row in observation_rows]),
+             len(selected_generations) + 1)).fetchall()
     else:
         return connection.execute(
             "SELECT * FROM evidence_references "
@@ -132,6 +152,171 @@ def _runner_reference_links(connection, runner_reference_keys):
         ).fetchall()
     else:
         return ()
+
+
+_history_snapshot = ContextVar("runner_history_snapshot", default=None)
+
+
+@dataclass
+class _RunnerHistorySnapshot:
+    connection: object
+    project_id: str
+    task_id: str
+    last_generation: int
+    epoch: object
+    manifests: dict | None = None
+    manifest_generations: set | None = None
+    graphs: dict | None = None
+    graph_coverage: bool = False
+    graph_unproven: set = field(default_factory=set)
+    owners: set | None = None
+    placements: set | None = None
+    bindings_observed: bool = False
+    read_ctes: int = 0
+
+    def observe_statement(self, sql):
+        # The shared observer deliberately expires structural memoization on
+        # CTEs. These bounded read CTEs may advance only this domain scope's
+        # expected epoch; controls, factories, writes and backups still revoke it.
+        if (type(sql) is str and len(sql) <= 262144 and re.match(r'\s*WITH\b', sql, re.IGNORECASE)
+                and re.search(r'\b(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER|ATTACH|DETACH|PRAGMA|'
+                              r'VACUUM|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|END)\b', sql,
+                              re.IGNORECASE | re.ASCII) is None):
+            self.read_ctes += 1
+
+    def same_epoch(self):
+        from .sqlite_admission import read_epoch
+        current = read_epoch(self.connection)
+        if self.epoch is None or current is None or current[0] is not self.epoch[0]:
+            return False
+        previous, observed = self.epoch[1], current[1]
+        return (observed[0][0] == previous[0][0] + self.read_ctes
+                and observed[0][1:] == previous[0][1:] and observed[1:] == previous[1:])
+
+    def prepare_manifests(self):
+        from .evidence_repository import (_validate_artifact_manifest_storage, _validated_authority_context,
+                                          validate_manifest_evidence_references)
+        from .storage import COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE, StorageError
+
+        headers, references = {}, {}
+        key = self.project_id, self.task_id, 1, self.last_generation
+        for row in self.connection.execute(
+                "SELECT artifact_manifest_id,authority_snapshot_id,target_generation FROM artifact_manifests "
+                "WHERE project_id=? AND task_id=? AND target_generation BETWEEN ? AND ?", key):
+            headers.setdefault(row[2], []).append(row)
+        for row in self.connection.execute(
+                "SELECT source_id,target_generation FROM evidence_references WHERE project_id=? AND task_id=? "
+                "AND target_generation BETWEEN ? AND ? "
+                "AND (source_kind='artifact_manifest' OR source_id GLOB 'tg_artifact_manifest_*')", key):
+            references.setdefault(row[1], []).append(row[0])
+        self.manifest_generations = set(headers) | set(references)
+        self.manifests = {}
+        matching = [rows[0] for generation, rows in headers.items()
+                    if len(rows) == 1 and references.get(generation) == [rows[0][0]]
+                    and type(rows[0][0]) is str and type(rows[0][1]) is str]
+        for start in range(0, len(matching), COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE):
+            chunk = matching[start:start + COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE]
+            try:
+                authority = _validated_authority_context(self.connection, snapshot_ids={row[1] for row in chunk})
+                manifests, _ = _validate_artifact_manifest_storage(self.connection,
+                    snapshots=authority.snapshots, links=authority.links,
+                    manifest_ids={row[0] for row in chunk}, retain_entries=True)
+                validate_manifest_evidence_references(self.connection, manifests=manifests,
+                                                     selected_project_id=self.project_id)
+            except (StorageError, sqlite3.Error):
+                # Preserve the original per-generation error order and reason.
+                # A failed batch supplies no fact for any member.
+                continue
+            self.manifests.update((record.row["target_generation"], record) for record in manifests.values())
+
+    def prepare_graphs(self):
+        from .storage import COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE, StorageError, _read_validated_current_task_row
+
+        task = _read_validated_current_task_row(self.connection, project_id=self.project_id, task_id=self.task_id)
+        generations = native_capture_generations(self.connection, self.project_id, self.task_id,
+                                                 1, self.last_generation)
+        self.graphs = {}
+        if any(type(generation) is not int or not 1 <= generation <= self.last_generation
+               for generation in generations):
+            return
+        self.graph_coverage = True
+        for start in range(0, len(generations), COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE):
+            chunk = generations[start:start + COMPLETION_RECEIPT_VALIDATION_CHUNK_SIZE]
+            keys = tuple((self.project_id, self.task_id, generation) for generation in chunk)
+            try:
+                _, graphs = _validated_verification_runner_graph(self.connection, selected_task=task,
+                                                                  selected_generations=keys)
+            except (StorageError, sqlite3.Error):
+                self.graph_unproven.update(chunk)
+                continue
+            self.graphs.update((key[2], value) for key, value in graphs.items())
+
+    def binding(self, binding):
+        fields = ("project_id", "task_id", "execution_id", "ownership_generation", "parent_thread_id",
+                  "project_binding_generation", "project_path_hash")
+        if any(field not in binding for field in fields):
+            return None
+        if (binding["project_id"], binding["task_id"]) != (self.project_id, self.task_id):
+            return None
+        if (type(binding["ownership_generation"]) is not int or type(binding["project_binding_generation"]) is not int
+                or any(type(binding[field]) is not str for field in fields if field not in (
+                    "ownership_generation", "project_binding_generation"))):
+            return None
+        if not self.bindings_observed:
+            owners = [tuple(row) for row in self.connection.execute(
+                "SELECT execution_id,generation,actor_session_id FROM task_owner_transitions "
+                "WHERE project_id=? AND task_id=? AND state IN ('owned','completion_only')",
+                (self.project_id, self.task_id))]
+            placements = [tuple(row) for row in self.connection.execute(
+                "SELECT binding_generation,canonical_path_hash FROM project_path_binding_history WHERE project_id=?",
+                (self.project_id,))]
+            if (all(type(row[0]) is str and type(row[1]) is int and type(row[2]) is str for row in owners)
+                    and all(type(row[0]) is int and type(row[1]) is str for row in placements)):
+                self.owners, self.placements = set(owners), set(placements)
+            self.bindings_observed = True
+        if self.owners is None:
+            return None
+        return ((binding["execution_id"], binding["ownership_generation"], binding["parent_thread_id"]) in self.owners
+                and (binding["project_binding_generation"], binding["project_path_hash"]) in self.placements)
+
+
+@contextmanager
+def runner_history_snapshot(connection, project_id, task_id, last_generation):
+    """Share selected history only within this exact native read epoch."""
+    from .sqlite_admission import AdmissionConnection, read_epoch, structural_read
+    from .storage import current_schema_version
+
+    if (last_generation < 1 or not isinstance(connection, AdmissionConnection)
+            or not connection.in_transaction):
+        yield
+        return
+    with structural_read():
+        current_schema_version(connection)
+        epoch = read_epoch(connection)
+        if epoch is None:
+            yield
+            return
+        snapshot = _RunnerHistorySnapshot(connection, project_id, task_id, last_generation, epoch)
+        epoch[0].listeners.append(snapshot.observe_statement)
+        token = _history_snapshot.set(snapshot)
+        try:
+            yield
+        finally:
+            epoch[0].listeners.remove(snapshot.observe_statement)
+            _history_snapshot.reset(token)
+            snapshot.manifests = snapshot.graphs = snapshot.owners = snapshot.placements = None
+            snapshot.manifest_generations = None
+            snapshot.graph_unproven.clear()
+
+
+def _scoped_history(connection, project_id, task_id, generation=None):
+    snapshot = _history_snapshot.get()
+    if (snapshot is not None and snapshot.connection is connection
+            and (snapshot.project_id, snapshot.task_id) == (project_id, task_id)
+            and (generation is None or 1 <= generation <= snapshot.last_generation)
+            and snapshot.same_epoch()):
+        return snapshot
+    return None
 
 
 @dataclass(frozen=True)
@@ -179,6 +364,29 @@ class VerificationRunnerResolution:
     reason: str | None
     idempotency_digest: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class ProcedureResolution(VerificationRunnerResolution):
+    procedure_version: int
+    procedure_digest: str
+    binding_digest: str
+    grant_revision: str
+
+
+def candidate_provenance_statements():
+    """Isolated schema delta. Existing Plan rows retain their original encoding."""
+    columns = (
+        "procedure_version INTEGER CHECK (procedure_version IS NULL OR procedure_version = 3)",
+        "procedure_digest TEXT CHECK (length(procedure_digest) = 71)",
+        "binding_digest TEXT CHECK (length(binding_digest) = 71)",
+        """grant_revision TEXT CHECK (length(grant_revision) = 32)
+           CHECK ((plan_state='procedure' AND procedure_version IS NOT NULL AND procedure_digest IS NOT NULL
+                   AND binding_digest IS NOT NULL AND grant_revision IS NOT NULL)
+               OR (plan_state!='procedure' AND procedure_version IS NULL AND procedure_digest IS NULL
+                   AND binding_digest IS NULL AND grant_revision IS NULL))""",
+    )
+    return tuple("ALTER TABLE verification_runner_resolutions ADD COLUMN " + column for column in columns)
 
 
 @dataclass(frozen=True)
@@ -256,6 +464,8 @@ def _verification_runner_resolution_digest_projection(row: Any) -> dict[str, Any
         "trigger", "route", "reason",
     )
     try:
+        if row["plan_state"] == "procedure":
+            fields += PROCEDURE_FIELDS
         projection = {field: row[field] for field in fields}
     except (KeyError, IndexError, TypeError) as exc:
         raise _unreadable_project_state() from exc
@@ -320,17 +530,38 @@ def _runner_row_value(row: Any, value_type: type[Any]) -> Any:
         evidence_ledger_inconsistent,
     )
 
-    fields = tuple(value_type.__dataclass_fields__)
     try:
+        if value_type is VerificationRunnerResolution and "procedure_version" in row.keys():
+            if row["plan_state"] == "procedure":
+                value_type = ProcedureResolution
+            else:
+                row = dict(row)
+                if any(row.pop(key) is not None for key in PROCEDURE_FIELDS):
+                    raise evidence_ledger_inconsistent()
+        fields = tuple(value_type.__dataclass_fields__)
         if set(row.keys()) != set(fields):
             raise evidence_ledger_inconsistent()
         return value_type(**{field: row[field] for field in fields})
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
         raise evidence_ledger_inconsistent() from exc
 
 
 def _runner_resolution_value(row: Any) -> VerificationRunnerResolution:
     return _runner_row_value(row, VerificationRunnerResolution)
+
+
+def _resolution_source_valid(value: VerificationRunnerResolution, schema: int) -> bool:
+    # The procedure seal also enforces absent legacy fields and the exact procedure identity.
+    if isinstance(value, ProcedureResolution):
+        return schema == 40 and value.plan_state == "procedure"
+    return (
+        value.plan_state == "runner" and value.runner_policy_digest not in RUNNER_CANDIDATE_POLICY_DIGESTS
+        and value.plan_blob_object_id is None
+        and type(value.plan_id) is str and VERIFICATION_RUNNER_IDENTIFIER_PATTERN.fullmatch(value.plan_id)
+        and type(value.plan_version) is int and value.plan_version in RUNNER_PLAN_VERSIONS
+        and all(type(digest) is str and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                for digest in (value.plan_raw_digest, value.plan_semantic_digest, value.selected_entry_digest))
+    )
 
 
 def _runner_attempt_value(row: Any) -> VerificationRunnerAttempt:
@@ -366,6 +597,7 @@ def _validated_verification_runner_graph(
     selected_generation: tuple[str, str, int] | None = None,
     selected_task: sqlite3.Row | None = None,
     selected_history_cycle: _storage.CompletionCycle | None = None,
+    selected_generations: tuple[tuple[str, str, int], ...] | None = None,
 ) -> tuple[
     tuple[_storage._ExpectedEvidenceReference, ...],
     dict[tuple[str, str, int], dict[str, Any]],
@@ -410,8 +642,17 @@ def _validated_verification_runner_graph(
         verification_runner_sandbox_event_digest,
     )
 
+    if selected_generations is not None:
+        if (selected_generation is not None or selected_history_cycle is not None or selected_task is None
+                or type(selected_generations) is not tuple or not 1 <= len(selected_generations) <= 400
+                or any(type(key) is not tuple or len(key) != 3
+                       or key[:2] != (selected_task['project_id'], selected_task['task_id'])
+                       or type(key[2]) is not int or key[2] < 1 for key in selected_generations)
+                or len(set(selected_generations)) != len(selected_generations)):
+            raise evidence_ledger_inconsistent()
+        selected_generation = selected_generations[0]
     physical_schema_version = current_schema_version(connection)
-    if physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+    if physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
         PRIVATE_SCHEMA20_VERSION,
         PRIVATE_SCHEMA21_VERSION,
         PRIVATE_SCHEMA22_VERSION,
@@ -419,7 +660,7 @@ def _validated_verification_runner_graph(
         return (), {}
     allowed_eligibility_versions = (
         {0, 1}
-        if physical_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+        if physical_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
             PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
         }
         else {0}
@@ -427,7 +668,7 @@ def _validated_verification_runner_graph(
     if selected_generation is not None:
         project_id, task_id, target_generation = selected_generation
         if (
-            physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+            physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                 PRIVATE_SCHEMA20_VERSION, PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
             }
             or type(project_id) is not str
@@ -464,7 +705,7 @@ def _validated_verification_runner_graph(
     try:
         if selected_generation is not None:
             resolution_rows, attempt_rows, observation_rows, event_rows = _selected_runner_rows(
-                connection, selected_generation)
+                connection, selected_generation, selected_generations=selected_generations)
         else:
             resolution_rows, attempt_rows, observation_rows, event_rows = (
                 connection.execute(f'SELECT * FROM {table} ORDER BY project_id, task_id, target_generation, {_RUNNER_IDS[name]}').fetchall()
@@ -542,7 +783,10 @@ def _validated_verification_runner_graph(
                     (selected_generation[0], selected_generation[1]): (
                         selected_task_basis
                     )
-                } if selected_task["review_target_generation"] == target_generation else {}
+                } if (selected_task["review_target_generation"] == target_generation
+                      if selected_generations is None else
+                      (selected_generation[0], selected_generation[1], selected_task["review_target_generation"])
+                      in selected_generations) else {}
             else:
                 assert selected_history_cycle is not None
                 tasks = {}
@@ -581,21 +825,7 @@ def _validated_verification_runner_graph(
                 or value.target_material_digest is None
                 or SHA256_DIGEST_PATTERN.fullmatch(value.target_material_digest)
                 is None
-                or value.plan_state != "runner"
-                or value.plan_blob_object_id is not None
-                or type(value.plan_raw_digest) is not str
-                or SHA256_DIGEST_PATTERN.fullmatch(value.plan_raw_digest) is None
-                or type(value.plan_id) is not str
-                or VERIFICATION_RUNNER_IDENTIFIER_PATTERN.fullmatch(value.plan_id)
-                is None
-                or type(value.plan_version) is not int
-                or value.plan_version not in RUNNER_PLAN_VERSIONS
-                or type(value.plan_semantic_digest) is not str
-                or SHA256_DIGEST_PATTERN.fullmatch(value.plan_semantic_digest)
-                is None
-                or type(value.selected_entry_digest) is not str
-                or SHA256_DIGEST_PATTERN.fullmatch(value.selected_entry_digest)
-                is None
+                or not _resolution_source_valid(value, physical_schema_version)
                 or value.coverage != "full"
                 or type(value.step_count) is not int
                 or not 1 <= value.step_count <= 16
@@ -903,7 +1133,7 @@ def _validated_verification_runner_graph(
             current = resolutions.get((project_id, task_id, generation))
             if marker == 2:
                 if (
-                    physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                    physical_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
                     }
                     or current is None
@@ -958,7 +1188,8 @@ def _validated_verification_runner_graph(
                     ):
                         raise evidence_ledger_inconsistent()
 
-        runner_references = _runner_reference_rows(connection, selected_generation, observation_rows)
+        runner_references = _runner_reference_rows(connection, selected_generation, observation_rows,
+                                                   selected_generations=selected_generations)
         references_by_source: dict[str, sqlite3.Row] = {}
         runner_reference_keys: list[list[str]] = []
         for row in runner_references:
@@ -1013,7 +1244,7 @@ def _validated_verification_runner_graph(
                 ),
                 _validated_runner_eligibility_version=(
                     observation.gate_eligibility_version
-                    if physical_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                    if physical_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                         PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
                     }
                     else 0
@@ -1150,6 +1381,8 @@ def _verification_runner_value_dict(
 
     if not isinstance(value, value_type):
         raise evidence_ledger_inconsistent()
+    if value_type is VerificationRunnerResolution and isinstance(value, ProcedureResolution):
+        value_type = ProcedureResolution
     fields = set(value_type.__dataclass_fields__)
     return _prepared_row(value, fields)
 
@@ -1176,7 +1409,7 @@ def read_current_verification_runner_target_basis(
 
     schema_version = current_schema_version(connection)
     if (
-        schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+        schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
             PRIVATE_SCHEMA20_VERSION,
             PRIVATE_SCHEMA21_VERSION,
             PRIVATE_SCHEMA22_VERSION,
@@ -1253,7 +1486,7 @@ def read_current_verification_runner_target_basis(
         or task["review_target_runner_basis_version"] not in {0, 2}
         or (
             task["review_target_runner_basis_version"] == 2
-            and schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+            and schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                 PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
             }
         )
@@ -1343,6 +1576,73 @@ def _read_verification_runner_generation_unvalidated(
     return {"state": state, **values}
 
 
+def native_capture_generations(connection, project_id, task_id, first_generation, last_generation):
+    """Read independent native origins within the requested inclusive generation range."""
+    tables = ("artifact_manifests", "evidence_references", "verification_receipts", "review_receipts",
+              *_RUNNER_TABLES.values())
+    query = " UNION ".join(
+        f"SELECT target_generation FROM {table} WHERE project_id=:project AND task_id=:task "
+        "AND target_generation BETWEEN :first AND :last" for table in tables
+    )
+    rows = connection.execute(query + " ORDER BY target_generation", {
+            "project": project_id, "task": task_id, "first": first_generation, "last": last_generation,
+        })
+    return tuple(row[0] for row in rows)
+
+
+def original_binding_exists(connection, binding):
+    """Match historical ownership and physical placement, including pre-subject offers."""
+    snapshot = _scoped_history(connection, binding['project_id'], binding['task_id'])
+    if snapshot is not None:
+        matched = snapshot.binding(binding)
+        if matched is not None and snapshot.same_epoch():
+            return matched
+    owner = connection.execute(
+        "SELECT 1 FROM task_owner_transitions WHERE project_id=? AND task_id=? AND execution_id=? "
+        "AND generation=? AND actor_session_id=? AND state IN ('owned','completion_only')",
+        tuple(binding[k] for k in ("project_id", "task_id", "execution_id", "ownership_generation", "parent_thread_id"))).fetchone()
+    placement = connection.execute(
+        "SELECT 1 FROM project_path_binding_history WHERE project_id=? AND binding_generation=? AND canonical_path_hash=?",
+        tuple(binding[k] for k in ("project_id", "project_binding_generation", "project_path_hash"))).fetchone()
+    return owner is not None and placement is not None
+
+
+def read_generation_manifest(connection, project_id, task_id, generation, *, retain_entries=False):
+    """Validate a capture and its Reference even when no Runner resolution survives."""
+    snapshot = _scoped_history(connection, project_id, task_id, generation)
+    if snapshot is not None:
+        if snapshot.manifests is None:
+            snapshot.prepare_manifests()
+        if snapshot.same_epoch():
+            if generation not in snapshot.manifest_generations:
+                return None
+            if (record := snapshot.manifests.get(generation)) is not None:
+                return replace(record, row=dict(record.row), entries=record.entries if retain_entries else None)
+    from .evidence_repository import (_validate_artifact_manifest_storage, _validated_authority_context,
+                                      validate_manifest_evidence_references)
+    from .storage import evidence_ledger_inconsistent
+
+    key = project_id, task_id, generation
+    rows = connection.execute(
+        "SELECT artifact_manifest_id,authority_snapshot_id FROM artifact_manifests "
+        "WHERE project_id=? AND task_id=? AND target_generation=? LIMIT 2", key).fetchall()
+    references = connection.execute(
+        "SELECT source_id FROM evidence_references WHERE project_id=? AND task_id=? "
+        "AND target_generation=? AND (source_kind='artifact_manifest' OR source_id GLOB 'tg_artifact_manifest_*') LIMIT 2",
+        key).fetchall()
+    if not rows and not references:
+        return None
+    if len(rows) != 1 or len(references) != 1 or rows[0][0] != references[0][0]:
+        raise evidence_ledger_inconsistent()
+    manifest_id, snapshot_id = rows[0]
+    authority = _validated_authority_context(connection, snapshot_ids={snapshot_id})
+    manifests, _ = _validate_artifact_manifest_storage(connection, snapshots=authority.snapshots,
+                                                       links=authority.links, manifest_ids={manifest_id},
+                                                       retain_entries=retain_entries)
+    validate_manifest_evidence_references(connection, manifests=manifests, selected_project_id=project_id)
+    return manifests[manifest_id]
+
+
 def read_verification_runner_generation_locked(
     connection: sqlite3.Connection,
     *,
@@ -1366,6 +1666,13 @@ def read_verification_runner_generation_locked(
         or target_generation < 1
     ):
         raise evidence_ledger_inconsistent()
+    snapshot = _scoped_history(connection, project_id, task_id, target_generation)
+    if snapshot is not None:
+        if snapshot.graphs is None:
+            snapshot.prepare_graphs()
+        if snapshot.graph_coverage and target_generation not in snapshot.graph_unproven and snapshot.same_epoch():
+            graph = snapshot.graphs.get(target_generation)
+            return dict(graph) if graph is not None else None
     from task_governance_tool.storage import _read_validated_current_task_row
     task = _read_validated_current_task_row(connection, project_id=project_id, task_id=task_id)
     if task is None:
@@ -1424,8 +1731,9 @@ def _read_current_verification_runner_gate_snapshot(
     *,
     project_id: str,
     task_id: str,
-) -> dict[str, Any]:
-    """Return validated current Runner graph facts without selecting an outcome."""
+    for_capture: bool,
+):
+    """Validate the addressed graph, retaining its approval only for this read."""
 
     from task_governance_tool.storage import (
         PRIVATE_SCHEMA21_VERSION,
@@ -1437,7 +1745,7 @@ def _read_current_verification_runner_gate_snapshot(
 
 
     if (
-        current_schema_version(connection) not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+        current_schema_version(connection) not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
             PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
         }
         or type(project_id) is not str
@@ -1455,6 +1763,8 @@ def _read_current_verification_runner_gate_snapshot(
         raise evidence_ledger_inconsistent()
     marker = task["review_target_runner_basis_version"]
     target_generation = task["review_target_generation"]
+    if for_capture and type(marker) is int and marker == 0:
+        return None, None
     if marker != 2 or type(target_generation) is not int or target_generation < 1:
         raise evidence_ledger_inconsistent()
     generation_key = (project_id, task_id, target_generation)
@@ -1484,6 +1794,24 @@ def _read_current_verification_runner_gate_snapshot(
         acceptance_criterion_id=manifest["acceptance_criterion_id"],
     )
     basis_matches = current_basis == expected_basis
+    validated = None
+    if isinstance(resolution, ProcedureResolution):
+        from .runner_procedure_store import read
+
+        # The current approval is needed for evidence. New execution rights
+        # and changes of selection alone do not alter a recorded result.
+        approved = read(connection, project_id, task_id)
+        basis_matches = basis_matches and (
+            approved is not None and approved.approval == "approved"
+            and approved.basis == (
+                resolution.contract_revision, resolution.verification_criterion_id,
+                resolution.verification_criterion_digest,
+            )
+            and approved.digest == resolution.procedure_digest
+            and len(approved.procedure.steps) == resolution.step_count
+        )
+        if basis_matches:
+            validated = (approved, approved.basis)
 
     observation = generation["observation"]
     reference: dict[str, Any] | None = None
@@ -1534,16 +1862,21 @@ def _read_current_verification_runner_gate_snapshot(
         "reference": reference,
         "criterion_link": criterion_link,
         "storage_token": storage_token,
-    }
+    }, validated
 
 
-def read_current_verification_runner_gate_snapshot(
+def read_execution_snapshot(
     connection: sqlite3.Connection,
     *,
     project_id: str,
     task_id: str,
-) -> dict[str, Any]:
-    """Return one exact graph or the established unreadable-state failure."""
+    for_capture: bool = False,
+):
+    """Return the current graph and any validated procedure in the caller's snapshot.
+
+    Only a fresh capture permits a Task without a Runner marker. A required
+    graph is never optional, including when its entire row set is missing.
+    """
 
     from task_governance_tool.storage import (
         StorageError,
@@ -1556,11 +1889,23 @@ def read_current_verification_runner_gate_snapshot(
             connection,
             project_id=project_id,
             task_id=task_id,
+            for_capture=for_capture,
         )
     except StorageError as exc:
         if exc.code in {"database_busy", "project_state_unreadable"}:
             raise
         raise _unreadable_project_state() from exc
+
+
+def read_current_verification_runner_gate_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    task_id: str,
+) -> dict[str, Any]:
+    """Keep procedure contents and mutable selection out of gate evidence."""
+    snapshot, _ = read_execution_snapshot(connection, project_id=project_id, task_id=task_id)
+    return snapshot
 
 
 def require_current_verification_runner_selection(

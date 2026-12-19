@@ -114,6 +114,20 @@ class DispatchPageTests(unittest.TestCase):
                         self.assertEqual([f["initial_turn_id"] for f in facts], list(children))
                         self.assertTrue(all(f["initial_observation"]["item_count"] == 5 for f in facts))
 
+    def test_public_wait_timing_metadata_does_not_establish_dispatch_order(self):
+        wait = legacy_wait(model=None, reasoningEffort=None, agentsStates={})
+        timestamps = dict(startedAtMs=1795363746277, completedAtMs=1795363791286)
+        first, second = activity("a", A), activity("b", B)
+        for route in ("paged", "whole"):
+            for timing in ({}, {"startedAtMs": None}, {"completedAtMs": 0},
+                           {"startedAtMs": -1, "completedAtMs": None},
+                           timestamps):
+                with self.subTest(route=route, timing=timing):
+                    facts = self.observe_history(route, [{**wait, **timing}, first, second], (A, B))
+                    self.assertEqual([fact["dispatch_id"] for fact in facts], ["a", "b"])
+            with self.subTest(route=route, placement="after start"), self.assertRaises(AnswerError):
+                self.observe_history(route, [first, {**wait, **timestamps}, second], (A, B))
+
     def test_missing_dispatch_preserves_other_reviewers_failure_across_readers(self):
         for route in ("whole", "paged"):
             for handles in (False, True):
@@ -150,6 +164,8 @@ class DispatchPageTests(unittest.TestCase):
             dict(senderThreadId=A), dict(receiverThreadIds=None), dict(receiverThreadIds=[A]),
             dict(status="inProgress"), dict(tool="sendInput"), dict(prompt="send"),
             dict(unknownEffect=True), dict(truncated=True), dict(id="a"))]
+        for key in ("startedAtMs", "completedAtMs"):
+            invalid.extend(legacy_wait(**{key: value}) for value in (True, "1234", 1.5, -(2**63) - 1, 2**63))
         invalid.append({k:v for k,v in legacy_wait().items() if k != "receiverThreadIds"})
         cases = [([item, start, second], None) for item in invalid]
         cases.extend([([start, legacy_wait(), second], None),

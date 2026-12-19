@@ -121,6 +121,92 @@ class ReviewerResolutionTests(unittest.TestCase):
         self.assertEqual("opaque-one", call.call_args_list[1].args[1]["cursor"])
         self.assertNotIn("cursor", call.call_args_list[-1].args[1])
 
+    def test_partial_current_items_cannot_select_current_or_older_reviewer(self):
+        older = dispatch_result((self.path, OTHER), turn_id=OTHER)
+        for reference in (self.path, self.second):
+            with self.subTest(reference=reference):
+                current = dispatch_result((reference, CHILD), cursor="older-turn")
+                current["turns"][0]["nextItemCursor"] = "older-current-items"
+                instance = adapter(Path("unused"), reviewer_ids=[self.path])
+                with mock.patch.object(instance, "_json_call", side_effect=[current, older, current]) as call:
+                    with self.assertRaisesRegex(host.HostAdapterError, "invalid_host_response"):
+                        instance.resolve_reviewer_ids()
+                    self.assertEqual(call.call_count, 2)
+                    self.assertEqual(call.call_args.args[1]["itemCursor"], "older-current-items")
+                    self.assertNotIn("cursor", call.call_args.args[1])
+                with mock.patch.object(instance, "_json_call", return_value=current):
+                    self.assertEqual(instance.read_parent(), host.ChildTurn(PARENT, TURN, "inProgress", "active"))
+
+    def test_item_continuation_precedes_older_turn_and_final_read_checks_active_head(self):
+        current = dispatch_result((self.path, CHILD), cursor="older-turn")
+        current["turns"][0].update(nextItemCursor="older-items")
+        tail = {"threadId": PARENT, "turnId": TURN, "nextItemCursor": None,
+                "items": [{"type": "agentMessage", "id": "older-item"}]}
+        older = dispatch_result((self.second, OTHER), turn_id=OTHER)
+        head = dispatch_result((self.path, CHILD))
+        head["turns"][0]["nextItemCursor"] = "older-items"
+        responses = [current, tail, older, current, tail, head]
+        result, call = self.resolve([self.second, self.path], responses)
+        self.assertEqual(result, (OTHER, CHILD))
+        self.assertEqual(call.call_args_list[1].args[1], {"threadId": PARENT, "hostId": "local",
+            "includeOutputs": False, "maxOutputCharsPerItem": 1, "itemCursor": "older-items", "itemLimit": 100})
+        self.assertEqual(call.call_args_list[2].args[1]["cursor"], "older-turn")
+        self.assertEqual(call.call_args_list[-1].args[1]["itemLimit"], 100)
+        advanced = copy.deepcopy(head)
+        advanced_items = advanced["turns"][0]["items"]
+        advanced_items.append({"type": "mcpToolCall", "id": "new-read"})
+        self.assertEqual(self.resolve([self.second, self.path], responses[:-1] + [advanced])[0],
+                         (OTHER, CHILD))
+        advanced_items.append(dict(advanced_items[0], id="reassignment", agentThreadId=OTHER))
+        with self.assertRaisesRegex(host.HostAdapterError, "reviewer_identity_ambiguous"):
+            self.resolve([self.second, self.path], responses[:-1] + [advanced])
+        for altered in (dict(head["turns"][0]["items"][0], agentThreadId=OTHER),
+                        {"id": head["turns"][0]["items"][0]["id"], "type": "reasoning"}):
+            changed = copy.deepcopy(head)
+            changed["turns"][0]["items"] = [altered]
+            with self.assertRaises(host.HostAdapterError):
+                self.resolve([self.second, self.path], responses[:-1] + [changed])
+        for change in ({"id": "newer-item"}, {"id": None}):
+            moved = copy.deepcopy(head)
+            moved["turns"][0]["items"][0].update(change)
+            with self.assertRaises(host.HostAdapterError):
+                self.resolve([self.second, self.path], responses[:-1] + [moved])
+
+    def test_incomplete_or_conflicting_item_pages_cannot_publish_an_early_match(self):
+        current = dispatch_result((self.path, CHILD))
+        current["turns"][0]["nextItemCursor"] = "previous"
+        activity = dict(current["turns"][0]["items"][0], id="separate", agentThreadId=OTHER)
+        tail = {"threadId": PARENT, "turnId": TURN, "items": [activity], "nextItemCursor": None}
+        for change in ({}, {"turnId": OTHER}, {"threadId": CHILD}, {"nextItemCursor": "previous"},
+                       {"items": []}, {"items": current["turns"][0]["items"]}):
+            instance = adapter(Path("unused"), reviewer_ids=[self.path])
+            with self.subTest(change=change), mock.patch.object(instance, "_json_call",
+                    side_effect=[current, dict(tail, **change)]) as call:
+                with self.assertRaises(host.HostAdapterError):
+                    instance.resolve_reviewer_ids()
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(instance.reviewer_ids, (self.path,))
+                self.assertEqual(instance._validated_dispatch_pages, [])
+
+    def test_item_page_budget_and_failure_preserve_unconfirmed_identity(self):
+        current = dispatch_result((self.path, CHILD))
+        current["turns"][0]["nextItemCursor"] = "0"
+        tails = [dict(threadId=PARENT, turnId=TURN, items=[dict(type="reasoning", id=str(n))],
+                      nextItemCursor=str(n + 1)) for n in range(host.MAX_REVIEWER_LOOKUP_PAGES - 1)]
+        instance = adapter(Path("unused"), reviewer_ids=[self.path])
+        with mock.patch.object(instance, "_json_call", side_effect=[current, *tails]) as call:
+            with self.assertRaises(host.HostAdapterError):
+                instance.resolve_reviewer_ids()
+            self.assertEqual(call.call_count, host.MAX_REVIEWER_LOOKUP_PAGES)
+        oversized = host.HostAdapterError("host_call_failed", operation="read_thread",
+            boundary_reason="host_response_frame_limit", termination="confirmed")
+        instance.item_reader = mock.Mock()
+        with mock.patch.object(instance, "_json_call", side_effect=[current, oversized]):
+            with self.assertRaises(host.HostAdapterError) as caught:
+                instance.resolve_reviewer_ids()
+        self.assertIs(caught.exception, oversized)
+        instance.item_reader.assert_not_called()
+
     def test_ambiguous_same_turn_and_duplicate_resolved_aliases_fail(self):
         cases = [([self.path], dispatch_result((self.path, CHILD), (self.path, OTHER))),
                  ([self.path, self.second], dispatch_result((self.path, CHILD), (self.second, CHILD))),
@@ -243,10 +329,26 @@ class ParserTests(unittest.TestCase):
         for state in ["failed", "interrupted", "inProgress"]:
             value = read_result()
             value["turns"][0]["status"] = state
-            value["turns"][0]["error"] = {"message": SECRET}
+            if state != "inProgress":
+                value["turns"][0]["error"] = {"message": SECRET}
             result = host.parse_read_thread(value, CHILD)
             self.assertEqual(result.status, state)
             self.assertNotIn(SECRET, repr(result))
+
+    def test_contradictory_turn_error_is_rejected_before_status_projection(self):
+        for state, thread in (("completed", "idle"), ("completed", "notLoaded"), ("inProgress", "active")):
+            for error in ({}, {"message": SECRET}):
+                read = read_result()
+                wait = wait_result()
+                for item, current in ((read, read["turns"][0]), (wait["polls"][0], wait["polls"][0]["latestTurn"])):
+                    item["thread"]["status"]["type"] = thread
+                    current.update(status=state, error=error)
+                for parse, value, expected in ((host.parse_read_thread, read, CHILD),
+                                               (host.parse_wait_threads, wait, [CHILD])):
+                    with self.subTest(state=state, thread=thread, parser=parse.__name__):
+                        with self.assertRaises(host.HostAdapterError) as caught:
+                            parse(value, expected)
+                        self.assertNotIn(SECRET, str(caught.exception))
 
     def test_closed_read_schema_rejects_unknown_or_misbound_results(self):
         mutations = [lambda x: x.update(schemaVersion=True), lambda x: x.update(schemaVersion=2),
@@ -261,6 +363,25 @@ class ParserTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(host.HostAdapterError) as caught:
                 host.parse_read_thread(value, CHILD)
             self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_thread_configuration_metadata_is_typed_optional_and_not_runtime_provenance(self):
+        expected = host.parse_read_thread(read_result(), CHILD)
+        for metadata in ({"model": "gpt-6.1-sol", "reasoningEffort": "high"},
+                         {"model": None, "reasoningEffort": None}, {"model": ""},
+                         {"reasoningEffort": "future-effort"}):
+            value = read_result()
+            value["thread"].update(metadata)
+            self.assertEqual(host.parse_read_thread(value, CHILD), expected)
+        for field in ("model", "reasoningEffort"):
+            for invalid in (False, 1, [], {}, "x" * 4097):
+                value = read_result()
+                value["thread"][field] = invalid
+                with self.subTest(field=field, value=type(invalid).__name__), self.assertRaises(host.HostAdapterError):
+                    host.parse_read_thread(value, CHILD)
+        value = read_result()
+        value["thread"].update(model="gpt-6.1-sol", reasoningEffort="high", unknown=SECRET)
+        with self.assertRaises(host.HostAdapterError):
+            host.parse_read_thread(value, CHILD)
 
     def test_wait_partial_errors_missing_polls_and_duplicate_children_are_unknown(self):
         mutations = [lambda x: x.update(errors=[{"message": SECRET}]), lambda x: x.update(polls=[]),

@@ -74,6 +74,21 @@ class FinalizationContinuationRepositoryTests(unittest.TestCase):
         self.assertEqual(self.repo.read_rounds()[1].registration,"succeeded")
         self.assertEqual(self.append(round_record(2)),second)
 
+    def test_all_rounds_and_candidate_share_original_subject(self):
+        subject = "Keep the reviewed subject"
+        self.initialize(root_record(commit_message=subject))
+        for changed in (None, "Replace the reviewed subject"):
+            with self.subTest(changed=changed), self.assertRaises(RepositoryError):
+                self.append(replace(round_record(), commit_message=changed))
+            self.assertEqual(self.repo.read().commit_message, subject)
+        self.append(replace(round_record(), commit_message=subject))
+        with self.repo.serial() as lease:
+            with self.assertRaises(RepositoryError):
+                self.repo.advance(lease, commit_message="replace")
+        with self.assertRaises(RepositoryError):
+            self.append(round_record())
+        self.assertEqual([row.commit_message for row in self.repo.read_rounds()], [subject, subject])
+
     def test_round_history_is_decoded_once_per_snapshot_and_after_mutation(self):
         from task_governance_tool import review_finalization_continuation_repository as continued
         self.initialize()

@@ -26,6 +26,7 @@ from task_governance_tool.artifact_lock import (
     ArtifactLockError,
     zero_wait_artifact_lock,
 )
+from task_governance_tool.sqlite_connection import canonical_restore_guard
 from task_governance_tool.backup_metadata_repository import (
     MAX_BACKUP_INTERVAL_MINUTES,
     MAX_BACKUP_GENERATIONS,
@@ -56,6 +57,7 @@ from task_governance_tool.storage import (
     connect_readonly,
     current_schema_version,
     missing_migration_versions,
+    read_backup_preview_task_ids,
     schema_objects_inconsistent_with_version,
     utc_now,
     validate_current_database,
@@ -373,7 +375,16 @@ def _validate_publication_source(
         # same snapshot. Keep common structure, binding and project metadata
         # here without running that audit twice.
         validate_current_database(connection, target, operation_local=True)
-    if version == 37:
+    if version == 40:
+        from task_governance_tool.schema_collection_task_indexes import validate_storage
+        validate_storage(connection, _privacy_success_cache=privacy_success_cache)
+    elif version == 39:
+        from task_governance_tool.schema_verification_procedures import validate_storage
+        validate_storage(connection, _privacy_success_cache=privacy_success_cache)
+    elif version == 38:
+        from task_governance_tool.schema_integrated_subject import validate_storage
+        validate_storage(connection, _privacy_success_cache=privacy_success_cache)
+    elif version == 37:
         from task_governance_tool.schema_evidence_reference_index import validate_storage
         validate_storage(connection, _privacy_success_cache=privacy_success_cache)
     elif version == 36:
@@ -446,7 +457,16 @@ def _recovery_content_valid(
     privacy_success_cache: set[tuple[str, str, str]] | None = None,
 ) -> bool:
     try:
-        if version == 37:
+        if version == 40:
+            from task_governance_tool.schema_collection_task_indexes import validate_storage
+            validate_storage(connection, recovery=True, _privacy_success_cache=privacy_success_cache)
+        elif version == 39:
+            from task_governance_tool.schema_verification_procedures import validate_storage
+            validate_storage(connection, recovery=True, _privacy_success_cache=privacy_success_cache)
+        elif version == 38:
+            from task_governance_tool.schema_integrated_subject import validate_storage
+            validate_storage(connection, recovery=True, _privacy_success_cache=privacy_success_cache)
+        elif version == 37:
             from task_governance_tool.schema_evidence_reference_index import validate_storage
             validate_storage(connection, recovery=True, _privacy_success_cache=privacy_success_cache)
         elif version == 36:
@@ -693,6 +713,8 @@ def select_managed_backup_for_recovery(
 def inspect_backup_setup_state(
     target: DatabaseTarget,
     expected: "ManagedBackupObservation",
+    *,
+    preview_task_ids: bool = False,
 ) -> SetupStorageState:
     """Read planning policy from the exact selected immutable source snapshot."""
     from .backup_validation import artifact_snapshot
@@ -723,6 +745,8 @@ def inspect_backup_setup_state(
             schema_version=version,
             needs_initialize=False,
             needs_migration=version < SCHEMA_VERSION,
+            task_ids=(read_backup_preview_task_ids(connection, target.project.project_id)
+                      if preview_task_ids else None),
             maintenance_enabled=bool(maintenance is not None and maintenance.enabled),
             backup_interval_minutes=(maintenance.backup_interval_minutes
                                      if maintenance is not None else None),
@@ -1060,25 +1084,29 @@ def restore_managed_backup(
 
         with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
-        if target.canonical_fixed:
-            if expected_recovery is None:
+        with canonical_restore_guard(target, restoring=True):
+            if target.canonical_fixed:
+                if expected_recovery is None:
+                    raise _restore_failure()
+                _require_fixed_recovery_state(
+                    target,
+                    candidate,
+                    expected_recovery,
+                )
+            else:
+                _require_recovery_inventory(target, candidate)
+            if (
+                _directory_identity(parent) != parent_identity
+                or _file_identity(temporary) is None
+                or target.db_path.exists()
+                or target.db_path.is_symlink()
+                or _canonical_rollback_journal_present(target)
+            ):
                 raise _restore_failure()
-            _require_fixed_recovery_state(
-                target,
-                candidate,
-                expected_recovery,
-            )
-        else:
-            _require_recovery_inventory(target, candidate)
-        if (
-            _directory_identity(parent) != parent_identity
-            or _file_identity(temporary) is None
-            or target.db_path.exists()
-            or target.db_path.is_symlink()
-            or _canonical_rollback_journal_present(target)
-        ):
-            raise _restore_failure()
-        os.link(temporary, target.db_path)
+            from .review_effect_scope import invalidate_project_effects
+
+            invalidate_project_effects(target)
+            os.link(temporary, target.db_path)
         return source_version
     except StorageError as exc:
         if exc.code == "setup_restore_failed":

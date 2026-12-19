@@ -1,10 +1,11 @@
 """Bounded operational intent and reconciliation reads; no new core schema.
 
 The lease spans independent effects, never a core or operational transaction.
-Only structural references, hashes, IDs and phases enter this journal.
+Alongside structural bindings, hashes, IDs, observations and phases, a new
+integrated preparation retains the caller's commit subject.
 """
 
-from contextlib import contextmanager, closing
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -12,11 +13,12 @@ import re
 import sys
 import time
 
-from .review_wait_runtime.review_wait_repository import ReviewWaitRepository, RepositoryError, _missing, _identity
+from .review_wait_runtime.review_wait_repository import ReviewWaitRepository, RepositoryError, _missing, _identity, review_read
 from .review_wait_runtime.review_wait_basis import parse_basis
 from .session_identity import is_session_id
+from .review_finalization_basis import valid_commit_message
 from .completion import FULL_GIT_OBJECT_ID
-from .storage import connect_initialized_readonly
+from .storage import connect_initialized_readonly, current_schema_version
 from . import review_session_repository
 
 
@@ -25,8 +27,16 @@ _SCHEMA = {
     "intent": "CREATE TABLE intent (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), payload TEXT NOT NULL CHECK(length(payload) <= 32768))",
 }
 _PHASES = {"not_started": 0, "dispatching": 1, "succeeded": 2}
-_REVIEWER_BLOCKERS = {None, "finalization_reviewer_failed", "finalization_reviewer_unknown",
+PENDING_REVIEWER = "finalization_reviewer_pending"
+LOST_REVIEWER = "finalization_reviewer_lost"
+_REVIEWER_BLOCKERS = {None, PENDING_REVIEWER, LOST_REVIEWER, "finalization_reviewer_failed", "finalization_reviewer_unknown",
                      "finalization_reviewer_mismatch"}
+
+
+def public_reviewer_blocker(blocker):
+    if blocker in (PENDING_REVIEWER, LOST_REVIEWER):
+        return "finalization_reviewer_unknown"
+    return blocker
 
 
 @dataclass(frozen=True)
@@ -51,9 +61,17 @@ class FinalizationRecord:
     retained_receipt_ids: tuple[str, ...] = ()
     original_locations: tuple[tuple[str, str], ...] = ()
     replaced_registration_round: int | None = None
+    commit_message: str | None = None
+    manual_commit: str | None = None
+
+    @property
+    def published_commit(self):
+        return (self.manual_commit or self.candidate) if self.commit == "succeeded" else None
 
     def __post_init__(self):
         try:
+            if self.commit_message is not None and not valid_commit_message(self.commit_message):
+                raise ValueError
             parse_basis(json.dumps({"ok": True, "status": "review_wait_basis", "basis": self.basis}).encode(),
                         wait_id="finalization", task_id=self.basis["task_id"], parent_thread_id=self.basis["parent_thread_id"])
             if self.basis["target_kind"] != "git_snapshot":
@@ -102,11 +120,19 @@ class FinalizationRecord:
                 raise ValueError
             if self.registration == "succeeded" and len(self.receipt_ids) != len(self.originals):
                 raise ValueError
+            if self.registration != "succeeded" and self.receipt_ids:
+                raise ValueError
+            if self.registration == "not_started" and (self.original_locations or self.retained_receipt_ids):
+                raise ValueError
             if any(not re.fullmatch(r"tg_review_receipt_[a-f0-9]{16}", value) for value in self.receipt_ids):
                 raise ValueError
             if self.candidate is not None and not FULL_GIT_OBJECT_ID.fullmatch(self.candidate):
                 raise ValueError
-            if self.commit != "not_started" and ((not continued and self.registration != "succeeded") or self.candidate is None):
+            if self.manual_commit is not None and (not FULL_GIT_OBJECT_ID.fullmatch(self.manual_commit)
+                                                    or self.commit != "succeeded"):
+                raise ValueError
+            if self.commit != "not_started" and ((not continued and self.registration != "succeeded")
+                                                 or (self.manual_commit or self.candidate) is None):
                 raise ValueError
             if self.completion != "not_started" and self.commit != "succeeded":
                 raise ValueError
@@ -132,6 +158,13 @@ class FinalizationRecord:
             raise RepositoryError("invalid_snapshot") from None
 
 
+def require_dispatch_inventory(record, locations, retained):
+    """An existing reservation must match even when one inventory is empty."""
+    if (record.receipt_ids or record.original_locations != locations
+            or record.retained_receipt_ids != retained):
+        raise RepositoryError("finalization_registration_incomplete")
+
+
 def validate_reviewer_observations(observations, *, allow_empty=False):
     if type(observations) is not tuple or not (0 if allow_empty else 1) <= len(observations) <= 8:
         raise RepositoryError("invalid_snapshot")
@@ -150,6 +183,10 @@ def _encode(record):
     # Revalidate mutable nested mappings before every durable write.
     FinalizationRecord(**asdict(record))
     value = asdict(record)
+    if record.commit_message is None:
+        value.pop("commit_message")
+    if record.manual_commit is None:
+        value.pop("manual_commit")
     if record.replaced_registration_round is None:
         value.pop("replaced_registration_round")
     if record.continuation_id is None:
@@ -159,6 +196,25 @@ def _encode(record):
     if len(raw) > 32768:
         raise RepositoryError("invalid_snapshot")
     return raw
+
+
+def require_effect_capacity(record):
+    """Check encoded widths before dispatch, including the later receipts and published candidate."""
+    if record.commit_message is None and record.continuation_id is None:
+        return
+    payload = json.loads(_encode(record))
+    # A continuation may submit captured originals from earlier rounds.
+    # Each new receipt can require its own durable reviewer observation.
+    slots = len(record.originals) or len(record.result_paths)
+    # These strings only measure the wire widths. No projected ID or stage is stored.
+    payload.update(originals=[["x" * 36, "x" * 64]] * slots,
+                   receipt_ids=["tg_review_receipt_" + "x" * 16] * slots, candidate="x" * 64,
+                   reviewer_observations=[["x" * 36, "x" * 256, "interrupted"]] * slots,
+                   reviewer_blocker="finalization_reviewer_mismatch",
+                   registration="dispatching", commit="dispatching", completion="dispatching",
+                   manual_commit="x" * 64)
+    if len(json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))) > 32768:
+        raise RepositoryError("invalid_snapshot")
 
 
 class FinalizationRepository(ReviewWaitRepository):
@@ -243,36 +299,50 @@ class FinalizationRepository(ReviewWaitRepository):
         with self._connection() as connection:
             return self._load(connection)
 
-    def advance(self, lease, **changes):
+    def advance(self, lease, *, observed_completion=None, observed_registration=False, **changes):
         lease._check()
         if not set(changes) <= {"registration", "commit", "completion", "originals", "receipt_ids", "candidate",
-                               "reviewer_observations", "reviewer_blocker", "retained_receipt_ids", "original_locations"}:
+                               "retained_receipt_ids", "original_locations", "manual_commit"}:
             raise RepositoryError("state_transition_invalid")
         with self._connection(write=True) as connection:
             before, parts = self._load(connection, with_parts=True)
             after = replace(before, **changes)
+            if changes.get("registration") == "dispatching":
+                require_effect_capacity(after)
             for name in ("registration", "commit", "completion"):
+                if (name == "registration" and observed_registration and before.registration == "not_started"
+                        and after.registration == "succeeded"):
+                    continue
+                if (name == "commit" and before.commit == "not_started"
+                        and after.commit == "succeeded" and after.manual_commit is not None):
+                    # A fresh ref observation can recognize a completed manual effect.
+                    continue
+                if (name == "completion" and before.completion == "not_started"
+                        and after.completion == "succeeded"
+                        and observed_completion == after.published_commit):
+                    # The native completion writer may have already finished.
+                    continue
                 if not 0 <= _PHASES[getattr(after, name)] - _PHASES[getattr(before, name)] <= 1:
                     raise RepositoryError("state_transition_invalid")
-            for name in ("originals", "receipt_ids", "candidate", "retained_receipt_ids", "original_locations"):
+            if before.manual_commit is None and after.manual_commit is not None and before.commit != "not_started":
+                raise RepositoryError("state_transition_invalid")
+            if before.registration == "dispatching":
+                require_dispatch_inventory(before, after.original_locations, after.retained_receipt_ids)
+            for name in ("originals", "receipt_ids", "candidate", "retained_receipt_ids", "original_locations", "manual_commit"):
                 if getattr(before, name) and getattr(before, name) != getattr(after, name):
                     raise RepositoryError("state_transition_invalid")
-            if before.reviewer_blocker is not None and after.reviewer_blocker != before.reviewer_blocker:
-                raise RepositoryError("state_transition_invalid")
-            if before.reviewer_observations:
-                retained = {item[0]: item for item in after.reviewer_observations}
-                if any(old[0] not in retained or old[:2] != retained[old[0]][:2]
-                       or old[2] != "completed" and old != retained[old[0]]
-                       for old in before.reviewer_observations):
-                    raise RepositoryError("state_transition_invalid")
-            if parts is not None:
-                from .review_finalization_continuation_repository import save_view
-                save_view(connection, before, after, admitted_parts=parts)
-            else:
-                if after.continuation_id is not None or after.original_locations or after.retained_receipt_ids:
-                    raise RepositoryError("state_transition_invalid")
-                connection.execute("UPDATE intent SET payload = ? WHERE singleton = 1", (_encode(after),))
+            self._save(connection, before, after, parts)
             return after
+
+    @staticmethod
+    def _save(connection, before, after, parts):
+        if parts is not None:
+            from .review_finalization_continuation_repository import save_view
+            save_view(connection, before, after, admitted_parts=parts)
+        else:
+            if after.continuation_id is not None or after.original_locations or after.retained_receipt_ids:
+                raise RepositoryError("state_transition_invalid")
+            connection.execute("UPDATE intent SET payload = ? WHERE singleton = 1", (_encode(after),))
 
     def append_round(self, lease, record):
         from .review_finalization_continuation_repository import append
@@ -281,66 +351,243 @@ class FinalizationRepository(ReviewWaitRepository):
             return append(connection, record)
 
     def read_rounds(self):
-        with self._connection() as connection:
-            current, parts = self._load(connection, with_parts=True)
-            return parts[1] if parts is not None else (current,)
+        return self.read_with_rounds()[1]
 
-    def observe_reviewers(self, lease, observations):
-        """Persist exact terminal observations; failed/unknown turns never become PASS on retry."""
-        validate_reviewer_observations(observations)
-        before = self.read()
-        blocker = before.reviewer_blocker
-        retained = {item[0]: item for item in before.reviewer_observations}
-        original_ids = {item[0] for item in before.originals}
-        for item in observations:
-            old = retained.get(item[0])
-            if ((old is not None and old[:2] != item[:2])
-                    or original_ids and item[0] not in original_ids):
-                return self.advance(lease, reviewer_blocker=blocker or "finalization_reviewer_mismatch")
-            retained[item[0]] = old if old is not None and old[2] != "completed" else item
-        observations = tuple(sorted(retained.values()))
-        if any(item[2] in ("failed", "interrupted") for item in observations):
-            blocker = blocker or "finalization_reviewer_failed"
-        elif any(item[2] == "unknown" for item in observations):
-            blocker = blocker or "finalization_reviewer_unknown"
-        if (observations, blocker) == (before.reviewer_observations, before.reviewer_blocker):
+    def read_with_rounds(self, *, observation=False):
+        with self._connection(observation=observation) as connection:
+            current, parts = self._load(connection, with_parts=True)
+            return current, parts[1] if parts is not None else (current,)
+
+    def read_initial_observation(self):
+        """Read the original intent without treating a newer round as its result."""
+        with self._connection(observation=True) as connection:
+            current, parts = self._load(connection, with_parts=True)
+            return parts[1][0] if parts is not None else current
+
+    def _update_reviewers(self, lease, transition, *, expected=None):
+        """Compare and merge only against the current round inside this write."""
+        lease._check()
+        with self._connection(write=True) as connection:
+            before, parts = self._load(connection, with_parts=True)
+            if expected is not None and before != expected:
+                raise RepositoryError("review_continuation_conflict")
+            after = transition(before)
+            if after != before:
+                self._save(connection, before, after, parts)
+            return after
+
+    def reserve_reviewer(self, lease, reviewer, turn, *, expected=None):
+        """Return a one-use settlement bound to this fresh reservation and pair."""
+        validate_reviewer_observations(((reviewer, turn, "unknown"),))
+
+        def reserve(before):
+            if before.reviewer_blocker is not None:
+                raise RepositoryError("state_transition_invalid")
+            return replace(before, reviewer_blocker=PENDING_REVIEWER)
+
+        pending = self._update_reviewers(lease, reserve, expected=expected)
+        consumed = False
+
+        def finish(current_lease, observation, *, mismatch=False):
+            nonlocal consumed
+            if consumed or (observation is not None and observation[:2] != (reviewer, turn)):
+                raise RepositoryError("state_transition_invalid")
+            consumed = True
+            rows = () if observation is None else (observation,)
+            validate_reviewer_observations(rows, allow_empty=True)
+
+            def settle(before):
+                if before != pending:
+                    raise RepositoryError("state_transition_invalid")
+                # Only this closure may release the pending read, including
+                # an unfinished child or permission loss before host I/O.
+                return _merge_reviewers(before, rows, mismatch, settling=True)
+
+            return self._update_reviewers(current_lease, settle)
+
+        return pending, finish
+
+    def reviewer_unavailable(self, lease):
+        """No known pair. A named successor must never retire this failure."""
+        def unavailable(before):
+            blocker = "finalization_reviewer_unknown" if (
+                before.reviewer_blocker is None or _unattributed(before)
+            ) else LOST_REVIEWER
+            return replace(before, reviewer_blocker=blocker)
+
+        return self._update_reviewers(lease, unavailable)
+
+    def observe_reviewers(self, lease, observations, *, mismatch=False, expected=None):
+        """An independent observation cannot settle another driver's reservation."""
+        validate_reviewer_observations(observations, allow_empty=mismatch)
+        return self._update_reviewers(lease, lambda before: _merge_reviewers(before, observations, mismatch),
+                                      expected=expected)
+
+
+def _unattributed(record):
+    return (record.reviewer_blocker == "finalization_reviewer_unknown"
+            and all(row[2] == "completed" for row in record.reviewer_observations))
+
+
+def _merge_reviewers(before, observations, mismatch, *, settling=False):
+    """Merge exact pairs, keeping any independent unresolved read."""
+    blocker = None if settling else before.reviewer_blocker
+    if blocker == PENDING_REVIEWER:
+        if not mismatch and all(row in before.reviewer_observations for row in observations):
             return before
-        return self.advance(lease, reviewer_observations=observations, reviewer_blocker=blocker)
+        blocker = LOST_REVIEWER
+    retained = {row[0]: row for row in before.reviewer_observations}
+    original_ids = {row[0] for row in before.originals}
+    for row in observations:
+        old = retained.get(row[0])
+        if original_ids and row[0] not in original_ids:
+            # No judgment for a bound actor can qualify this different actor.
+            blocker = LOST_REVIEWER
+            continue
+        if old is not None and old[1] != row[1]:
+            if old[2] != "completed":
+                continue  # This actor already requires a selected successor.
+            mismatch = True
+            # Keep the bound turn. Failure on a different turn cannot be
+            # attributed to it, but this actor no longer has confirmed readiness.
+            if row[2] != "completed":
+                retained[row[0]] = (old[0], old[1], "unknown")
+            continue
+        if old is None or old[2] == "completed":
+            retained[row[0]] = row
+    statuses = {row[2] for row in retained.values()}
+    if _unattributed(before):
+        if statuses - {"completed"}:
+            blocker = LOST_REVIEWER
+    elif mismatch and blocker != LOST_REVIEWER:
+        # Named failures remain in the rows. Only this code records a turn change.
+        blocker = "finalization_reviewer_mismatch"
+    elif blocker is None:
+        if statuses & {"failed", "interrupted"}:
+            blocker = "finalization_reviewer_failed"
+        elif "unknown" in statuses:
+            blocker = "finalization_reviewer_unknown"
+    return replace(before, reviewer_observations=tuple(sorted(retained.values())), reviewer_blocker=blocker)
+
+
+def completed_mismatch_actors(record):
+    """A completed turn mismatch can be qualified by the exact native judgments."""
+    if (record.reviewer_blocker != "finalization_reviewer_mismatch" or not record.reviewer_observations
+            or any(status != "completed" for _, _, status in record.reviewer_observations)):
+        return frozenset()
+    return frozenset(actor for actor, _, _ in record.reviewer_observations)
+
+
+def prior_reviewer_blocker(rounds, current, *, basis, heads, continuations):
+    """Observe which earlier failure an exact successor has yet to settle."""
+    if current.continuation_id is None:
+        return None
+    by_actor = {row.session_id: row for row in heads}
+    by_continuation = {row.continuation_id: row for row in continuations}
+    for previous in rounds:
+        if previous.continuation_id == current.continuation_id:
+            break
+        if previous.reviewer_blocker is None:
+            continue
+        if previous.reviewer_blocker in (PENDING_REVIEWER, LOST_REVIEWER):
+            return "finalization_reviewer_unknown"
+        observations = previous.reviewer_observations
+        failed = [actor for actor, _, status in observations if status != "completed"]
+        if previous.reviewer_blocker == "finalization_reviewer_mismatch":
+            # The journal does not identify which completed turns changed.
+            if not observations or any(actor not in by_actor for actor, _, _ in observations):
+                return previous.reviewer_blocker
+        elif not failed:
+            return previous.reviewer_blocker
+        for actor in failed:
+            head = by_actor.get(actor)
+            successor = by_continuation.get(head.continuation_id) if head is not None else None
+            if (successor is None or successor.state != "registered"
+                    or successor.preparation_id != current.preparation_id or successor.basis != basis
+                    or successor.sequence <= previous.continuation_sequence
+                    or not any(choice.session_id == actor for choice in successor.selected)):
+                return previous.reviewer_blocker
+    return None
 
 
 def registered_originals(target, record, receipt_ids):
     """Match actual immutable core bindings after a lost registration response."""
-    with closing(connect_initialized_readonly(target, operation_local=True, review_task_id=record.basis["task_id"])) as connection:
-        receipts = connection.execute("""SELECT * FROM review_receipts
-            WHERE project_id=? AND task_id=? AND review_receipt_id IN (SELECT value FROM json_each(?))""",
-            (record.basis["project_id"], record.basis["task_id"], json.dumps(sorted(receipt_ids)))).fetchall()
-        matching_ids = {row["review_receipt_id"] for row in receipts if all(
-            row["target_" + key] == record.basis["target_" + key]
-            for key in ("generation", "kind", "value", "base_revision"))}
-        bindings = review_session_repository.read_bindings(connection, receipt_ids=matching_ids)
-        expected_continuations = None
-        judgments = {}
-        if record.continuation_id is not None:
-            from .review_continuation_repository import read_original_sources
-            expected_continuations = read_original_sources(connection, record.continuation_id,
-                                                          record.active_sessions).continuations
-            judgments = {row["review_receipt_id"]: row["continuation_id"] for row in connection.execute(
-                "SELECT review_receipt_id,continuation_id FROM review_receipt_judgments WHERE review_receipt_id IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted(receipt_ids)),))}
-        found = []
-        for session, digest in record.originals:
-            matches = [key for key, item in bindings.items() if
-                       (item.session_id, item.original_result_digest, item.execution_id, item.binding_source)
-                       == (session, digest, record.basis["execution_id"], "handoff")
-                       and (expected_continuations is None or key in judgments
-                            and judgments[key] == expected_continuations.get(session))]
-            if len(matches) > 1:
-                raise RepositoryError("state_unreadable")
-            if matches:
-                found.append(matches[0])
-        if found and len(found) != len(record.originals):
+    with review_read(connect_initialized_readonly(target, operation_local=True, review_task_id=record.basis["task_id"])) as connection:
+        return registered_originals_in(connection, record, receipt_ids)
+
+
+def observed_legacy_registration(target, record, root, rounds, transitions, initial, continued, collected_initial):
+    """Select the exact legacy round attributed by the native history reader."""
+    from .delegated_registration_history import observe_original_registrations
+
+    basis = record.basis
+    with review_read(connect_initialized_readonly(target, operation_local=True, review_task_id=basis["task_id"])) as connection:
+        history = observe_original_registrations(connection, basis["project_id"], basis["task_id"],
+            basis["target_generation"], preparation=root, finalization_rounds=rounds, request_rounds=transitions,
+            legacy_initial=initial, continued_originals=continued, collected_initial=collected_initial)
+    current = next((item for item in history.rounds if item.continuation_id == record.continuation_id), None)
+    if current is not None and current.state == "not_started":
+        return None
+    if current is None or current.state != "recorded" or not current.receipt_ids:
+        raise RepositoryError("finalization_registration_incomplete")
+    return current
+
+
+def require_recorded_legacy_approval(target, record, receipt_id, source):
+    """A conditional legacy parse supplies no grant without the exact native Receipt."""
+    from .review_answer_repository import historical_registration_receipts
+    from .review_session_repository import ReviewSessionTarget, read_binding_targets
+
+    basis = record.basis
+    expected = ReviewSessionTarget(**{key: basis[key] for key in ReviewSessionTarget.__dataclass_fields__})
+    binding = source.bound.binding
+    if source.bound.target != expected or binding.execution_id != basis["execution_id"]:
+        raise RepositoryError("finalization_registration_incomplete")
+    with review_read(connect_initialized_readonly(target, operation_local=True, review_task_id=basis["task_id"])) as connection:
+        actual = read_binding_targets(connection, {receipt_id})
+        receipt = historical_registration_receipts(connection, basis["project_id"], basis["task_id"], (receipt_id,)).get(receipt_id)
+        if (actual != ((receipt_id, expected, binding),) or receipt is None
+                or not receipt.approves_legacy_original(source.required_approval,
+                    (binding.session_id, binding.original_result_digest))):
             raise RepositoryError("finalization_registration_incomplete")
-        return tuple(found)
+
+
+def read_registration_origins(connection, receipt_ids):
+    """Read the exact native original round of each selected judgment."""
+    return {row["review_receipt_id"]: row["continuation_id"] for row in connection.execute(
+        "SELECT review_receipt_id,continuation_id FROM review_receipt_judgments WHERE review_receipt_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(receipt_ids)),))}
+
+
+def registered_originals_in(connection, record, receipt_ids):
+    """Match the same ordered original inventory in the caller's core snapshot."""
+    receipts = connection.execute("""SELECT * FROM review_receipts
+            WHERE project_id=? AND task_id=? AND review_receipt_id IN (SELECT value FROM json_each(?))""",
+        (record.basis["project_id"], record.basis["task_id"], json.dumps(sorted(receipt_ids)))).fetchall()
+    matching_ids = {row["review_receipt_id"] for row in receipts if all(
+        row["target_" + key] == record.basis["target_" + key]
+        for key in ("generation", "kind", "value", "base_revision"))}
+    bindings = review_session_repository.read_bindings(connection, receipt_ids=matching_ids)
+    expected_continuations = None
+    judgments = read_registration_origins(connection, receipt_ids) if current_schema_version(connection) >= 29 else {}
+    if record.continuation_id is not None:
+        from .review_continuation_repository import read_original_sources
+        expected_continuations = read_original_sources(connection, record.continuation_id,
+                                                       record.active_sessions).continuations
+    found = []
+    for session, digest in record.originals:
+        matches = [key for key, item in bindings.items() if
+                   (item.session_id, item.original_result_digest, item.execution_id, item.binding_source)
+                   == (session, digest, record.basis["execution_id"], "handoff")
+                   and (judgments.get(key) is None if expected_continuations is None else
+                        key in judgments and judgments[key] == expected_continuations.get(session))]
+        if len(matches) > 1:
+            raise RepositoryError("state_unreadable")
+        if matches:
+            found.append(matches[0])
+    if found and len(found) != len(record.originals):
+        raise RepositoryError("finalization_registration_incomplete")
+    return tuple(found)
 
 
 def reported_review_evidence(target, record, registered_receipt_ids):
@@ -360,7 +607,7 @@ def reported_review_evidence(target, record, registered_receipt_ids):
         roles.setdefault(key, set()).add("retained")
     if not roles:
         return [], []
-    with closing(connect_initialized_readonly(target, operation_local=True, review_task_id=record.basis["task_id"])) as connection, review_materials(
+    with review_read(connect_initialized_readonly(target, operation_local=True, review_task_id=record.basis["task_id"])) as connection, review_materials(
             connection, project_id=record.basis["project_id"], task_id=record.basis["task_id"]) as materials:
         successors = {}
         if record.continuation_id is not None:

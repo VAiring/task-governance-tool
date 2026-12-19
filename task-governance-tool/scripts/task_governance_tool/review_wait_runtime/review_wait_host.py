@@ -26,6 +26,7 @@ from .host_server_selection import AutoServer, select_server, validate_selection
 
 MAX_CONFIG_BYTES = 65_536
 MAX_REVIEWER_LOOKUP_PAGES = 16
+_DISPATCH_ITEM_LIMIT = 100
 SHORTEN_RULE = "FREQ=MINUTELY;INTERVAL=1"
 HOST_BOUNDARY_REASONS = frozenset({
     "host_launch_failed", "host_initialize_failed", "host_response_unavailable",
@@ -56,7 +57,8 @@ class HostAdapterError(Exception):
 
     def __init__(self, code: str, *, boundary_reason: str | None = None,
                  operation: str | None = None, termination: str | None = None,
-                 executor_context: str | None = None):
+                 executor_context: str | None = None, identity_mismatch: bool = False):
+        self.identity_mismatch = identity_mismatch is True
         self.code = code
         self.boundary_reason = (boundary_reason if type(boundary_reason) is str
                                 and boundary_reason in HOST_BOUNDARY_REASONS else None)
@@ -129,8 +131,10 @@ class ThreadPage:
     has_more: bool
 
 
-def thread_page(value, parent_id) -> ThreadPage:
+def thread_page(value, parent_id, *, allow_item_cursor=False) -> ThreadPage:
     snapshot = parse_read_thread(value, parent_id)
+    if not allow_item_cursor and value["turns"][0].get("nextItemCursor") is not None:
+        _fail()
     if value["page"]["nextCursor"] is not None:
         _text(value["page"]["nextCursor"], 4096, empty=True)
     return ThreadPage(snapshot, value["page"]["nextCursor"], value["page"]["hasMore"])
@@ -227,18 +231,27 @@ def _thread_state(value: object) -> str:
     return obj["type"]
 
 
+def _item_page_cursor(items, cursor):
+    if not isinstance(items, list):
+        _fail()
+    if cursor is not None and (not items or not _text(cursor).isprintable()):
+        _fail()
+    return cursor
+
+
 def _turn(value: object, child_id: str, thread_status: str, *, items: bool) -> ChildTurn:
     fields = {"id", "status", "error", "startedAt", "completedAt", "durationMs"}
-    obj = _object(value, fields | ({"items"} if items else set()), fields)
+    obj = _object(value, fields | ({"items", "nextItemCursor"} if items else set()), fields)
     turn_id = _uuid(obj["id"])
     if not isinstance(obj["status"], str) or obj["status"] not in _TURN_STATES:
         _fail()
-    if obj["error"] is not None and not isinstance(obj["error"], dict):
+    if obj["error"] is not None and (
+            obj["status"] not in ("failed", "interrupted") or not isinstance(obj["error"], dict)):
         _fail()
     for key in ("startedAt", "completedAt", "durationMs"):
         _timestamp(obj[key], nullable=True)
-    if items and not isinstance(obj.get("items"), list):
-        _fail()
+    if items:
+        _item_page_cursor(obj.get("items"), obj.get("nextItemCursor"))
     # Do not retain error bodies, messages, items, or outputs.
     return ChildTurn(child_id, turn_id, obj["status"], thread_status)
 
@@ -250,10 +263,15 @@ def parse_read_thread(value: object, expected_child: str) -> ChildTurn:
     if type(obj["schemaVersion"]) is not int or obj["schemaVersion"] != 1:
         _fail()
     thread = _object(obj["thread"], {"id", "kind", "hostId", "title", "preview", "status",
-                                    "cwd", "createdAt", "updatedAt"},
+                                    "cwd", "createdAt", "updatedAt", "model", "reasoningEffort"},
                      {"id", "kind", "hostId", "status"})
-    if thread["id"] != child or thread["kind"] != "codex" or thread["hostId"] != "local":
+    for field in ("model", "reasoningEffort"):
+        if field in thread and thread[field] is not None:
+            _text(thread[field], empty=True)
+    if thread["kind"] != "codex" or thread["hostId"] != "local":
         _fail()
+    if _uuid(thread["id"]) != child:
+        raise HostAdapterError("invalid_host_response", identity_mismatch=True)
     page = _object(obj["page"], {"order", "limit", "nextCursor", "hasMore"},
                    {"order", "limit", "nextCursor", "hasMore"})
     if (page["order"] != "newest_first" or type(page["limit"]) is not int
@@ -263,6 +281,14 @@ def parse_read_thread(value: object, expected_child: str) -> ChildTurn:
     if not isinstance(obj["turns"], list) or len(obj["turns"]) != 1:
         _fail("child_status_unavailable")
     return _turn(obj["turns"][0], child, _thread_state(thread["status"]), items=True)
+
+
+def parse_read_thread_items(value, expected_thread, expected_turn):
+    fields = {"threadId", "turnId", "items", "nextItemCursor"}
+    page = _object(value, fields, fields)
+    if page["threadId"] != expected_thread or page["turnId"] != expected_turn:
+        _fail("caller_mismatch")
+    return page["items"], _item_page_cursor(page["items"], page["nextItemCursor"])
 
 
 def parse_wait_threads(value: object, expected_children: Sequence[str]) -> WaitSnapshot:
@@ -623,12 +649,18 @@ class PublicMcpHost:
 
     def _configure_transport(self, *, automation_id, codex_home, confirmed_timezone,
                              timezone_source, command, cwd, timeout_seconds, timezone_reader):
-        """Shared bounded relay setup; caller admission stays with each host."""
+        self._automation_id = _automation_id(automation_id)
+        self._configure_relay(codex_home=codex_home, confirmed_timezone=confirmed_timezone,
+            timezone_source=timezone_source, command=command, cwd=cwd, timeout_seconds=timeout_seconds,
+            timezone_reader=timezone_reader)
+
+    def _configure_relay(self, *, codex_home, confirmed_timezone, timezone_source,
+                         command, cwd, timeout_seconds, timezone_reader):
+        """Shared bounded relay setup; caller and reservation admission stay with each host."""
         if (isinstance(command, (str, bytes)) or not command
                 or any(not isinstance(x, str) or not x for x in command)
                 or type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= 60):
             _fail("invalid_host_configuration")
-        self._automation_id = _automation_id(automation_id)
         self._codex_home = Path(codex_home)
         self._timezone, self._timezone_source = _timezone(confirmed_timezone, timezone_source)
         if timezone_reader is not None and not callable(timezone_reader):
@@ -866,12 +898,13 @@ class PublicMcpHost:
         if not unresolved:
             return self._reviewers
         self._validated_dispatch_pages = []
+        self._dispatch_reads = 0
         try:
             references = self._reviewers
             identities = self._resolve_handles(unresolved)
         except HostAdapterError as error:
             pages = len(self._validated_dispatch_pages)
-            if self.item_reader is None or pages or not _oversized_read(error):
+            if self.item_reader is None or self._dispatch_reads or not _oversized_read(error):
                 raise annotate_read_failure(error, "reviewer_identity", pages)
             # Only replace an unavailable first read. No validated conflict or
             # historical mapping can be discarded in favor of a different child.
@@ -895,30 +928,97 @@ class PublicMcpHost:
         self._reviewer_paths = dict(zip(identities, references))
         return identities
 
-    def _read_dispatch_page(self, paths, cursor, remaining):
-        """Return validated selected dispatches, not the public history payload."""
-        arguments = {"threadId": self._parent_id, "hostId": "local", "turnLimit": 1,
-                     "includeOutputs": False, "maxOutputCharsPerItem": 1}
+    def _read_dispatch_page(self, paths, cursor, read, *, final):
+        """Finish one turn before using a mapping or following its older-turn cursor."""
+        query = {"threadId": self._parent_id, "hostId": "local",
+                 "includeOutputs": False, "maxOutputCharsPerItem": 1}
+        arguments = dict(query, turnLimit=1)
         if cursor is not None:
             arguments["cursor"] = cursor
-        def validate(value):
-            page = thread_page(value, self._parent_id)
-            matches = {reference: set() for reference in paths}
-            for item in value["turns"][0]["items"]:
-                if (not isinstance(item, dict) or item.get("type") != "subAgentActivity"
-                        or item.get("kind") not in ("started", "interacted")):
-                    continue
-                path = item.get("agentPath")
-                if not isinstance(path, str) or path not in paths:
-                    continue
-                _object(item, {"type", "id", "kind", "agentPath", "agentThreadId"},
-                        {"type", "id", "kind", "agentPath", "agentThreadId"})
-                _text(item["id"], 256)
-                matches[path].add(_uuid(item["agentThreadId"]))
-                if len(matches[path]) > 1:
-                    _fail("reviewer_identity_ambiguous")
-            return page, tuple((path, tuple(sorted(ids))) for path, ids in matches.items())
-        result = self._validated_read_thread(arguments, validate, timeout=remaining)
+        matches = {reference: set() for reference in paths}
+        seen_items, seen_cursors = set(), set()
+        recent = []
+
+        def binding(item):
+            if (not isinstance(item, dict) or item.get("type") != "subAgentActivity"
+                    or item.get("kind") not in ("started", "interacted")):
+                return None
+            path = item.get("agentPath")
+            if not isinstance(path, str) or path not in matches:
+                return None
+            fields = {"type", "id", "kind", "agentPath", "agentThreadId"}
+            _object(item, fields, fields)
+            _text(item["id"], 256)
+            return path, _uuid(item["agentThreadId"]), item["kind"]
+
+        def item_key(item):
+            return _text(item.get("id") if isinstance(item, dict) else None, 256)
+
+        def collect(items, next_cursor, *, paginated):
+            if paginated and (not items or len(items) > _DISPATCH_ITEM_LIMIT or next_cursor in seen_cursors):
+                _fail()
+            window = []
+            for item in items:
+                selected = binding(item)
+                if paginated:
+                    item_id = item_key(item)
+                    if item_id in seen_items:
+                        _fail()
+                    seen_items.add(item_id)
+                    if final and len(recent) < _DISPATCH_ITEM_LIMIT:
+                        window.append((item_id, selected))
+                if selected is not None:
+                    path, reviewer, _ = selected
+                    matches[path].add(reviewer)
+                    if len(matches[path]) > 1:
+                        _fail("reviewer_identity_ambiguous")
+            if window:
+                recent[:0] = window[-(_DISPATCH_ITEM_LIMIT - len(recent)):]
+
+        def first(value):
+            page = thread_page(value, self._parent_id, allow_item_cursor=True)
+            turn = value["turns"][0]
+            item_cursor = turn.get("nextItemCursor")
+            if (item_cursor is not None and cursor is None
+                    and (page.snapshot.turn_id != executor_turn_id(self._metadata)
+                         or page.snapshot.status != "inProgress" or page.snapshot.thread_status != "active")):
+                _fail("reviewer_identity_unavailable")
+            collect(turn["items"], item_cursor, paginated=item_cursor is not None)
+            newest = turn["items"][-1]["id"] if item_cursor is not None else None
+            return page, item_cursor, newest
+
+        page, item_cursor, newest = read(arguments, first)
+
+        def continued(value):
+            items, next_cursor = parse_read_thread_items(value, self._parent_id, page.snapshot.turn_id)
+            collect(items, next_cursor, paginated=True)
+            return next_cursor
+
+        while item_cursor is not None:
+            seen_cursors.add(item_cursor)
+            item_cursor = read(dict(query, itemCursor=item_cursor, itemLimit=_DISPATCH_ITEM_LIMIT), continued)
+
+        if final and newest is not None:
+            # Item continuations carry no current-turn state. Join the final
+            # scan to a fresh window and check any activity appended meanwhile.
+            def confirm(value):
+                current = parse_read_thread(value, self._parent_id)
+                items = value["turns"][0]["items"]
+                if current != page.snapshot or not items or len(items) > _DISPATCH_ITEM_LIMIT:
+                    _fail("reviewer_identity_unavailable")
+                anchors = [n for n, item in enumerate(items) if isinstance(item, dict) and item.get("id") == newest]
+                if len(anchors) != 1:
+                    _fail("reviewer_identity_unavailable")
+                overlap = anchors[0] + 1
+                if ([(item_key(item), binding(item)) for item in items[:overlap]] != recent[-overlap:]
+                        or (value["turns"][0].get("nextItemCursor") is not None) != (overlap < len(seen_items))):
+                    _fail("reviewer_identity_unavailable")
+                appended = items[overlap:]
+                if appended:
+                    collect(appended, None, paginated=True)
+            read(dict(query, turnLimit=1, itemLimit=_DISPATCH_ITEM_LIMIT), confirm)
+
+        result = page, tuple((path, tuple(sorted(ids))) for path, ids in matches.items())
         self._validated_dispatch_pages.append(result)
         return result
 
@@ -928,6 +1028,7 @@ class PublicMcpHost:
         current_paths = set()
         cursor = None
         deadline = time.monotonic() + self._timeout
+        read_limit = MAX_REVIEWER_LOOKUP_PAGES
 
         def reject(code):
             # Called only for semantic guards on a fully returned fresh page,
@@ -935,13 +1036,18 @@ class PublicMcpHost:
             raise HostAdapterError(code, boundary_reason="host_response_invalid",
                                    operation="read_thread", termination="confirmed")
 
-        def read(paths, cursor=None):
+        def read_host(arguments, validate):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or self._dispatch_reads >= read_limit:
                 _fail("reviewer_identity_unavailable")
-            page, matches = self._read_dispatch_page(paths, cursor, remaining)
+            value = self._validated_read_thread(arguments, validate, timeout=remaining)
+            self._dispatch_reads += 1
             if time.monotonic() >= deadline:
                 _fail("reviewer_identity_unavailable")
+            return value
+
+        def read(paths, cursor=None, *, final=False):
+            page, matches = self._read_dispatch_page(paths, cursor, read_host, final=final)
             return page, dict((path, set(ids)) for path, ids in matches)
 
         for page_number in range(MAX_REVIEWER_LOOKUP_PAGES):
@@ -973,7 +1079,8 @@ class PublicMcpHost:
         identities = tuple(resolved.get(value, value) for value in self._reviewers)
         if self._parent_id in identities or len(set(identities)) != len(identities):
             reject("invalid_child_set")
-        latest, current_ids_by_path = read(resolved)
+        read_limit += 1  # Preserve the final fresh read in the existing lookup budget.
+        latest, current_ids_by_path = read(resolved, final=True)
         current = latest.snapshot
         if (current.turn_id != original_turn or current.status != "inProgress"
                 or current.thread_status != "active"):
@@ -1012,7 +1119,11 @@ class PublicMcpHost:
             return parse_read_thread(value, thread_id)
         except HostAdapterError as error:
             raise HostAdapterError(error.code, boundary_reason="host_response_invalid",
-                                   operation="read_thread", termination="confirmed") from None
+                                   operation="read_thread", termination="confirmed",
+                                   identity_mismatch=error.identity_mismatch) from None
+
+    def _require_direct_send_turn(self):
+        return executor_turn_id(self._metadata)
 
     def send_direct_probe(self, probe_id: str) -> str:
         """Send one fixed same-parent experiment, never retry or assert receipt.
@@ -1022,7 +1133,7 @@ class PublicMcpHost:
         supplies only a bounded transport result, not parent-resumption proof.
         """
         probe = _uuid(probe_id, "invalid_probe_id")
-        executor_turn_id(self._metadata)
+        self._require_direct_send_turn()
         prompt = self._direct_prompt(probe)
         try:
             result = self._request("send_message_to_thread", {"threadId": self._parent_id,

@@ -9,10 +9,11 @@ and publishes (or confirms) the Plan afterward.
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from task_governance_tool.session_identity import CallerIdentity
 from task_governance_tool import task_ownership
 
@@ -33,9 +34,9 @@ from task_governance_tool.storage import (
 from task_governance_tool.tasks import (
     EditTaskResult,
     RunnerSelectionProvider,
-    TaskEditBasisPrecommitValidator,
     TaskRepositoryError,
     edit_task,
+    may_retire_review_target,
     read_internal_task,
     read_mutation_basis,
     row_to_task,
@@ -66,6 +67,7 @@ from task_governance_tool.verification_runner_plan_publisher import (
     RunnerPlanAuthoringSource,
     capture_runner_plan_authoring_source,
     publish_verification_runner_plan,
+    runner_plan_mutation_lock,
 )
 
 
@@ -435,59 +437,45 @@ def _mutation(result: EditTaskResult) -> TaskMutation:
     return "committed" if result.event is not None else "none"
 
 
-def _edit_on_connection(
-    connection: sqlite3.Connection,
+def _commit_task_edit(
     target: DatabaseTarget,
     task_id: str,
     *,
     effort_profile: Any | None,
     runner_selector: RunnerSelectionProvider | None,
-    basis_precommit_validator: TaskEditBasisPrecommitValidator | None = None,
+    basis_precommit_validator: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], None] | None = None,
     edit_input: dict[str, Any],
     caller: CallerIdentity,
     observed_ownership: task_ownership.OwnershipBasis | None = None,
     operation_local: bool = False,
+    runner_candidate: bool = False,
+    selection_action: RunnerPlanAction | None = None,
 ) -> EditTaskResult:
-    return edit_task(
-        connection,
-        target.project,
-        task_id,
-        effort_profile=effort_profile,
-        database_target=target,
-        runner_selector=runner_selector,
-        basis_precommit_validator=basis_precommit_validator,
-        caller=caller,
-        observed_ownership=observed_ownership,
-        operation_local=operation_local,
-        **edit_input,
-    )
+    from .review_effect_scope import task_effect
 
-
-def _execute_task_edit(
-    target: DatabaseTarget,
-    task_id: str,
-    *,
-    effort_profile: Any | None,
-    runner_selector: RunnerSelectionProvider | None,
-    basis_precommit_validator: TaskEditBasisPrecommitValidator | None = None,
-    edit_input: dict[str, Any],
-    caller: CallerIdentity,
-) -> EditTaskResult:
-    with closing(connect_initialized(
-        target, review_task_id=task_id if str(edit_input.get("status", "")).strip() == "done" else None,
-        operation_local=True,
-    )) as connection:
-        with connection:
-            return _edit_on_connection(
+    with ExitStack() as scope:
+        completing = str(edit_input.get("status", "")).strip() == "done"
+        # Selection or ownership can change without retiring the target.
+        changes_runner_right = runner_candidate and (selection_action is not None or "status" in edit_input)
+        if not completing and (changes_runner_right or may_retire_review_target(edit_input)):
+            scope.enter_context(task_effect(target, task_id))
+        with closing(connect_initialized(
+            target, operation_local=operation_local, review_task_id=task_id if completing else None,
+        )) as connection, connection:
+            return edit_task(
                 connection,
-                target,
+                target.project,
                 task_id,
                 effort_profile=effort_profile,
+                database_target=target,
                 runner_selector=runner_selector,
-                basis_precommit_validator=basis_precommit_validator,
-                operation_local=True,
-                edit_input=edit_input,
+                basis_precommit_validator=(None if basis_precommit_validator is None else partial(basis_precommit_validator, connection)),
                 caller=caller,
+                observed_ownership=observed_ownership,
+                operation_local=operation_local,
+                before_completion_reservation=(lambda: scope.enter_context(task_effect(target, task_id))) if completing else None,
+                **({"runner_candidate": True, "selection_action": selection_action} if runner_candidate else {}),
+                **edit_input,
             )
 
 
@@ -506,13 +494,14 @@ def _edit_without_action(
         set(CONTRACT_INPUT_FIELDS).intersection(edit_input)
     )
     if not might_change_basis:
-        result = _execute_task_edit(
+        result = _commit_task_edit(
             target,
             task_id,
             effort_profile=effort_profile,
             runner_selector=runner_selector,
             edit_input=edit_input,
             caller=caller,
+            operation_local=True,
         )
         return TaskRunnerPlanEditResult(
             edit_result=result,
@@ -531,50 +520,37 @@ def _edit_without_action(
             authority_required=True,
             public_required=False,
         )
-        current_basis = (
-            None
-            if authority is None
-            else _basis_from_authority(authority, required=False)
-        )
-        exact_match = False
-        if current_basis is not None:
-            try:
-                _source, plan = _capture_decoded_plan(repo, package_root)
-                exact_match = _matching_enabled_entry(plan, current_basis)
-            except VerificationRunnerPlanError:
-                # An unreadable, malformed, ambiguous, absent, disabled, stale,
-                # or no-entry Plan must not hold an ordinary Task edit hostage.
-                exact_match = False
+    current_basis = None if authority is None else _basis_from_authority(authority, required=False)
+    exact_match = False
+    if current_basis is not None:
+        try:
+            _source, plan = _capture_decoded_plan(repo, package_root)
+            exact_match = _matching_enabled_entry(plan, current_basis)
+        except VerificationRunnerPlanError:
+            # An unreadable, malformed, ambiguous, absent, disabled, stale,
+            # or no-entry Plan must not hold an ordinary Task edit hostage.
+            exact_match = False
 
-        validator = None
-        if exact_match:
+    def require_explicit_action(
+        _connection: sqlite3.Connection,
+        locked_existing: dict[str, Any],
+        prospective: dict[str, Any],
+    ) -> None:
+        reject_concurrent_edit_base_change(preflight, locked_existing)
+        if _basis_changed(locked_existing, prospective):
+            raise validation_error("runner_plan_action_required", RUNNER_PLAN_ACTION_REQUIRED_MESSAGE)
 
-            def require_explicit_action(
-                locked_existing: dict[str, Any],
-                prospective: dict[str, Any],
-            ) -> None:
-                reject_concurrent_edit_base_change(preflight, locked_existing)
-                if _basis_changed(locked_existing, prospective):
-                    raise validation_error(
-                        "runner_plan_action_required",
-                        RUNNER_PLAN_ACTION_REQUIRED_MESSAGE,
-                    )
-
-            validator = require_explicit_action
-
-        with connection:
-            result = _edit_on_connection(
-                connection,
-                target,
-                task_id,
-                effort_profile=effort_profile,
-                runner_selector=runner_selector,
-                basis_precommit_validator=validator,
-                operation_local=True,
-                edit_input=edit_input,
-                caller=caller,
-                observed_ownership=owner,
-            )
+    result = _commit_task_edit(
+        target,
+        task_id,
+        effort_profile=effort_profile,
+        runner_selector=runner_selector,
+        basis_precommit_validator=require_explicit_action if exact_match else None,
+        operation_local=True,
+        edit_input=edit_input,
+        caller=caller,
+        observed_ownership=owner,
+    )
     return TaskRunnerPlanEditResult(
         edit_result=result,
         runner_plan_update=None,
@@ -664,57 +640,41 @@ def _edit_combined(
             authority_required=False,
             public_required=False,
         )
-        source, plan = _capture_decoded_plan(repo, package_root)
+    source, plan = _capture_decoded_plan(repo, package_root)
 
-        def compute_candidate(
-            locked_existing: dict[str, Any],
-            prospective: dict[str, Any],
-        ) -> None:
-            reject_concurrent_edit_base_change(preflight, locked_existing)
-            # A verification-only Task edit need not project its Contract.
-            # Plan coordination nevertheless consumes that complete Contract.
-            read_current_contract(
-                connection, project_id=target.project.project_id, task_id=task_id,
-                current_revision=locked_existing["current_contract_revision"],
-                pointer_validated_in_snapshot=True,
-            )
-            if not _basis_changed(locked_existing, prospective):
-                raise validation_error(
-                    "invalid_option_combination",
-                    INVALID_OPTION_COMBINATION_MESSAGE,
-                )
-            if computed:
-                raise TaskRepositoryError(
-                    "internal_error",
-                    "Runner Plan basis validation ran more than once",
-                )
-            computed.append(
-                _apply_action(
-                    action,
-                    plan,
-                    task_id=task_id,
-                    basis=(
-                        _future_basis(prospective)
-                        if action in {"replace", "rebind"}
-                        else None
-                    ),
-                    draft=draft,
-                )
-            )
+    def compute_candidate(
+        connection: sqlite3.Connection,
+        locked_existing: dict[str, Any],
+        prospective: dict[str, Any],
+    ) -> None:
+        reject_concurrent_edit_base_change(preflight, locked_existing)
+        # Plan coordination consumes the complete Contract in the Task writer.
+        read_current_contract(
+            connection, project_id=target.project.project_id, task_id=task_id,
+            current_revision=locked_existing["current_contract_revision"],
+            pointer_validated_in_snapshot=True,
+        )
+        if not _basis_changed(locked_existing, prospective):
+            raise validation_error("invalid_option_combination", INVALID_OPTION_COMBINATION_MESSAGE)
+        if computed:
+            raise TaskRepositoryError("internal_error", "Runner Plan basis validation ran more than once")
+        computed.append(_apply_action(
+            action, plan, task_id=task_id,
+            basis=_future_basis(prospective) if action in {"replace", "rebind"} else None,
+            draft=draft,
+        ))
 
-        with connection:
-            task_result = _edit_on_connection(
-                connection,
-                target,
-                task_id,
-                effort_profile=effort_profile,
-                runner_selector=runner_selector,
-                basis_precommit_validator=compute_candidate,
-                operation_local=True,
-                edit_input=edit_input,
-                caller=caller,
-                observed_ownership=owner,
-            )
+    task_result = _commit_task_edit(
+        target,
+        task_id,
+        effort_profile=effort_profile,
+        runner_selector=runner_selector,
+        basis_precommit_validator=compute_candidate,
+        operation_local=True,
+        edit_input=edit_input,
+        caller=caller,
+        observed_ownership=owner,
+    )
     if len(computed) != 1:
         raise TaskRepositoryError(
             "internal_error",
@@ -746,9 +706,26 @@ def edit_task_with_runner_plan(
     effort_profile: Any | None = None,
     runner_selector: RunnerSelectionProvider | None = None,
     caller: CallerIdentity = CallerIdentity(None),
+    runner_candidate: bool = False,
     **edit_input: Any,
 ) -> TaskRunnerPlanEditResult:
     """Execute one ordinary, Plan-only, or DB-first combined Task edit."""
+
+    if runner_candidate:
+        # Keep Task effect coordination, but the candidate has no physical Plan to publish.
+        if runner_plan_draft_blob is not None:
+            raise _invalid_argument()
+        result = _commit_task_edit(
+            target, validate_task_id(task_id), effort_profile=effort_profile,
+            runner_selector=runner_selector, caller=caller, operation_local=True,
+            runner_candidate=True, selection_action=runner_plan_action, edit_input=edit_input,
+        )
+        update = None
+        if runner_plan_action is not None:
+            update = RunnerPlanUpdate(runner_plan_action, "updated" if result.procedure_changed else "unchanged")
+        return TaskRunnerPlanEditResult(
+            result, update, "committed" if result.procedure_changed else _mutation(result),
+        )
 
     repo, package_root = _validate_target(target)
     normalized_task_id = validate_task_id(task_id)
@@ -758,6 +735,20 @@ def edit_task_with_runner_plan(
     )
     exact_edit_input = dict(edit_input)
 
+    requires_lock = action is not None or bool(set(exact_edit_input) & {
+        "verification_procedure", "verification", "verification_not_required_reason", *CONTRACT_INPUT_FIELDS,
+    })
+    with runner_plan_mutation_lock(repo, package_root) if requires_lock else nullcontext():
+        return _coordinate_task_plan_edit(
+            target, repo, package_root, normalized_task_id, action, draft,
+            effort_profile, runner_selector, caller, exact_edit_input,
+        )
+
+
+def _coordinate_task_plan_edit(
+    target, repo, package_root, normalized_task_id, action, draft,
+    effort_profile, runner_selector, caller, exact_edit_input,
+):
     if action is None:
         return _edit_without_action(
             target,

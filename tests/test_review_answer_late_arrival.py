@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 from tests import test_review_answer_tracking_installed as tracking
 from tests.test_review_answer_tracking_installed import arrival, reviewer
@@ -24,6 +25,7 @@ class LateAnswerFixture(fixtures.PreparationFixture):
     def invoke(self, *args, **kwargs):
         if args[0] == "prepare-finalization":
             args = (args[0], "--reviewers", str(self.reviewer_count), *args[1:])
+            return self.invoke_legacy_integrated(*args, **kwargs)
         return super().invoke(*args, **kwargs)
 
     def setUp(self):
@@ -64,6 +66,47 @@ class LateAnswerFixture(fixtures.PreparationFixture):
 
 
 class LateAnswerInstalledTests(LateAnswerFixture):
+    def _resume_after_manual_publication(self, *, already_done):
+        from task_governance_tool import review_finalization
+
+        originals = self.ready_late()
+        service = finalization.InstalledAnswerFinalizationTests.service(self, self.task_id)
+        intent = service.journal.read()
+        self.assertEqual(intent.registration, "not_started")
+        submitted = self.invoke("submit", "--repo", str(self.root),
+            "--packet", self.handoff["packet_path"], "--", *intent.result_paths)
+        self.assertEqual(submitted.returncode, 0, submitted.stdout or submitted.stderr)
+        self.assertEqual(service.journal.read(), intent)
+        self.assertEqual(len(self.current_receipts()), 2)
+        self.git("commit", "-m", "Manually publish the continued review target")
+        revision = self.git("rev-parse", "HEAD").decode("ascii").strip()
+        if already_done:
+            self.cli("task", "complete", self.task_id, "--verification-complete", "--review-complete",
+                "--completion-evidence-kind", "git_commit", "--completion-revision", revision)
+        before = self.git("reflog", "show", "--format=%H", "HEAD")
+        with (mock.patch.object(service.core, "register") as register,
+              mock.patch.object(service.core, "complete", wraps=service.core.complete) as complete,
+              mock.patch.object(review_finalization.git, "create_candidate") as candidate,
+              mock.patch.object(review_finalization.git, "publish_candidate") as publish):
+            report = service.execute(resume_registered=True,
+                expected_resume_basis=review_finalization.resume_basis_digest(intent))
+        for writer in (register, candidate, publish):
+            writer.assert_not_called()
+        self.assertEqual(sum(not call.kwargs.get("check", False) for call in complete.call_args_list), int(not already_done))
+        self.assertEqual((report["status"], report["commit_id"], report["candidate_commit_id"]),
+            ("completed", revision, None), report)
+        self.assertEqual(report["registered_receipt_ids"], report["observed_registered_receipt_ids"])
+        self.assertEqual(len(report["registered_receipt_ids"]), 2)
+        self.assertEqual(self.git("reflog", "show", "--format=%H", "HEAD"), before)
+        self.assertEqual(self.cli("task", "show", self.task_id)["completion_history"]["total"], 1)
+        self.assert_preserved(originals)
+
+    def test_recovers_manually_submitted_continued_batch_to_native_completion(self):
+        self._resume_after_manual_publication(already_done=False)
+
+    def test_recovers_manually_submitted_continued_batch_after_manual_completion(self):
+        self._resume_after_manual_publication(already_done=True)
+
     def test_continued_answer_and_late_initial_answer_complete_without_recontinue(self):
         originals = self.ready_late()
         completed, report = self.finalize(self.task_id)
@@ -95,6 +138,10 @@ class LateAnswerInstalledTests(LateAnswerFixture):
         self.assert_preserved(originals)
 
     def test_initial_ng_keeps_finding_and_blocks_completion(self):
+        from tests.test_delegated_registration_history import observe_installed_registration
+
+        ownership = self.cli("task", "show", self.task_id)["task"]["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
         payload = json.loads(tracking.answer(2, "changes_requested").split("```json\r\n")[1].split("\r\n```")[0])
         payload["findings"] = [dict(severity="medium", summary="Review the retained source condition")]
         originals = self.ready_late(text=json.dumps(payload))
@@ -104,6 +151,18 @@ class LateAnswerInstalledTests(LateAnswerFixture):
         self.assertEqual(report["reviews"]["counts"]["open_medium"], 1, report)
         self.assertEqual(len(self.current_receipts()), 2)
         self.assert_preserved(originals)
+        observed = observe_installed_registration(self, parent, observe_initial_sources=True)
+        self.assertEqual(observed.state, "recorded", observed)
+        self.assertEqual([round.state for round in observed.rounds], ["not_started", "recorded"])
+        self.assertEqual(len(observed.rounds[-1].receipt_ids), 2)
+        self.assertEqual(observed.initial_results, ())
+        self.assertEqual({verdict for _, verdict in observed.effective_results}, {"pass", "changes_requested"})
+        for fault in ("swap", "initial_slot"):
+            with self.subTest(location_fault=fault):
+                changed = observe_installed_registration(self, parent, observe_initial_sources=True, location_fault=fault)
+                self.assertEqual((changed.state, changed.reason), ("unresolved", "registration_mismatch"))
+        unknown = observe_installed_registration(self, parent, observe_initial_sources=True, change_initial_digest=True)
+        self.assertEqual(unknown.state, "unresolved")
 
 
 class FourReviewerLateAnswerTests(LateAnswerFixture):

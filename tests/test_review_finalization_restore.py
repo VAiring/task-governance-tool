@@ -21,10 +21,12 @@ from task_governance_tool import review_finalization as finalization
 
 
 class RestoredFinalizationTests(fixtures.PreparationFixture):
+    commit_subject = original.InstalledFinalizationTests.commit_subject
     git = fixtures.ReviewerMaterialTests.git
     committed_fixture = fixtures.ReviewerMaterialTests.committed_fixture
     prepared = original.InstalledFinalizationTests.prepared
     prepare_task = original.InstalledFinalizationTests.prepare_task
+    invoke = original.InstalledFinalizationTests.invoke
     save = original.InstalledFinalizationTests.save
     service = original.InstalledFinalizationTests.service
 
@@ -48,9 +50,14 @@ class RestoredFinalizationTests(fixtures.PreparationFixture):
         # Only this test's physically installed canonical database is removed.
         self.assertTrue(self.install.db_path.is_relative_to(self.root))
         restore_environment.require_restore_hardlinks(self.install.db_path.parent)
+        effect_directory = self.install.fixed_root / "review-effects"
+        before = {path.name: path.read_bytes() for path in effect_directory.glob("restore-*.dirty")}
         self.install.db_path.unlink()
         restored = self.cli("setup")
         self.assertIn("database_restore", restored["completed_writes"])
+        after = {path.name: path.read_bytes() for path in effect_directory.glob("restore-*.dirty")}
+        self.assertEqual(len(after), 1)
+        self.assertNotEqual(before, after)
 
     def assert_no_later_effects(self, service, *, check=False):
         with ExitStack() as stack:
@@ -132,6 +139,57 @@ class RestoredFinalizationTests(fixtures.PreparationFixture):
         self.assertEqual(report["blocking_code"], "finalization_originals_unavailable", report)
         self.assertEqual(report["stages"]["registration"], "succeeded")
 
+    def test_restore_before_native_completion_keeps_the_manual_publication_observed(self):
+        task, context = self.prepared()
+        service = self.service(task)
+        self.save(context, 0)
+        self.save(context, 1)
+        with mock.patch.object(finalization.git, "publish_candidate", side_effect=finalization.FinalizationError("publication_failed")):
+            interrupted = service.execute()
+        self.assertEqual(interrupted["stages"], {"registration": "succeeded", "commit": "not_started", "completion": "not_started"})
+        self.assertEqual(interrupted["commit_observation"], "not_published")
+        with backup.managed_backup_lock(service.resolution.target):
+            backup.publish_setup_backup(service.resolution.target, 3)
+        self.git("commit", "-m", "Publish the reviewed snapshot manually")
+        head = self.git("rev-parse", "HEAD").decode("ascii").strip()
+        self.assertNotEqual(interrupted["candidate_commit_id"], head)
+        completed = service.execute()
+        self.assertEqual((completed["status"], completed["commit_id"]), ("completed", head), completed)
+        journal = service.path.read_bytes()
+        reflog = self.git("reflog", "show", "--format=%H", "HEAD")
+
+        self.restore_core()
+        restored = self.cli("task", "show", task)
+        self.assertEqual(restored["task"]["status"], "review_pending", restored)
+        self.assertEqual(restored["completion_history"]["total"], 0)
+        self.assertTrue(restored["review_evidence"]["gate"]["satisfied"])
+        self.assertTrue(restored["verification_evidence"]["gate"]["satisfied"])
+        with ExitStack() as stack:
+            calls = [stack.enter_context(mock.patch.object(owner, method,
+                side_effect=AssertionError("replayed a previous effect")))
+                for owner, method in ((service.core, "register"), (service.core, "complete"),
+                    (finalization.git, "create_candidate"), (finalization.git, "publish_candidate"))]
+            for report in (service.execute(check=True), service.execute()):
+                self.assertEqual((report["status"], report["task_status"], report["blocking_code"],
+                                  report["commit_observation"], report["commit_id"]),
+                    ("attention_required", "review_pending", "reconciliation_required", "published", head), report)
+                self.assertEqual(report["observed_registered_receipt_ids"], completed["registered_receipt_ids"])
+                self.assertEqual(report["candidate_commit_id"], interrupted["candidate_commit_id"])
+                self.assertEqual(report["stages"], completed["stages"])
+                self.assertIn("native Task completion", report["next_action"])
+                self.assertNotIn("current_git_publication", report["unavailable"])
+            self.assertEqual(self.git("reflog", "show", "--format=%H", "HEAD"), reflog)
+            self.git("commit", "--allow-empty", "-m", "Advance the branch after the manual publication")
+            wrong_ref = service.execute(check=True)
+            self.assertEqual((wrong_ref["blocking_code"], wrong_ref["commit_observation"], wrong_ref["commit_id"]),
+                ("review_target_mismatch", "unavailable", None), wrong_ref)
+            self.assertIn("current_git_publication", wrong_ref["unavailable"])
+            self.assertIn("exact revision", wrong_ref["next_action"])
+            for call in calls:
+                call.assert_not_called()
+        self.assertEqual(service.path.read_bytes(), journal)
+        self.assertEqual(self.cli("task", "show", task)["completion_history"]["total"], 0)
+
     def test_restore_after_candidate_creation_is_rechecked_before_publication(self):
         _task, _context, service = self.prepare_restore(finding=False)
         create = finalization.git.create_candidate
@@ -149,22 +207,28 @@ class RestoredFinalizationTests(fixtures.PreparationFixture):
 
     def test_restore_after_completion_preflight_is_rechecked_before_dispatch(self):
         _task, _context, service = self.prepare_restore(finding=False)
-        restored = False
+        restored, preflight = False, False
         def guard(_observe):
             nonlocal restored
-            if service.journal.read().completion == "dispatching" and not restored:
+            if preflight and not restored:
                 self.restore_core()
                 restored = True
         complete = service.core.complete
         def complete_checked(*args, **kwargs):
+            nonlocal preflight
             self.assertTrue(kwargs.get("check"), "native completion was dispatched")
-            return complete(*args, **kwargs)
+            result = complete(*args, **kwargs)
+            if service.journal.read().commit == "succeeded":
+                self.assertEqual(service.journal.read().completion, "not_started")
+                preflight = True
+            return result
         with mock.patch.object(service.core, "complete", side_effect=complete_checked) as calls:
             report = service.execute(guard=guard)
         self.assertTrue(restored)
         self.assertTrue(all(call.kwargs.get("check") for call in calls.call_args_list))
         self.assertEqual(report["blocking_code"], "finalization_registration_incomplete", report)
         self.assertEqual(report["commit_observation"], "published")
+        self.assertEqual(report["stages"]["completion"], "not_started")
         self.assertNotEqual(report["task_status"], "done")
 
     def test_completed_check_cannot_hide_unavailable_exact_registration(self):

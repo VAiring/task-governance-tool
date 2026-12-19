@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import sys
 from typing import BinaryIO
 from uuid import uuid4
@@ -105,7 +106,60 @@ def catalogue() -> list[dict]:
             for name, fields in _OPERATIONS.items()]
 
 
-def _call(params: object, service) -> dict:
+def _tool_result(result, operation, arguments):
+    output = result
+    if operation == "verification_entry":
+        from task_governance_tool.verification_entry import hook_output
+        output = hook_output(result)
+    elif operation == "answer_collect" and "event" in arguments and result.get("ok") is True:
+        from task_governance_tool.review_answer_hook import PENDING_RESULT, PENDING_MESSAGE
+        output = ({"systemMessage": PENDING_MESSAGE}
+                  if result == {"ok": True, **PENDING_RESULT} else {})
+    # Validate the complete text before the size-only projection. In particular,
+    # a surrogate or non-finite number must not become a successful short reply.
+    try:
+        body = json.dumps(output, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        body.encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as error:
+        raise protocol.RelayError() from error
+    return {"content": [{"type": "text", "text": body}],
+            **({"structuredContent": output} if operation == "verification_entry" else {}),
+            "isError": False if operation == "verification_entry" else result.get("ok") is not True}
+
+
+def _bounded_result(result, operation, arguments, request_id):
+    output = _tool_result(result, operation, arguments)
+
+    def admit(value):
+        protocol._encode({"jsonrpc": "2.0", "id": request_id, "result": value})
+        return value
+
+    try:
+        return admit(output)
+    except protocol.RelayError:
+        report = result.get("finalization")
+        if not isinstance(report, dict):
+            raise
+    keys = {"ok", "status", "task_id", "target", "stages", "registered_receipt_ids",
+            "commit_id", "candidate_commit_id", "commit_observation", "task_status", "blocking_code"}
+    retained = {key: value for key, value in report.items() if key in keys}
+    retained["delivery"] = {
+        "source_body": "incomplete", "limitation": "mcp_response_frame_limit",
+        "max_frame_bytes": protocol.MAX_MESSAGE_BYTES,
+        "omitted_fields": sorted("finalization." + key for key in report if key not in keys),
+        "omitted_result_fields": sorted(key for key in result if key not in
+                                        {"ok", "status", "parent_may_end", "finalization"}),
+        "next_action": "Read the saved full result using the retained finalization_command with --check. "
+                       "This incomplete response does not repeat registration, publication, completion or notification.",
+    }
+    # Business outcomes stay inside finalization; incomplete presentation is a
+    # separate failure and never grants permission to end the parent turn.
+    compact = {"ok": False, "status": "incomplete_response", "parent_may_end": False,
+               "finalization": retained}
+    return admit(_tool_result(compact, operation, arguments))
+
+
+def _call(params: object, service, *, request_id=0) -> dict:
     operations = getattr(service, "operations", _OPERATIONS)
     aliases = getattr(service, "tool_operations", {})
     if (not isinstance(params, dict) or set(params) != {"name", "arguments", "_meta"}
@@ -128,13 +182,7 @@ def _call(params: object, service) -> dict:
     result = service.handle(operation, params["arguments"], params["_meta"])
     # Only this internal service's closed summary is serialized, never raw host
     # results, caller metadata, repository snapshots or exception details.
-    output = result
-    if operation == "answer_collect" and "event" in params["arguments"] and result.get("ok") is True:
-        from task_governance_tool.review_answer_hook import PENDING_RESULT, PENDING_MESSAGE
-        output = ({"systemMessage": PENDING_MESSAGE}
-                  if result == {"ok": True, **PENDING_RESULT} else {})
-    return {"content": [{"type": "text", "text": protocol._encode(output).decode().rstrip("\n")}],
-            "isError": result.get("ok") is not True}
+    return _bounded_result(result, operation, params["arguments"], request_id)
 
 
 def serve(stdin: BinaryIO, stdout: BinaryIO, service) -> int:
@@ -226,13 +274,12 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, service) -> int:
                           {"tools": getattr(service, "catalogue", catalogue)()})
             elif method == "tools/call":
                 try:
-                    result = _call(params, service)
+                    result = _call(params, service, request_id=request_id)
+                    reply(request_id, result=result)
                 except protocol.RelayError as error:
                     error_reply(request_id, -32602, "protocol_error", error)
                 except Exception as error:
                     error_reply(request_id, -32603, "request_error", error)
-                else:
-                    reply(request_id, result=result)
             else:
                 reply(request_id, code=-32601)
     except (Exception, KeyboardInterrupt) as error:

@@ -82,8 +82,8 @@ def _profile_reviews(profile):
     return reviews, endpoints
 
 
-def reconcile_intervals(repository, core, connection, task_id, profile):
-    if not core.in_transaction or not connection.in_transaction:
+def reconcile_intervals(repository, core_reader, connection, task_id, profile):
+    if not connection.in_transaction:
         raise UsageError("usage_schema_invalid")
     repository.check_budget()
     transitions = tuple(Transition(**item["value"]) for item in sorted(profile["transitions"], key=lambda item: item["order"]))
@@ -103,6 +103,11 @@ def reconcile_intervals(repository, core, connection, task_id, profile):
         (encode(sorted({identity for identity, _, _ in reviews})).decode(),)))
     waits = tuple(WaitObservation(**dict(row)) for row in connection.execute(
         "SELECT * FROM usage_wait_turns WHERE project_id=? AND task_id=?", (repository.basis[0], task_id)))
+    valid = set()
+    for start in range(0, len(waits), 128):
+        repository.check_budget()
+        with core_reader() as core:
+            valid.update(item for item in waits[start:start + 128] if wait_anchor(core, item) is not None)
     keys = {(value.thread_id, value.turn_id) for value in (*boundaries, *receipts, *waits)}
     keys.update((value.binding.session_id, value.turn_id) for value in endpoints)
     sessions = {binding.session_id for _, _, binding in reviews}
@@ -123,7 +128,6 @@ def reconcile_intervals(repository, core, connection, task_id, profile):
         groups.setdefault((item.execution_id, item.artifact_manifest_id), []).append(item)
     for key, observations in sorted(groups.items()):
         repository.check_budget()
-        valid = frozenset(item for item in observations if wait_anchor(core, item) is not None)
         ranges = wait_intervals(owners, turns, observations, valid, conflicting_turns=conflicts)
         if ranges:
             if len(ranges) != 1:

@@ -20,6 +20,7 @@ from task_governance_tool.usage_publication_repository import UsagePublicationRe
 from task_governance_tool.usage_locator_repository import UsageLocatorRepository
 from task_governance_tool.usage_work_order_repository import UsageWorkOrderRepository
 from task_governance_tool.usage_reconciliation_repository import UsageReconciliationRepository
+from task_governance_tool.usage_integer_repository import UsageIntegerReconciliationRepository
 from task_governance_tool import usage_locator_collection as collection
 from task_governance_tool.usage_evidence_service import read_task_usage
 from task_governance_tool.usage_values import UsageError
@@ -31,14 +32,14 @@ from tests.test_usage_collection import THREAD
 REPOSITORIES = (base.UsageRepository, UsageAttributionRepository, UsageEvidenceRepository,
                 UsageWaitRepository, UsageIncrementalRepository, UsageResponseRepository,
                 UsagePublicationRepository, UsageLocatorRepository, UsageWorkOrderRepository,
-                UsageReconciliationRepository)
+                UsageReconciliationRepository, UsageIntegerReconciliationRepository)
 
 
 class UsageAdmissionSharingTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
-    def repository(self, kind=UsageReconciliationRepository):
+    def repository(self, kind=UsageIntegerReconciliationRepository):
         repository = kind(self.root / (kind.__name__ + '.sqlite'), 'fixture', 'a' * 64, 1)
         repository.initialize()
         return repository

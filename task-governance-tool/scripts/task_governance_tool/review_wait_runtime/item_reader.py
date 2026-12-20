@@ -23,6 +23,39 @@ class _ItemSession(relay._ChildSession):
     stdout_limits = (_TOTAL_BYTES,)
 
 
+class _HistoryConflict(AnswerError):
+    """The correlated reply contradicts an issued turn."""
+
+
+class _BeforeFirstMessage(_HistoryConflict):
+    """The exact empty-thread proof admitted before dispatch."""
+
+
+def check_response(message, request_id, method):
+    """Validate the shared envelope before either reader handles reply ordering."""
+    if type(message) is not dict or type(message.get("id")) is not int:
+        raise relay.RelayError()
+    field = "result" if "result" in message else "error"
+    if set(message) != {"id", field}:
+        raise relay.RelayError()
+    if type(message[field]) is not dict:
+        if message["id"] == request_id and field == "result" and method in ("thread/read", "thread/turns/list"):
+            raise _HistoryConflict("collection_unavailable", reason="transport_unavailable")
+        raise relay.RelayError()
+
+
+def check_empty_thread_error(method, params, error):
+    if method != "thread/turns/list" or type(params.get("threadId")) is not str or type(error) is not dict:
+        return
+    message = (f"thread {params['threadId']} is not materialized yet; thread/turns/list "
+               "is unavailable before first user message")
+    if (type(error.get("code")) is int and error["code"] == -32600 and error.get("message") == message
+            and error.keys() <= {"code", "message", "data"} and error.get("data") is None):
+        # Both forms contradict issuance. Only the original form authorizes dispatch.
+        failure = _HistoryConflict if "data" in error else _BeforeFirstMessage
+        raise failure("collection_unavailable", reason="incomplete")
+
+
 def installed_runtime(home):
     """Only the host-selected bundled executable sharing the configured home."""
     selected = os.environ.get("CODEX_APP_RUNTIME_CLI_PATH")
@@ -68,16 +101,18 @@ def open_reader(executable, home):
             serial += 1
             child.send(relay._encode(dict(id=serial, method=method, params=params)))
             message = child._message(relay.MAX_READ_RESPONSE_BYTES)
-            if type(message) is not dict or type(message.get("id")) is not int or message["id"] != serial:
+            check_response(message, serial, method)
+            if message["id"] != serial:
                 raise relay.RelayError()
-            if set(message) == {"id", "error"} and method in _METHODS and method not in supported:
+            if "error" in message:
                 error = message["error"]
-                if (type(error) is dict and set(error) in ({"code", "message"}, {"code", "message", "data"})
+                check_empty_thread_error(method, params, error)
+                if (method in _METHODS and method not in supported
+                        and set(error) in ({"code", "message"}, {"code", "message", "data"})
                         and error.get("data") is None
                         and type(error["code"]) is int and error["code"] == -32601
                         and type(error["message"]) is str and error["message"].strip()):
                     raise PaginationUnsupported()
-            if set(message) != {"id", "result"} or type(message["result"]) is not dict:
                 raise relay.RelayError()
             supported.add(method)
             return message["result"]

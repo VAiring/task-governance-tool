@@ -79,37 +79,46 @@ def _digest(files):
     return "sha256:" + hashlib.sha256(b"taskgov-review-runtime-v1\0" + encoded).hexdigest()
 
 
+def _python_sources(scripts):
+    count = 0
+    for directory in _DIRECTORIES:
+        root = scripts / directory
+        _physical(root, stat.S_ISDIR)
+        sources = []
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.endswith(".py"):
+                    count += 1
+                    if (count > _MAX_FILES or not entry.is_file(follow_symlinks=False)
+                            or (sys.platform == "win32" and
+                                getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)):
+                        raise ValueError("source_unavailable")
+                    sources.append(entry.name)
+        for name in sorted(sources):
+            if not name[:-3].isidentifier() or not name.isascii():
+                raise ValueError("source_unavailable")
+            relative = directory + "/" + name if directory else name
+            yield relative, root / name
+
+
 def _snapshot(scripts, *, entry_code=None):
     files = {}
     total = 0
     schema = None
-    for directory in _DIRECTORIES:
-        root = scripts / directory
-        _physical(root, stat.S_ISDIR)
-        names = []
-        with os.scandir(root) as entries:
-            for entry in entries:
-                if entry.name.endswith(".py"):
-                    names.append(entry.name)
-                    if len(names) + len(files) > _MAX_FILES:
-                        raise ValueError("source_unavailable")
-        for name in sorted(names):
-            if not name[:-3].isidentifier() or not name.isascii():
+    for relative, path in _python_sources(scripts):
+        data = _read_source(path)
+        total += len(data)
+        if total > _MAX_TOTAL_BYTES:
+            raise ValueError("source_unavailable")
+        files[relative] = hashlib.sha256(data).hexdigest()
+        if relative == _SCHEMA_FILE:
+            schema = _schema(data)
+        if relative == "review_wait_server.py" and entry_code is not None:
+            # Compare the same bytes included in this snapshot against the
+            # already executing module, not another later source reread.
+            if (not isinstance(entry_code, CodeType) or
+                    entry_code != compile(data, entry_code.co_filename, "exec", dont_inherit=True)):
                 raise ValueError("source_unavailable")
-            relative = directory + "/" + name if directory else name
-            data = _read_source(root / name)
-            total += len(data)
-            if len(files) >= _MAX_FILES or total > _MAX_TOTAL_BYTES:
-                raise ValueError("source_unavailable")
-            files[relative] = hashlib.sha256(data).hexdigest()
-            if relative == _SCHEMA_FILE:
-                schema = _schema(data)
-            if relative == "review_wait_server.py" and entry_code is not None:
-                # Compare the same bytes included in this snapshot against the
-                # already executing module, not another later source reread.
-                if (not isinstance(entry_code, CodeType) or
-                        entry_code != compile(data, entry_code.co_filename, "exec", dont_inherit=True)):
-                    raise ValueError("source_unavailable")
     required = {"source_imports.py", "review_wait_server.py", "review_handoff.py",
         _PACKAGE + "/__init__.py", _PACKAGE + "/review_wait_runtime/__init__.py",
         _PACKAGE + "/review_wait_runtime/runtime_identity.py", _SCHEMA_FILE}
@@ -173,6 +182,29 @@ class RuntimeIdentity:
         if (self._files is None or self._files.get(relative) != hashlib.sha256(data).hexdigest()):
             self._unverified = True
 
+    def _loaded_matches_capture(self, loaded_schema):
+        modules = {name for name in sys.modules
+                   if name == _PACKAGE or name.startswith(_PACKAGE + ".")}
+        return (not self._unverified and self._files is not None
+                and bool(modules) and modules.issubset(self._captured)
+                and type(loaded_schema) is int and loaded_schema == self._schema)
+
+    def matches_verified_core(self, skill_root, core_files, *, loaded_schema):
+        """Match the current step's strictly verified release to this process."""
+        if self._scripts != skill_root / "scripts":
+            return False
+        with self._lock:
+            if not self._loaded_matches_capture(loaded_schema):
+                return False
+            # Observe the Python namespace as well as the manifest inventory.
+            # A directory named *.py, for example, is not a manifest file.
+            verified = dict(core_files)
+            observed = {name: verified.get("scripts/" + name)
+                        for name, _ in _python_sources(self._scripts)}
+            # Equality includes storage.py. Its verified digest binds the
+            # exact bytes whose schema was parsed at process startup.
+            return observed == {name: "sha256:" + digest for name, digest in self._files.items()}
+
     def inspect(self, *, loaded_schema):
         """Return only hashes, schema integers and fixed status, never locations."""
         loaded_schema = loaded_schema if type(loaded_schema) is int and 0 < loaded_schema < 65536 else None
@@ -182,11 +214,7 @@ class RuntimeIdentity:
             return result
         try:
             with self._lock:
-                modules = {name for name in sys.modules
-                           if name == _PACKAGE or name.startswith(_PACKAGE + ".")}
-                known = (not self._unverified and self._files is not None
-                         and bool(modules) and modules.issubset(self._captured)
-                         and loaded_schema == self._schema)
+                known = self._loaded_matches_capture(loaded_schema)
                 if known:
                     result["code_id"] = _digest(self._files)
                 files, ceiling = _snapshot(self._scripts)

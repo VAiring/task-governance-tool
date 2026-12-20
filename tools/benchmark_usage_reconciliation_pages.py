@@ -151,7 +151,8 @@ def worker(source, root, turns, instrument):
         transcript = host / "sessions/2026/10/01" / f"rollout-fixture-{THREAD}.jsonl"
         events = []
         for attempt in range(10):
-            payload = {"hook_event_name": "SessionStart" if attempt == 0 else "Stop", "session_id": THREAD,
+            # Repeated inline page work requires an event that still collects.
+            payload = {"hook_event_name": "SessionStart", "session_id": THREAD,
                        "turn_id": turn(turns), "cwd": str(root), "transcript_path": str(transcript)}
             output = io.StringIO()
             started = time.monotonic()

@@ -1,9 +1,8 @@
 # Review Wait And Same-Parent Resumption
 
 For authorized independent reviews across parent turns only. The optional
-service owns waiting; the parent keeps judgment and Task decisions. Integrated
-preparation delegates fixed registration/commit/completion, manual preparation
-does not. Non-review waits are unchanged; no resident coordinating LLM is needed.
+service owns manual review waiting; the parent keeps judgment and Task decisions.
+Integrated completion uses the standard verification entry and its Desktop hook.
 
 ## Setup And Connection
 
@@ -34,7 +33,11 @@ The first configuration change requires reloading the service; later wrapper
 selection is fresh per exchange. Host protocol/Node changes may still need a
 restart. Review the destination
 `<governed-project>/.codex/config.toml` and existing authorization before editing;
-preserve unrelated settings and allow the normal `review_wait_wait` tool.
+preserve unrelated settings. Manual waiting uses `review_wait_wait`.
+For the automatic entry, Setup prepares a project-local PostToolUse definition
+without editing an existing tool allowlist or changing host trust. The
+connection must already allow `review_verification_entry`, and the host must
+trust the exact definition. Setup and a saved ON setting do not establish trust.
 The service inherits `CODEX_APP_TOOLS_PIPE_PATH`, `CODEX_MCP_NODE_PATH` and
 `CODEX_THREAD_ID` by name. On Windows Desktop, include the following names
 in the existing `[mcp_servers.taskgov_review_wait]` table:
@@ -62,7 +65,13 @@ Discovery, inspection and restart never start or replay an old worker.
 A connected service keeps imported runtime/schema values until it is reloaded.
 Before package replacement or schema migration, settle or stop known running
 waits with the compatible service's existing recovery controls. Preserve their
-records and never retry unknown timer/send effects. After successful explicit
+records and never retry unknown timer/send effects. For an approved update of
+an existing physical installation whose connected runtime already has the
+Runner launch guard, use the new unpacked release's
+`scripts/publish_deployment.py --repo <target-project>`. The command and the
+native launch guard share the project transition lock. First installing the
+guard, direct copies, source-tree updates, and rollback require an offline
+replacement. After successful explicit
 Setup, restart/reconnect the same reviewed MCP service, preserving its host
 configuration and trust. CLI success alone does not prove service compatibility.
 
@@ -84,14 +93,17 @@ automatic restart or permission to change host settings/trust.
 
 ## Normal Wait
 
+The [standard completion entry](task_workflow.md#delegate-verification-through-completion)
+transfers authorized work to the worker in the shell invocation. This section
+applies to manual reviews dispatched by the parent.
+
 Use the already selected local policy and connected project MCP service with
 its existing host/timezone/send authorization. Ordinary waiting adds no Setup
 or approval step. For an explicit setup request, use [Setup and connection](#setup-and-connection).
 When dispatched reviews still need waiting and these prerequisites hold, use
 this service and end the parent turn after confirmed readiness. An explicit
 user request for parent-managed waiting remains an exception; otherwise do not
-substitute a parent-side wait by preference. This applies to both integrated
-and manual completion transports. If existing dispatch/results already show
+substitute a parent-side wait by preference. If existing dispatch/results already show
 all reviewers ended, process the actual result under step 4 below; no reservation
 or extra status query is needed just to establish that branch.
 If a prerequisite is unavailable or an operation fails, use

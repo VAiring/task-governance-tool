@@ -1,0 +1,12 @@
+[mcp_servers.taskgov_entry_proof]
+command = "<absolute Python 3.12+ executable>"
+args = [
+  "-I", "-S", "-B",
+  "C:/WorkSpace/tg-auto-entry-proof-20261125/probe.py", "serve",
+  "--scratch", "C:/WorkSpace/tg-auto-entry-proof-20261125/.proof-observations",
+  "--scripts", "C:/WorkSpace/tg-auto-entry-proof-20261125/.agents/skills/task-governance-tool/scripts",
+]
+cwd = "C:/WorkSpace/tg-auto-entry-proof-20261125"
+enabled_tools = ["taskgov_proof_observe_start"]
+env_vars = ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_MCP_NODE_PATH", "CODEX_APP_RUNTIME_CLI_PATH", "CODEX_HOME"]
+tool_timeout_sec = 45

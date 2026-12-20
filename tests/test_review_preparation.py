@@ -76,6 +76,78 @@ class PreparationPublicationTests(unittest.TestCase):
         self.assertEqual(journal.read(), before)
         self.assertEqual(journal.read()[1].preparation_id, first["preparation_id"])
 
+    def test_replacement_refreshes_permission_without_recreating_provisional_collection(self):
+        from task_governance_tool.review_answer_collection_repository import CollectionRepository
+
+        self.physical()
+        self.publish()
+        paths = self.resolution.paths
+        paths.review_continuation_store = lambda *_: self.root / "transition.sqlite"
+        paths.review_answer_collection_store = lambda _parent, _task, _generation, identifier: self.root / (identifier + ".sqlite")
+        journal = PreparationRepository(self.root / "preparation.sqlite")
+        native_lease = PreparationRepository._lease
+        native_load = PreparationRepository._load_current
+        native_permission = preparation.files.require_current_ignore
+        native_initialize = CollectionRepository.initialize
+        initializations = []
+        state = dict(held=False, interrupted=False, withdraw=False, before=journal.read_current(), pending=None)
+
+        @contextmanager
+        def lease(repository, **options):
+            with native_lease(repository, **options) as held:
+                parent_held = state["held"]
+                state["held"] = repository.path == journal.path or parent_held
+                try:
+                    yield held
+                finally:
+                    state["held"] = parent_held
+
+        def permission(observed):
+            if state["pending"] is not None and not state["interrupted"]:
+                self.assertTrue(state["held"])
+                state["interrupted"] = True
+                if state["withdraw"]:
+                    ignore = self.repo / ".gitignore"
+                    ignore.write_bytes(ignore.read_bytes().replace(b"/reviews/", b"/blocked/"))
+                raise preparation.files.HandoffCheckoutStorageChanged("handoff_ignore_required")
+            return native_permission(observed)
+
+        def load_current(connection):
+            current = native_load(connection)
+            if connection.in_transaction and current != state["before"] and not state["interrupted"]:
+                state["pending"] = current
+            return current
+
+        def initialize(repository, entries, **options):
+            initializations.append(repository.path)
+            return native_initialize(repository, entries, **options)
+
+        def publish():
+            return preparation.publish_ready(self.repo, "reviews/packet.json", ["reviews/a.json", "reviews/b.json"],
+                self.caller, route="manual", collection_requests=("Review first", "Review second"))
+
+        with (mock.patch.object(PreparationRepository, "_lease", lease),
+              mock.patch.object(PreparationRepository, "_load_current", side_effect=load_current),
+              mock.patch.object(preparation.files, "require_current_ignore", side_effect=permission),
+              mock.patch.object(CollectionRepository, "initialize", initialize)):
+            published = publish()
+            self.assertTrue(state["interrupted"])
+            rows, ready = journal.read()
+            self.assertEqual((len(rows), ready.version, ready.preparation_id), (2, 2, published["preparation_id"]))
+            self.assertEqual(state["pending"], ready)
+            self.assertEqual(initializations, [self.root / (ready.preparation_id + ".sqlite")])
+            before = journal.path.read_bytes()
+            state.update(interrupted=False, withdraw=True, before=ready, pending=None)
+            with self.assertRaises(HandoffError) as caught:
+                publish()
+            self.assertEqual(caught.exception.code, "handoff_ignore_required")
+            self.assertTrue(state["interrupted"])
+            self.assertEqual(journal.path.read_bytes(), before)
+            self.assertEqual(journal.read(), (rows, ready))
+            self.assertNotEqual(state["pending"], ready)
+            self.assertEqual(len(initializations), 2)
+            self.assertNotEqual(initializations[0], initializations[1])
+
     def pending(self, actor):
         with closing(storage.connect_initialized(self.target)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")

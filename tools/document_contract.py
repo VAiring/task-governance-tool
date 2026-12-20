@@ -50,6 +50,7 @@ ASYNC_BACKUP_PLAN = "docs/async-backup-plan.md"
 BACKUP_VALIDATION_PLAN = "docs/backup-validation-reuse-plan.md"
 INTEGRITY_VALIDATION_PLAN = "docs/integrity-validation-plan.md"
 INTEGRITY_VALIDATION_INVENTORY = "docs/integrity-validation-inventory.md"
+AUTOMATIC_COMPLETION_REDESIGN_PLAN = "docs/automatic-completion-redesign-plan.md"
 
 CANONICAL_DOCS = (
     "AGENTS.md",
@@ -88,6 +89,7 @@ CANONICAL_DOCS = (
     BACKUP_VALIDATION_PLAN,
     INTEGRITY_VALIDATION_PLAN,
     INTEGRITY_VALIDATION_INVENTORY,
+    AUTOMATIC_COMPLETION_REDESIGN_PLAN,
     HISTORY_INDEX,
 )
 METRIC_DOCS = CANONICAL_DOCS + (RELEASE_INSTALL, ARTIFACT_AUTHORING)
@@ -103,6 +105,7 @@ PACKAGE_LINK_TARGETS = (
 # These sections are closed authority edges. Their prose and link order are not
 # part of the contract; the required destination set is.
 ROUTE_SECTIONS = (
+    (AUTHORITY, "## Conditional Automatic Completion Redesign Plan", ("automatic-completion-redesign-plan.md",)),
     (AUTHORITY, "## Conditional Integrity Validation Transition", ("integrity-validation-plan.md", "integrity-validation-inventory.md")),
     (AUTHORITY, "## Conditional Backup Validation Reuse Plan", ("backup-validation-reuse-plan.md",)),
     (AUTHORITY, "## Conditional Asynchronous Backup Plan", ("async-backup-plan.md",)),
@@ -416,7 +419,7 @@ ROUTE_SECTIONS = (
     ),
     (
         "docs/specification.md",
-        "### Current Schema-v37 Persistence Contract",
+        "### Current Schema-v40 Persistence Contract",
         ("database-specification.md#current-schema-v22-persistence-contract",),
     ),
     (
@@ -431,7 +434,7 @@ ROUTE_SECTIONS = (
     ),
     (
         DESIGN,
-        "## Current Schema-v37 Ownership, Reviewer Binding, And Task Notes Design",
+        "## Current Schema-v40 Ownership, Reviewer Binding, And Task Notes Design",
         ("database-design.md#session-ownership-migration", "database-design.md#conditional-reviewer-binding-migration", "database-design.md#combined-session-slot-migration", "database-design.md#task-event-note-body-migration", "database-design.md#current-schema-v22-reservation-cleanup-design"),
     ),
     (
@@ -658,6 +661,7 @@ ROLE_TITLES = {
     ARTIFACT_AUTHORING: "# Artifact Authoring Guide",
     INTEGRITY_VALIDATION_PLAN: "# Integrity Validation Placement And Transition Design",
     INTEGRITY_VALIDATION_INVENTORY: "# Integrity Validation Transition Inventory",
+    AUTOMATIC_COMPLETION_REDESIGN_PLAN: "# Automatic Completion Redesign Implementation Plan",
 }
 HISTORY_MARKERS = (
     "NON-AUTHORITATIVE HISTORY",
@@ -1299,7 +1303,7 @@ def _section_bounds(scan: Scan, heading: str) -> tuple[int, int] | None:
 
 def _expected_registry() -> dict[str, object]:
     return {
-        "schema": "taskgov-document-authority-v30",
+        "schema": "taskgov-document-authority-v31",
         "mandatory_start": ["AGENTS.md", AUTHORITY, "live_task_contract"],
         "current": [
             "docs/specification.md", "docs/design.md", "plan.md",
@@ -1313,7 +1317,22 @@ def _expected_registry() -> dict[str, object]:
             DATABASE_SPECIFICATION, DATABASE_DESIGN,
         ],
         "mixed_execution": [],
-        "conditional": [STATE_LAYOUT_PLAN, VERIFICATION_DECLARATION_PLAN, SESSION_USAGE_PLAN, USAGE_CONTINUATION_PLAN, REVIEW_FINALIZATION_PLAN, RESPONSE_USAGE_DESIGN, REVIEW_CONTINUATION_PLAN, REVIEW_ANSWER_COLLECTION_DESIGN, OPERATION_ADMISSION_PLAN, LOGGER_DESIGN, ASYNC_BACKUP_PLAN, BACKUP_VALIDATION_PLAN, INTEGRITY_VALIDATION_PLAN],
+        "conditional": [
+            STATE_LAYOUT_PLAN,
+            VERIFICATION_DECLARATION_PLAN,
+            SESSION_USAGE_PLAN,
+            USAGE_CONTINUATION_PLAN,
+            REVIEW_FINALIZATION_PLAN,
+            RESPONSE_USAGE_DESIGN,
+            REVIEW_CONTINUATION_PLAN,
+            REVIEW_ANSWER_COLLECTION_DESIGN,
+            OPERATION_ADMISSION_PLAN,
+            LOGGER_DESIGN,
+            ASYNC_BACKUP_PLAN,
+            BACKUP_VALIDATION_PLAN,
+            INTEGRITY_VALIDATION_PLAN,
+            AUTOMATIC_COMPLETION_REDESIGN_PLAN,
+        ],
         "history_index": HISTORY_INDEX,
     }
 

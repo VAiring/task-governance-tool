@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -1257,6 +1258,8 @@ def add_verification_receipt(
     expected_target_generation: Any,
     database_target: DatabaseTarget | None = None,
     runner_selector: RunnerSelectionProvider | None = None,
+    runner_inputs_observer=None,
+    write_scope=None,
     caller: CallerIdentity = CallerIdentity(None),
 ) -> VerificationReceiptResult:
     """Append one immutable aggregate Receipt without changing Task state."""
@@ -1301,10 +1304,14 @@ def add_verification_receipt(
         raise
 
     runner_selection = None
+    confirm_runner_inputs = None
     if runner_selection_required:
+        finish_runner_inputs = runner_inputs_observer() if runner_inputs_observer is not None else None
         runner_selection = (
             runner_selector(observed) if runner_selector is not None else None
         )
+        if finish_runner_inputs is not None:
+            confirm_runner_inputs = finish_runner_inputs()
         try:
             connection.execute("BEGIN DEFERRED")
             current = read_internal_task(
@@ -1328,6 +1335,16 @@ def add_verification_receipt(
                 connection.rollback()
             raise
 
+    # Preserve caller-owned transactions for direct repository users. Public
+    # writers supply the Task scope and commit the effect before releasing it.
+    with (write_scope() if write_scope is not None else nullcontext()) as effect:
+        with connection if write_scope is not None else nullcontext():
+            return _persist_verification_receipt(connection, project, normalized_task_id, values,
+                database_target, ownership, caller, runner_selection, confirm_runner_inputs, effect)
+
+
+def _persist_verification_receipt(connection, project, normalized_task_id, values, database_target,
+                                  ownership, caller, runner_selection, confirm_runner_inputs, effect):
     if database_target is not None:
         begin_initialized_write(connection, database_target, operation_local=True, review_task_id=normalized_task_id)
     else:
@@ -1337,6 +1354,8 @@ def add_verification_receipt(
         raise TaskRepositoryError("not_found", "task was not found")
     if ownership is not None:
         task_ownership.require_mutation(connection, ownership, caller)
+    from .review_finalization_capture import require_expected_receipt
+    require_expected_receipt(connection, database_target, locked, ownership, caller)
     (
         _expectation,
         contract_revision,
@@ -1352,6 +1371,10 @@ def add_verification_receipt(
         values=values,
         runner_selection=runner_selection,
     )
+    if confirm_runner_inputs is not None:
+        confirm_runner_inputs()
+    if effect is not None:
+        effect.mark(source_revision["generation"])
     try:
         stored = insert_verification_receipt_locked(
             connection,

@@ -6,7 +6,7 @@ The independent effect queues still have to finish before publication.
 """
 
 from .usage_attribution import Transition
-from .usage_attribution_repository import resolve_operations
+from .usage_attribution_repository import resolve_operation_batches
 from .usage_evidence import digest, encode
 from .usage_reconciliation_core import _decode
 from .usage_reconciliation_relations import read_selected_relations
@@ -99,9 +99,9 @@ def _receipt_keys(connection, thread, turn, sequence):
             _response_work(connection, {"provider": key[0], "response_id": key[1]})
 
 
-def stage_input_turn(repository, core, connection, thread, turn):
+def stage_input_turn(repository, core_reader, connection, thread, turn):
     """Requalify exact original relations, including historical-origin closure."""
-    if not core.in_transaction or not connection.in_transaction:
+    if not connection.in_transaction:
         raise UsageError("usage_schema_invalid")
     repository.check_budget()
     occurrence_keys = tuple(map(tuple, connection.execute("SELECT DISTINCT position.provider,position.response_id FROM usage_response_positions position "
@@ -111,7 +111,7 @@ def stage_input_turn(repository, core, connection, thread, turn):
     operations = tuple(OperationObservation(item.thread_id, item.turn_id, item.project_id, item.task_id,
                                             item.event_id, item.generation, item.status)
                        for _, _, item in relations.current if item.event_id is not None)
-    resolved = resolve_operations(core, operations, check_budget=repository.check_budget)
+    resolved = resolve_operation_batches(core_reader, operations, check_budget=repository.check_budget)
     keys = sorted({(item.provider, item.response_id) for _, _, item in relations.current if item.response_id is not None})
     numeric = {(row["provider"], row["response_id"]): (row["thread_id"], row["turn_id"]) for row in connection.execute(
         "SELECT response.provider,response.response_id,response.thread_id,response.turn_id FROM usage_responses response "
@@ -229,6 +229,6 @@ def stage_input_turn(repository, core, connection, thread, turn):
             "ordered": sequence is not None, "responses": len(actual_keys)}
 
 
-def stage_one(repository, core, connection):
+def stage_one(repository, core_reader, connection):
     row = connection.execute("SELECT thread_id,turn_id FROM usage_reconcile_input_turn_work ORDER BY rowid LIMIT 1").fetchone()
-    return stage_input_turn(repository, core, connection, *row) if row is not None else None
+    return stage_input_turn(repository, core_reader, connection, *row) if row is not None else None

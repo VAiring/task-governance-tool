@@ -482,7 +482,7 @@ class MembershipTests(unittest.TestCase):
     def test_unresolved_global_absence_only_skips_when_the_whole_set_is_empty(self):
         from task_governance_tool.usage_reconciliation_events import reconcile_task
         for selected, outside in ((False, False), (True, False), (False, True), (True, True)):
-            with self.subTest(selected=selected, outside=outside), self.fixture.reader() as core, self.repository.connection(write=True) as connection:
+            with self.subTest(selected=selected, outside=outside), self.repository.connection(write=True) as connection:
                 connection.execute("DELETE FROM usage_reconcile_unresolved")
                 if selected:
                     connection.execute("INSERT INTO usage_reconcile_unresolved VALUES (?, 'selected')", (A,))
@@ -490,7 +490,7 @@ class MembershipTests(unittest.TestCase):
                     connection.execute("INSERT INTO usage_reconcile_unresolved VALUES (?, 'outside')", (B,))
                 sql = []
                 connection.set_trace_callback(sql.append)
-                reconcile_task(self.repository, core, connection, A, [])
+                reconcile_task(self.repository, self.fixture.reader, connection, A, [])
                 connection.set_trace_callback(None)
                 self.assertEqual(sum(item.startswith("DELETE FROM usage_reconcile_unresolved") for item in sql), int(selected or outside))
                 self.assertEqual(list(map(tuple, connection.execute("SELECT * FROM usage_reconcile_unresolved"))),

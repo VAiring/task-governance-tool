@@ -22,13 +22,15 @@ _SCHEMA = {
 
 class TransitionRepository(ReviewWaitRepository):
     @contextmanager
-    def serial(self, *, create=False):
+    def serial(self, *, create=False, new_only=False):
         fresh = _missing(self.path)
+        if new_only and (not fresh or not self._initial_sidecars_absent()):
+            raise RepositoryError("state_unreadable")
         if fresh and (not create or not _missing(self.lock_path)):
             raise RepositoryError("state_unreadable")
-        with self._lease(create_lock=create) as lease:
+        with self._lease(create_lock=create, new_only=new_only) as lease:
             if _missing(self.path):
-                if not create or not fresh:
+                if not create or not fresh or new_only and not self._initial_sidecars_absent():
                     raise RepositoryError("state_unreadable")
                 descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 os.close(descriptor)
@@ -37,6 +39,8 @@ class TransitionRepository(ReviewWaitRepository):
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version=1")
                     connection.execute("INSERT INTO schema_history VALUES (1,'review-continuation-transition-v1')")
+            elif new_only:
+                raise RepositoryError("state_unreadable")
             lease._database_identity = _identity(self._inspect())
             lease._check()
             yield lease

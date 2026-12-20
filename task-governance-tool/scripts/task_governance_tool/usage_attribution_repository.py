@@ -100,7 +100,12 @@ def resolve_operation(connection, operation: OperationObservation) -> str | None
 
 
 def resolve_operations(connection, operations, *, check_budget=lambda: None):
-    """Resolve an exact selection in bounded batches within the caller's read.
+    """Resolve an exact selection within the caller's admitted snapshot."""
+    return resolve_operation_batches(lambda: nullcontext(connection), operations, check_budget=check_budget)
+
+
+def resolve_operation_batches(core_reader, operations, *, check_budget):
+    """Read each selected batch under the supplied snapshot.
 
     Match count includes transitions with a different timestamp: selecting only
     the matching time would hide an ambiguous acknowledgement. No result is
@@ -115,17 +120,19 @@ def resolve_operations(connection, operations, *, check_budget=lambda: None):
             [item.event_id, item.project_id, item.task_id, item.generation, item.status, item.thread_id]
             for item in batch
         ])
+        with core_reader() as connection:
+            rows = connection.execute(
+                "SELECT request.key AS ordinal,event.task_event_id AS event_id,event.created_at AS event_time,"
+                "transition.transition_id,transition.created_at AS transition_time FROM json_each(?) request "
+                "LEFT JOIN task_events event ON event.task_event_id=json_extract(request.value,'$[0]') "
+                "AND event.project_id=json_extract(request.value,'$[1]') AND event.task_id=json_extract(request.value,'$[2]') "
+                "LEFT JOIN task_owner_transitions transition ON transition.project_id=json_extract(request.value,'$[1]') "
+                "AND transition.task_id=json_extract(request.value,'$[2]') AND transition.generation=json_extract(request.value,'$[3]') "
+                "AND transition.current_status=json_extract(request.value,'$[4]') AND transition.actor_session_id=json_extract(request.value,'$[5]')",
+                (arguments,),
+            ).fetchall()
         matches = {index: [] for index in range(len(batch))}
-        for row in connection.execute(
-            "SELECT request.key AS ordinal,event.task_event_id AS event_id,event.created_at AS event_time,"
-            "transition.transition_id,transition.created_at AS transition_time FROM json_each(?) request "
-            "LEFT JOIN task_events event ON event.task_event_id=json_extract(request.value,'$[0]') "
-            "AND event.project_id=json_extract(request.value,'$[1]') AND event.task_id=json_extract(request.value,'$[2]') "
-            "LEFT JOIN task_owner_transitions transition ON transition.project_id=json_extract(request.value,'$[1]') "
-            "AND transition.task_id=json_extract(request.value,'$[2]') AND transition.generation=json_extract(request.value,'$[3]') "
-            "AND transition.current_status=json_extract(request.value,'$[4]') AND transition.actor_session_id=json_extract(request.value,'$[5]')",
-            (arguments,),
-        ):
+        for row in rows:
             matches[row["ordinal"]].append(row)
         for index, operation in enumerate(batch):
             rows = matches[index]

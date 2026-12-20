@@ -522,6 +522,65 @@ def _enumerate_owned_tree(
     return tuple(files), tuple(item[1] for item in directories)
 
 
+def _clear_owned_windows_readonly(file: _OwnedDeletionFile, *, root: Path) -> None:
+    """Change only the readonly bit on the same singly linked opened object."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [("CreationTime", ctypes.c_longlong), ("LastAccessTime", ctypes.c_longlong),
+                    ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong),
+                    ("FileAttributes", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    query = kernel.GetFileInformationByHandleEx
+    change = kernel.SetFileInformationByHandle
+    for function in (query, change):
+        function.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        function.restype = wintypes.BOOL
+    name = str(file.path)
+    if not name.startswith("\\\\?\\"):
+        name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+    # GENERIC_READ | FILE_WRITE_ATTRIBUTES, read sharing only, OPEN_EXISTING,
+    # OPEN_REPARSE_POINT. The held object cannot be replaced or opened to write.
+    handle = create(name, 0x80000100, 0x01, None, 3, 0x00200000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        details = os.fstat(descriptor)
+        opened = FileIdentity(details.st_dev, details.st_ino, details.st_size, details.st_mtime_ns)
+        _, named = inspect_physical_file(file.path, root=root)
+        if opened != file.identity or named != opened or details.st_nlink != 1:
+            raise _failure()
+        information = BasicInfo()
+        if not query(handle, 0, ctypes.byref(information), ctypes.sizeof(information)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        attributes = information.FileAttributes
+        if attributes & 0x400 or not attributes & 0x01:  # reparse / not readonly
+            raise _failure()
+        # Zero timestamps preserve the existing times; NORMAL is needed when
+        # clearing readonly would otherwise produce zero (meaning no change).
+        update = BasicInfo()
+        update.FileAttributes = (attributes & ~0x01) or 0x80
+        if not change(handle, 0, ctypes.byref(update), ctypes.sizeof(update)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.close(descriptor)
+
+
 def _remove_validated_tree(
     *,
     root: Path,
@@ -538,7 +597,16 @@ def _remove_validated_tree(
         if identity != file.identity:
             raise _failure()
         try:
-            validated_path.unlink()
+            try:
+                validated_path.unlink()
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                _clear_owned_windows_readonly(file, root=root)
+                validated_path, identity = inspect_physical_file(file.path, root=root)
+                if identity != file.identity or time.monotonic() > deadline:
+                    raise _failure()
+                validated_path.unlink()
         except OSError as exc:
             raise _failure() from exc
         if time.monotonic() > deadline:

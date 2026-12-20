@@ -59,6 +59,10 @@ def core_basis(core, project_id, *, task_ids=None):
         + " ORDER BY binding.review_receipt_id", parameters)]
     fingerprint = digest({"transitions": [tuple(getattr(row, key) for key in row.__dataclass_fields__) for row in transitions],
                           "cycles": cycles, "reviewers": reviewers})
+    return fingerprint, execution_periods(transitions, cycles)
+
+
+def execution_periods(transitions, cycles):
     cycle_by_execution = {row["execution_id"]: row for row in cycles}
     periods, preceding = {}, {}
     for change in transitions:
@@ -74,7 +78,7 @@ def core_basis(core, project_id, *, task_ids=None):
             if key in periods and cycle is not None and cycle["task_id"] == change.task_id:
                 periods[key]["completion_cycle_id"] = cycle["completion_cycle_id"]
             preceding[change.task_id] = change.transition_id
-    return fingerprint, list(periods.values())
+    return list(periods.values())
 
 
 class UsageEvidenceRepository(UsageAttributionRepository):

@@ -217,10 +217,12 @@ class IncrementalEvidencePublicationTests(unittest.TestCase):
         path = target.resolved_evidence_root / BASELINE_FILENAME
         original = path.read_bytes()
         before = target.resolved_evidence_index.read_bytes()
+        schema_field = f'"schema_version":{storage.SCHEMA_VERSION}'.encode("ascii")
         for raw in (original.replace(b'"format_version":1', b'"format_version":true', 1),
-                    original.replace(b'"schema_version":37', b'"schema_version":35', 1),
+                    original.replace(schema_field, b'"schema_version":35', 1),
                     b'{"format_version":1,"format_version":1}\n'):
             with self.subTest(raw_length=len(raw)):
+                self.assertNotEqual(raw, original)
                 path.write_bytes(raw)
                 with self.no_global_audit():
                     self.assertEqual(publication.run_routine_evidence_projection(target).code, "failed")

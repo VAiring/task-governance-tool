@@ -45,7 +45,7 @@ def _allowlist_end(text, start):
     raise ValueError
 
 
-def prepare_tool_allowlist(raw):
+def prepare_tool_allowlist(raw, *, tool=TOOL, expand=True):
     """Admit the one existing server/tool; never create launch configuration.
 
     The parsed before/after comparison is the write boundary. Unsupported TOML
@@ -67,7 +67,11 @@ def prepare_tool_allowlist(raw):
     if not any(type(server.get(key)) is str and server[key] for key in ("command", "url")):
         return None, "missing"
     disabled = server.get("disabled_tools", [])
-    if type(disabled) is not list or any(type(item) is not str for item in disabled) or TOOL in disabled:
+    if type(disabled) is not list or any(type(item) is not str for item in disabled):
+        raise ValueError
+    if tool in disabled:
+        if not expand:
+            return None, "tool_not_allowed"
         raise ValueError
     connection = "configured" if server.get("enabled", True) else "disabled"
     if "enabled_tools" not in server:
@@ -76,8 +80,10 @@ def prepare_tool_allowlist(raw):
     if (type(enabled) is not list or any(type(item) is not str for item in enabled)
             or len(set(enabled)) != len(enabled)):
         raise ValueError
-    if TOOL in enabled:
+    if tool in enabled:
         return None, connection
+    if not expand:
+        return None, "tool_not_allowed"
     tables = list(re.finditer(r"(?m)^[ \t]*\[mcp_servers\.taskgov_review_wait\][ \t]*(?:#[^\r\n]*)?\r?$", text))
     if len(tables) != 1:
         raise ValueError
@@ -93,10 +99,10 @@ def prepare_tool_allowlist(raw):
     finish = _allowlist_end(text, start)
     if finish > end:
         raise ValueError
-    replacement = json.dumps([*enabled, TOOL], ensure_ascii=False)
+    replacement = json.dumps([*enabled, tool], ensure_ascii=False)
     updated = text[:start] + replacement + text[finish:]
     expected = deepcopy(document)
-    expected["mcp_servers"][SERVER]["enabled_tools"].append(TOOL)
+    expected["mcp_servers"][SERVER]["enabled_tools"].append(tool)
     if tomllib.loads(updated) != expected:
         raise ValueError
     encoded = updated.encode("utf-8")
@@ -107,29 +113,31 @@ def prepare_tool_allowlist(raw):
     return encoded, connection
 
 
-def _owned(handler):
-    return type(handler) is dict and (handler.get("statusMessage") == MARKER
-        or handler.get("server") == SERVER and handler.get("tool") == TOOL)
+def _owned(handler, desired):
+    return type(handler) is dict and (handler.get("statusMessage") == desired["statusMessage"]
+        or handler.get("server") == SERVER and handler.get("tool") == desired["tool"])
 
 
-def _contains_owned(value):
+def _contains_owned(value, desired):
     if type(value) is dict:
-        return _owned(value) or any(_contains_owned(item) for item in value.values())
-    return type(value) is list and any(_contains_owned(item) for item in value)
+        return _owned(value, desired) or any(_contains_owned(item, desired) for item in value.values())
+    return type(value) is list and any(_contains_owned(item, desired) for item in value)
 
 
 def merge_definition(document):
+    event = {key: "${" + key + "}" for key in
+             ("hook_event_name", "session_id", "agent_id", "turn_id", "stop_hook_active")}
+    desired = dict(type="mcp_tool", server=SERVER, tool=TOOL, input={"event": event}, timeout=30, statusMessage=MARKER)
+    return _merge_definition(document, desired, "SubagentStop", (None, "", "*"))
+
+
+def _merge_definition(document, desired, event_name, matchers):
     if type(document) is not dict:
         raise ValueError
     result = deepcopy(document)
     events = result.setdefault("hooks", {})
     if type(events) is not dict:
         raise ValueError
-    # Official MCP-hook interpolation preserves each event field's JSON type.
-    # Forward only identity hints; never the assistant body or transcript path.
-    event = {key: "${" + key + "}" for key in
-             ("hook_event_name", "session_id", "agent_id", "turn_id", "stop_hook_active")}
-    desired = dict(type="mcp_tool", server=SERVER, tool=TOOL, input={"event": event}, timeout=30, statusMessage=MARKER)
     found = False
     for event, groups in events.items():
         if type(groups) is not list:
@@ -141,8 +149,8 @@ def merge_definition(document):
             for handler in group["hooks"]:
                 if type(handler) is not dict:
                     raise ValueError
-                if _owned(handler):
-                    if (event != "SubagentStop" or group.get("matcher") not in (None, "", "*")
+                if _owned(handler, desired):
+                    if (event != event_name or group.get("matcher") not in matchers
                             or handler != desired):
                         raise ValueError
                     if not found:
@@ -152,7 +160,10 @@ def merge_definition(document):
                     handlers.append(handler)
             group["hooks"] = handlers
     if not found:
-        events.setdefault("SubagentStop", []).append({"hooks": [desired]})
+        group = {"hooks": [desired]}
+        if matchers[0] is not None:
+            group["matcher"] = matchers[0]
+        events.setdefault(event_name, []).append(group)
     return result
 
 
@@ -162,6 +173,24 @@ def setup_answer_hook(root, *, enabled, read_only, diagnostic=None):
     Shared config publication primitives are reused, not numerical collection.
     Existing inline definitions are never silently duplicated or rewritten.
     """
+    desired = merge_definition({})["hooks"]["SubagentStop"][0]["hooks"][0]
+    return _setup_review_hook(root, enabled, read_only, diagnostic, desired,
+                              "SubagentStop", (None, "", "*"), "review_answer", expand=True)
+
+
+def setup_verification_entry_hook(root, *, enabled, read_only, diagnostic=None, observe_sources=None):
+    from .verification_entry import EVENT, FIELDS, TOOL as entry_tool
+    inputs = {field: "${" + field + "}" for field in FIELDS}
+    inputs["event"] = "${hook_event_name}"
+    desired = dict(type="mcp_tool", server=SERVER, tool=entry_tool, input=inputs, timeout=45,
+                   statusMessage="taskgov: confirm verification entry")
+    return _setup_review_hook(root, enabled, read_only, diagnostic, desired,
+                              EVENT, ("^Bash$",), "verification_entry", expand=False,
+                              observe_sources=observe_sources)
+
+
+def _setup_review_hook(root, enabled, read_only, diagnostic, desired, event_name, matchers, label, *, expand,
+                       observe_sources=None):
     if diagnostic is None:
         diagnostic = {}
     diagnostic.update(status="disabled", planned_writes=[], completed_writes=[],
@@ -169,24 +198,25 @@ def setup_answer_hook(root, *, enabled, read_only, diagnostic=None):
     if enabled is not True:
         return "off", False
     diagnostic["status"] = "unavailable"
-    diagnostic["error"] = "review_answer_setup_unavailable"
+    diagnostic["error"] = label + "_setup_unavailable"
     directory = root / ".codex"
     if path_lexically_exists(directory):
         inspect_physical_directory(directory, root=root)
     inline = _read(directory / "config.toml", root) if directory.exists() else None
-    if inline and _contains_owned(tomllib.loads(inline[0].decode("utf-8-sig")).get("hooks", {})):
+    if inline and _contains_owned(tomllib.loads(inline[0].decode("utf-8-sig")).get("hooks", {}), desired):
         raise ValueError
-    allowlist, connection = prepare_tool_allowlist(inline[0] if inline else None)
+    allowlist, connection = prepare_tool_allowlist(inline[0] if inline else None,
+                                                  tool=desired["tool"], expand=expand)
     diagnostic["connection"] = connection
     path = directory / "hooks.json"
     original = _read(path, root) if directory.exists() else None
     document = json.loads(original[0].decode("utf-8-sig"), object_pairs_hook=_unique_object,
         parse_constant=_reject_constant) if original is not None else {}
-    merged = merge_definition(document)
+    merged = _merge_definition(document, desired, event_name, matchers)
     changed = merged != document
     writes = diagnostic["planned_writes"]
     if changed:
-        writes.append("review_answer_hook_prepare")
+        writes.append(label + "_hook_prepare")
     if allowlist is not None:
         writes.append("review_answer_tool_allowlist_prepare")
     if changed:
@@ -195,7 +225,7 @@ def setup_answer_hook(root, *, enabled, read_only, diagnostic=None):
             raise ValueError
         if not read_only:
             _publish(path, root, original, raw)
-            diagnostic["completed_writes"].append("review_answer_hook_prepare")
+            diagnostic["completed_writes"].append(label + "_hook_prepare")
     if allowlist is not None and not read_only:
         _publish(directory / "config.toml", root, inline, allowlist)
         diagnostic["completed_writes"].append("review_answer_tool_allowlist_prepare")
@@ -205,4 +235,6 @@ def setup_answer_hook(root, *, enabled, read_only, diagnostic=None):
     definition = "off" if changed and read_only else "on"
     if connection != "configured" or allowlist is not None and read_only:
         definition = "off"
+    if definition == "on" and observe_sources is not None:
+        observe_sources(tuple(source[1] if source is not None else None for source in (inline, original)))
     return definition, changed or allowlist is not None

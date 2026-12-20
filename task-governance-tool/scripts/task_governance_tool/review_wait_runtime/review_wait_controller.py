@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 SHORT_RULE = "FREQ=MINUTELY;INTERVAL=1"
 TEN_MINUTE_RULE = "FREQ=MINUTELY;INTERVAL=10"
 MAX_REVIEWERS = 64
+MAX_BINDING_INTEGER = 2**53 - 1
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}\Z")
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _DAILY = re.compile(r"FREQ=DAILY;BYHOUR=([0-9]{1,2});BYMINUTE=([0-9]{1,2});BYSECOND=([0-9]{1,2});COUNT=1\Z")
@@ -40,7 +41,7 @@ def _token(value: object, *, empty: bool = False) -> None:
 
 
 def _positive(value: object, *, zero: bool = False) -> None:
-    _require(type(value) is int and (0 if zero else 1) <= value <= 2**53 - 1)
+    _require(type(value) is int and (0 if zero else 1) <= value <= MAX_BINDING_INTEGER)
 
 
 def _stored_text(value: object, limit: int) -> None:

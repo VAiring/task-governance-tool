@@ -7,7 +7,8 @@ no worker is recovered or retried from an old request.
 """
 
 from dataclasses import asdict, dataclass, replace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 import sys
 
@@ -20,7 +21,8 @@ from task_governance_tool.state_resolver import resolve_project_state
 from task_governance_tool.task_values import validate_task_id
 from .review_wait_basis import BasisError, PublicTaskBasisReader
 from .review_wait_host import PublicMcpHost, HostAdapterError, admit_executor_metadata, executor_turn_id
-from .review_wait_repository import ReviewWaitRepository
+from .review_wait_direct import DirectProbe, binding_digest
+from .review_wait_repository import RepositoryError, ReviewWaitRepository
 from .review_wait_server import ReviewWaitSession, SessionConfig, serve
 from .review_wait_service import ServiceConfig
 from .host_server_selection import AutoServer
@@ -40,6 +42,9 @@ _ANSWER_EVENT = {"type": "object", "properties": {
 _ANSWER_REVIEWERS = {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
     "items": {"type": "string"}, "description": "Actual returned child UUIDs in immutable prepared-slot order."}
 OPERATIONS = {
+    "delegate_verification": {"task_id": _ID, "target_generation": {"type": "integer", "minimum": 1},
+                              "attempt_id": _ID},
+    "verification_entry": {"event": _ID, "session_id": _ID, "turn_id": _ID, "tool_use_id": _ID},
     "answer_collect": {"event": _ANSWER_EVENT, "task_id": _ID, "reviewer_ids": _ANSWER_REVIEWERS,
                        "action": {"type": "string", "const": "arm"}},
     "wait": {"task_id": _ID, "reviewer_ids": {"type": "array", "minItems": 1,
@@ -78,7 +83,7 @@ class ProjectConfig:
 
 class ProjectReviewWaitSession:
     operations = OPERATIONS
-    tool_operations = {"review_answer_collect": "answer_collect"}
+    tool_operations = {"review_answer_collect": "answer_collect", "review_verification_entry": "verification_entry"}
     argument_shapes = {"answer_collect": ({"event"}, {"task_id", "reviewer_ids"}, {"action", "task_id", "reviewer_ids"})}
 
     def __init__(self, config, *, host_factory=None, basis_factory=None,
@@ -100,7 +105,10 @@ class ProjectReviewWaitSession:
         self.clock = clock
         self.sessions = {}
         self.closed = False
-        self.managed = ManagedWait(self)
+        self.verification_delegation = None
+        from task_governance_tool.review_resume import ResumeWorker
+        self.resume_worker = ResumeWorker()
+        self.managed = ManagedWait(self, effect_target=self._wait_effect_target)
         self.runtime_identity = runtime_identity
         self.backup_observer = None
         self._backup_startup_reason = "unknown"
@@ -187,8 +195,10 @@ class ProjectReviewWaitSession:
             "Other binding failures do not prove either cause. "
         )
         descriptions = {
+            "delegate_verification": "Retired integrated entry. Returns the retirement reason without effects.",
+            "verification_entry": "Desktop PostToolUse hook only. Joins the standard Taskgov entry to its completed command in the authenticated parent turn. The parent does not call this tool.",
             "answer_collect": "Explicitly enabled answer collection, independent of waiting. Hook arm accepts typed event identity hints only. Parent arm accepts the original Task and ordered actual child UUIDs. New tracking requests bind a fresh dedicated child once, then observe its latest complete final until the first valid completed answer is frozen. Invalid format remains unadopted; valid negative/unable results also freeze. For a newly prepared continuation, call with action=arm BEFORE sending its follow-up: the existing dedicated reviewer must have ended its prior turn, which becomes the excluded baseline. Repeating arm reuses that baseline, never resends. Old issued requests retain exact-turn recovery. Only the parent arm may reconcile an interrupted publication against its saved intent, exact path and full bytes. Returns bounded facts without answer bodies. No correction sends, workers, timers, registration or completion. Unknown sends never authorize replay or prove delivery; use the existing parent recovery.",
-            "wait": "Wait for the original Task and actual returned reviewers using the authorized connected service. Creates and starts its same-parent timer; delegate waiting and end the turn on ok=true,status=waiting,parent_may_end=true. On failure, report the limitation and recovery condition before ordinary turn end; no automatic resumption is promised. A matching prepare-finalization intent runs fixed registration, gates, local commit and completion before notification; otherwise it notifies review end only. A received body matching the original Task/target generation with status=completed, successful stages, actual Task done and sufficient reporting facts without unresolved contradiction or action permits direct reporting without another guide read, routine query or replay. Include all Findings (also low/resolved), warnings, limitations and not_recorded work; these alone do not exclude success. Labels (including delivery.source_body=complete), correlation, ok=true, review end/PASS and send acceptance alone prove neither completion nor unseen content. Follow references/review_wait.md#normal-wait for waiting; other results, including incomplete, unknown, failed, conflicting or action-requiring reports, use references/task_workflow.md#continue-after-reviews. No separate ACK or routine status call; next-Task authority reads and existing gates still apply.",
+            "wait": "Wait for the original manual Task review and actual returned reviewers using the authorized connected service. Creates a same-parent review-end notification only. On ok=true,status=waiting,parent_may_end=true the parent may end its turn. Integrated verification and completion use the standard shell entry. Readiness or a review-end notice does not establish completion. Follow references/review_wait.md#normal-wait.",
             "inspect": "Read-only diagnosis of the caller's Task wait and runtime identity. A generated collected-review request may also ask its reviewer to call once for connection preparation in that reviewer's own context; absent is expected without an owned wait, and failure does not stop review. observation distinguishes request phase, exact worker running/stopped/unknown, direct versus saved joined termination, timer/send/receipt and observation time. No saved start flag proves life or exit; never starts/retries effects or writes evidence. Old notification observations are not current state. No routine parent poll or completion gate.",
             "stop": "Explicitly stop this parent's Task wait and clean up only known effects; no unknown-operation retry. operation reports cleanup separately from observation of the same worker running/stopped/unknown. Successful cleanup survives a later observation failure; unknown observation alone requires no repeat stop. Saved joined termination remains readable after restart.",
             "prepare": "Compatibility only: prepare the earlier per-reservation flow with an authorized PAUSED same-parent timer; no timer or send effect. Normal waiting uses review_wait_wait.",
@@ -198,7 +208,8 @@ class ProjectReviewWaitSession:
             "direct_cancel": "Compatibility/recovery only: cancel an earlier wait and clean up known-ACTIVE state; never retry unknown effects. Normal cancellation uses review_wait_stop.",
             "direct_ack": "Compatibility only: acknowledge an earlier wait in a genuinely new turn of this same parent, without review evidence. Normal waiting records receipt automatically.",
         }
-        return [{"name": "review_answer_collect" if operation == "answer_collect" else "review_wait_" + operation,
+        names = {operation: name for name, operation in ProjectReviewWaitSession.tool_operations.items()}
+        return [{"name": names.get(operation, "review_wait_" + operation),
                  "description": (initial_wait_guidance if operation == "wait" else "") + descriptions[operation],
                  "inputSchema": {"type": "object", "properties": fields,
                                  **({"oneOf": [{"type": "object", "properties": {key: fields[key] for key in shape},
@@ -415,6 +426,9 @@ class ProjectReviewWaitSession:
                 "task_id": task_id, "bound": True, **result}
 
     def _location(self, *, enabling):
+        return self._resolve_location(enabling=enabling).paths
+
+    def _resolve_location(self, *, enabling):
         inspection = inspect_project_scope(repo=self.config.repo, repo_explicit=True,
             script_path=self.skill / "scripts/review_wait_server.py",
             include_runtime=False, include_package=False, include_ignore=enabling)
@@ -432,7 +446,45 @@ class ProjectReviewWaitSession:
             raise DiagnosticError(reason if reason in PROJECT_REASONS else "project_unavailable")
         from task_governance_tool.debug_log import allow_output
         allow_output()
-        return resolution.paths
+        return resolution
+
+    def _wait_effect_target(self, paths):
+        resolution = self._resolve_location(enabling=False)
+        if resolution.paths != paths:
+            raise DiagnosticError("project_unavailable")
+        return resolution.target
+
+    @contextmanager
+    def _direct_effect(self, path, task_id, automation_id):
+        from task_governance_tool.review_effect_scope import TaskEffectBusy, task_effect
+        from task_governance_tool.sqlite_connection import StorageError
+
+        resolution = self._resolve_location(enabling=False)
+        target = resolution.target
+        if path != resolution.paths.review_wait_store(automation_id) or not target.canonical_fixed:
+            raise RepositoryError("binding_mismatch")
+        try:
+            with task_effect(target, task_id) as effect:
+                # Read the original controller without acquiring its operation permit.
+                controller = ReviewWaitRepository(path).read().controller
+                binding = controller.binding
+                if (binding.task_id != task_id or controller.reservation.timer_id != automation_id
+                        or binding.parent_thread_id != controller.reservation.parent_thread_id
+                        or (binding.project_id, binding.project_path_hash, binding.project_binding_generation)
+                        != (target.project.project_id, target.project.canonical_path_hash, target.binding_generation)):
+                    raise RepositoryError("binding_mismatch")
+                digest = binding_digest(controller)
+
+                def mark(record):
+                    if record.binding_digest != digest:
+                        raise RepositoryError("binding_mismatch")
+                    effect.mark(binding.target_generation)
+
+                yield mark
+        except TaskEffectBusy as exc:
+            raise RepositoryError("writer_busy") from exc
+        except StorageError as exc:
+            raise RepositoryError("state_unreadable") from exc
 
     def _reader(self, repo, task, parent, wait_id, **kwargs):
         reader = self.basis_factory(repo, task, parent, wait_id, **kwargs)
@@ -459,26 +511,12 @@ class ProjectReviewWaitSession:
                 raise BasisError()
             if preparation.route == "manual":
                 return None  # Presence of an older intent cannot promote this route.
+            raise DiagnosticError("legacy_finalization_entry_retired")
         intent = paths.review_finalization_store(binding.parent_thread_id,
                                                  binding.task_id, binding.target_generation)
         if not path_lexically_exists(intent):
             return None
-        from task_governance_tool.review_finalization import Finalizer
-        from task_governance_tool.session_identity import CallerIdentity
-        finalizer = Finalizer(self.config.repo, binding.task_id, CallerIdentity(binding.parent_thread_id),
-                              generation=binding.target_generation)
-        rounds = finalizer.journal.read_rounds()
-        basis = rounds[-1].basis
-        if preparation is not None:
-            from task_governance_tool.review_finalization import require_preparation_intent
-            from task_governance_tool.session_identity import CallerIdentity
-            if preparation.finalization_store != intent.name:
-                raise BasisError()
-            require_preparation_intent(preparation, rounds[0], preparation.basis,
-                CallerIdentity(binding.parent_thread_id))
-        if any(basis.get(key) != value for key, value in asdict(binding).items() if key != "wait_id"):
-            raise BasisError()
-        return finalizer
+        raise DiagnosticError("legacy_finalization_entry_retired")
 
     def _continuation(self, binding, round_record, *, historical=False):
         """Validate an operational round against current native authority.
@@ -509,7 +547,7 @@ class ProjectReviewWaitSession:
             raise DiagnosticError("review_continuation_basis_changed")
         return current
 
-    def _wait_round_current(self, binding, round_record):
+    def _wait_round_current(self, binding, round_record, *, paths=None):
         """Prove the saved fence before a new occurrence can create host effects.
 
         Called again under request admission, which continuation preparation
@@ -517,7 +555,7 @@ class ProjectReviewWaitSession:
         """
         from .continuation_transition_repository import TransitionRepository
         from .managed_wait import basis_digest
-        paths = self._location(enabling=False)
+        paths = self._location(enabling=False) if paths is None else paths
         transition_path = paths.review_continuation_store(binding.parent_thread_id, binding.task_id, binding.target_generation)
         if not path_lexically_exists(transition_path):
             if round_record is not None:
@@ -575,7 +613,12 @@ class ProjectReviewWaitSession:
                                 self.config.timezone, "host_node_intl")
         config = SessionConfig(service, self.config.repo, task_id, automation_id,
                                self.skill / "scripts/review_handoff.py")
-        options = {"diagnostic_scope": self._worker_scope}
+        effect_scope = partial(self._direct_effect, path, task_id, automation_id)
+        def effect_stopping():
+            return self.closed
+
+        options = {"diagnostic_scope": self._worker_scope,
+                   "direct_factory": partial(DirectProbe, effect_scope=effect_scope, effect_stopping=effect_stopping)}
         host_factory = self.host_factory
         if managed:
             def answer_reviewers(controller):
@@ -592,6 +635,7 @@ class ProjectReviewWaitSession:
             options["prepare_reviewer_reader"] = prepare_reviewer_reader
             options["direct_factory"] = lambda *args, **kwargs: ManagedDirectProbe(
                 *args, finalization_factory=lambda controller: self._finalizer(controller.binding),
+                effect_scope=effect_scope, effect_stopping=effect_stopping,
                 dispatch_path=lambda parent: self._location(enabling=False).review_wait_dispatch_store(parent),
                 observation_factory=lambda controller: self.managed.observe(task_id,
                     {"threadId": controller.binding.parent_thread_id}, self._location(enabling=False)),
@@ -625,6 +669,12 @@ class ProjectReviewWaitSession:
         return {"version": 1, "code_id": None, "supported_schema": None,
                 "deployed_supported_schema": None, "comparison": "unknown"}
 
+    def _launch_runtime_matches(self, skill_root, implementation):
+        from task_governance_tool.state_resolver import SCHEMA_VERSION
+        return self.runtime_identity is not None and self.runtime_identity.matches_verified_core(
+            skill_root, implementation.core_files, loaded_schema=SCHEMA_VERSION,
+        )
+
     def _worker_scope(self, *, operation="review_wait_worker"):
         from task_governance_tool.debug_log import operation_scope
         return operation_scope(self.config.repo, entrypoint=self.skill / "scripts/review_wait_server.py",
@@ -634,7 +684,7 @@ class ProjectReviewWaitSession:
         from task_governance_tool.debug_log import operation_scope
         with operation_scope(self.config.repo, entrypoint=self.skill / "scripts/review_wait_server.py",
                 operation="review_wait", repo_explicit=True,
-                read_only=operation in {"inspect", "view", "direct_status"}):
+                read_only=operation in {"inspect", "view", "direct_status", "delegate_verification"}):
             return self._handle_scoped(operation, arguments, metadata)
 
     def _handle_scoped(self, operation, arguments, metadata):
@@ -650,8 +700,11 @@ class ProjectReviewWaitSession:
             request_error = exc
             result = diagnostic.failure({"ok": False, "error": "review_wait_unavailable"}, error=exc)
             admitted = diagnostic.stage not in {"request", "executor_admission"}
-        if result.get("ok") is not True and "diagnostic" not in result:
-            result = diagnostic.failure(result)
+        if result.get("ok") is not True:
+            if "diagnostic" not in result:
+                result = diagnostic.failure(result)
+            if operation in {"delegate_verification", "verification_entry"}:
+                result = {**result, "parent_may_end": False}
         diagnostics.request(diagnostic, result=result, error=request_error,
             outcome=Outcome.RETURNED if result.get("ok") is True else Outcome.FAILED)
         if getattr(diagnostic, "answer_collection", None) is not None:
@@ -703,6 +756,12 @@ class ProjectReviewWaitSession:
                 return {"ok": False, "error": "invalid_request"}
             diagnostic.stage = "executor_admission"
             actual = admit_executor_metadata(metadata)
+            if operation == "delegate_verification":
+                return {"ok": False, "error": "legacy_finalization_entry_retired", "parent_may_end": False}
+            if operation == "verification_entry":
+                from task_governance_tool.verification_entry import intake
+                diagnostic.stage = "project_admission"
+                return intake(self, arguments, actual, diagnostic)
             if operation == "answer_collect":
                 diagnostic.stage = "operation"
                 from task_governance_tool.review_answer import AnswerError
@@ -742,8 +801,9 @@ class ProjectReviewWaitSession:
                 diagnostics.bind_request(parent_id=actual["threadId"])
                 # Validate live ownership before creating even an empty directory.
                 diagnostic.stage = "basis_before"
-                self._reader(self.config.repo, task_id, actual["threadId"], "prepare",
-                             helper=self.skill / "scripts/review_handoff.py")()
+                binding = self._reader(self.config.repo, task_id, actual["threadId"], "prepare",
+                                       helper=self.skill / "scripts/review_handoff.py")()
+                self._finalizer(binding)
                 diagnostic.stage = "state_create"
                 diagnostic.local_state = "may_have_changed"
                 self._ensure_root(paths)
@@ -759,6 +819,8 @@ class ProjectReviewWaitSession:
                 if (controller.binding.parent_thread_id != actual["threadId"]
                         or controller.reservation.timer_id != automation):
                     return {"ok": False, "error": "caller_mismatch"}
+                if operation == "direct_delete_start":
+                    self._finalizer(controller.binding)
                 session = self._session(path, controller.binding.task_id, automation)
                 args = {key: value for key, value in arguments.items() if key != "automation_id"}
             diagnostic.stage = "operation"
@@ -803,6 +865,8 @@ class ProjectReviewWaitSession:
         from . import worker_diagnostics as diagnostics
         from .worker_diagnostics import Stage, Outcome
         self.closed = True
+        resume_closed = self.resume_worker.close()
+        delegation_closed = self.verification_delegation is None or self.verification_delegation.close()
         usage_closed = True
         if self.usage_observer is not None:
             try:
@@ -814,7 +878,7 @@ class ProjectReviewWaitSession:
                 self.backup_observer.close()
             except Exception:
                 pass
-        succeeded = usage_closed
+        succeeded = usage_closed and delegation_closed and resume_closed
         for session in self.sessions.values():
             try:
                 # A finite scope per existing session, including EOF cleanup.

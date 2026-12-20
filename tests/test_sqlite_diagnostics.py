@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "task-governance-tool/scripts"))
 from task_governance_tool import sqlite_connection as connections
 from task_governance_tool import sqlite_diagnostics as diagnostics
 from task_governance_tool import state_paths
+from task_governance_tool.completion import safe_git_environment
 
 SECRET = "Authorization: Bearer private-diagnostic-sentinel"
 TEST_ROOT = ROOT / ".tmp-sqlite-diagnostics-tests"
@@ -35,7 +36,8 @@ class SQLiteDiagnosticsTests(unittest.TestCase):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("isolated fixture", encoding="utf-8")
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True,
+                       env=safe_git_environment())
         (self.root / ".gitignore").write_text("/.taskgov/\n", encoding="ascii")
         self.directory = self.root / ".taskgov/diagnostics/sqlite"
         self.directory.mkdir(parents=True)

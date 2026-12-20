@@ -16,6 +16,8 @@ from typing import Callable
 from task_governance_tool.completion import (
     CompletionEvidenceError,
     FULL_GIT_OBJECT_ID,
+    call_git_reader,
+    record_unavailable_git_read,
     resolve_git_commit,
     safe_git_command,
     safe_git_environment,
@@ -57,9 +59,19 @@ class GitSnapshotError(Exception):
     code: str
     message: str
     field: str
+    # Set only for an observed nonzero command exit after successful I/O and cleanup.
+    exit_status: int | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         return self.message
+
+
+class GitSnapshotMismatch(GitSnapshotError):
+    """Observed Git material cannot match a previously captured valid snapshot."""
+
+
+class GitSnapshotUnavailable(GitSnapshotError):
+    """The expected snapshot could not be observed for comparison."""
 
 
 @dataclass(frozen=True)
@@ -181,27 +193,33 @@ def run_git_stream(
     with aggregate(run_git_stream, unit='bytes') as measurement:
 
         try:
-            process = subprocess.Popen(
+            process = call_git_reader(subprocess.Popen,
                 [*safe_git_command(repo), *arguments],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
                 env=safe_git_environment(),
+                unavailable=GitSnapshotUnavailable(code, message, field),
             )
-        except OSError as exc:
-            raise snapshot_error(code, message, field) from exc
+        except (OSError, subprocess.SubprocessError):
+            raise snapshot_error(code, message, field) from GitSnapshotUnavailable(code, message, field)
 
         digest = hashlib.sha256()
         byte_count = 0
         reader_errors: list[Exception] = []
+        stdout_unavailable = False
 
         def read_stdout() -> None:
-            nonlocal byte_count
+            nonlocal byte_count, stdout_unavailable
             try:
                 assert process.stdout is not None
                 while True:
-                    chunk = process.stdout.read(GIT_STREAM_CHUNK_SIZE)
+                    try:
+                        chunk = process.stdout.read(GIT_STREAM_CHUNK_SIZE)
+                    except (OSError, ValueError):
+                        stdout_unavailable = True
+                        raise
                     if not chunk:
                         break
                     byte_count += len(chunk)
@@ -263,9 +281,18 @@ def run_git_stream(
             reader_error = reader_errors[0]
             if not isinstance(reader_error, (OSError, ValueError)):
                 raise reader_error
+            if not stdout_unavailable:
+                raise snapshot_error(code, message, field) from reader_error
+            if isinstance(reader_error, OSError) and not cleanup_incomplete:
+                raise record_unavailable_git_read(GitSnapshotUnavailable(code, message, field)) from reader_error
             cleanup_incomplete = True
-        if cleanup_incomplete or reader.is_alive() or timed_out or returncode != 0:
-            raise snapshot_error(code, message, field)
+        if cleanup_incomplete or reader.is_alive():
+            # Preserve the failed observation without authorizing a retry after incomplete cleanup.
+            raise snapshot_error(code, message, field) from GitSnapshotUnavailable(code, message, field)
+        if timed_out:
+            raise record_unavailable_git_read(GitSnapshotUnavailable(code, message, field))
+        if returncode != 0:
+            raise GitSnapshotError(code, message, field, exit_status=returncode)
         measurement.count(byte_count)
         return GitStreamIdentity(
             byte_count=byte_count,
@@ -413,7 +440,7 @@ def _parse_index_record(
     object_id = match.group("object_id")
     stage = match.group("stage")
     if stage != b"0":
-        raise snapshot_error(
+        raise GitSnapshotMismatch(
             code,
             (
                 "Git snapshot requires a fully merged stage-0 index"
@@ -423,7 +450,7 @@ def _parse_index_record(
             field,
         )
     if mode in SPARSE_DIRECTORY_MODES:
-        raise snapshot_error(
+        raise GitSnapshotMismatch(
             code,
             (
                 "Git snapshot does not support sparse-directory index entries"
@@ -442,20 +469,18 @@ def _parse_index_record(
             ),
             field,
         )
-    return GitSnapshotEntry(
-        mode=mode,
-        object_id=validate_object_id(
-            object_id,
-            code=code,
-            field=field,
-            message=(
+    # INDEX_HEADER has already validated the full-width hexadecimal object ID.
+    if not object_id.strip(b"0"):
+        raise GitSnapshotMismatch(
+            code,
+            (
                 "Git snapshot contains an unsupported index object"
                 if code == "invalid_review_evidence"
                 else message
             ),
-        ),
-        path=path,
-    )
+            field,
+        )
+    return GitSnapshotEntry(mode=mode, object_id=object_id, path=path)
 
 
 def parse_index_entries(payload: bytes) -> list[GitSnapshotEntry]:
@@ -699,6 +724,31 @@ def stream_index_fingerprint(
     )
 
 
+def staged_material_matches_earlier(
+    repo: Path, *, base_revision: str, fingerprint: str,
+    earlier: list[tuple[str, str]],
+) -> bool:
+    """Compare one current stage-0 stream with earlier snapshots across bases."""
+    hashers = {}
+    for base, _value in earlier:
+        manifest_fingerprint(base, [])  # Retain the canonical base validation.
+        if len(base) != len(base_revision):
+            raise snapshot_error("invalid_review_evidence", "Git object formats differ", "review_target_value")
+        if base not in hashers:
+            hashers[base] = hashlib.sha256(MANIFEST_PREFIX + base.encode("ascii") + b"\0")
+
+    def consume(entry):
+        record = b"\0".join((entry.mode, entry.object_id, entry.path)) + b"\0"
+        for hasher in hashers.values():
+            hasher.update(record)
+
+    observed = stream_index_fingerprint(repo, base_revision, consume_entry=consume)
+    if observed.fingerprint != fingerprint:
+        raise GitSnapshotMismatch("review_target_mismatch", "Git index changed during material comparison",
+                                  "review_target_value")
+    return any("sha256:" + hashers[base].hexdigest() == value for base, value in earlier)
+
+
 def stream_tree_entries(
     repo: Path,
     tree_id: str,
@@ -794,6 +844,18 @@ def read_intent_to_add_views(repo: Path, base_revision: str) -> tuple[bytes, byt
     return visible, invisible
 
 
+def require_matching_intent_views(visible: bytes, invisible: bytes) -> None:
+    if visible != invisible:
+        # Only two complete, well-formed Git observations establish a mismatch.
+        parse_raw_diff_paths(visible)
+        parse_raw_diff_paths(invisible)
+        raise GitSnapshotMismatch(
+            "invalid_review_evidence",
+            "Git snapshot does not support intent-to-add index entries",
+            "review_target_value",
+        )
+
+
 def capture_git_snapshot(repo: Path) -> GitSnapshot:
     try:
         base_before = resolve_git_commit(repo, "HEAD")
@@ -813,17 +875,14 @@ def capture_git_snapshot(repo: Path) -> GitSnapshot:
         or invisible_before != invisible_after
         or index_before != index_after
     ):
-        raise snapshot_error(
+        for view in (visible_before, invisible_before, visible_after, invisible_after):
+            parse_raw_diff_paths(view)
+        raise GitSnapshotMismatch(
             "invalid_review_evidence",
             "Git HEAD or index changed while the review snapshot was being captured",
             "review_target_value",
         )
-    if visible_before != invisible_before:
-        raise snapshot_error(
-            "invalid_review_evidence",
-            "Git snapshot does not support intent-to-add index entries",
-            "review_target_value",
-        )
+    require_matching_intent_views(visible_before, invisible_before)
     return GitSnapshot(
         base_revision=base_before,
         fingerprint=index_before.fingerprint,

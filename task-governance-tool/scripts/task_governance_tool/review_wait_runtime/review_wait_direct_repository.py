@@ -216,15 +216,37 @@ class DirectRepository(ReviewWaitRepository):
     # The inherited observation connection still explicitly uses timeout=0.
     _connection_timeout = 1
 
+    def __init__(self, path, *, effect_scope=None, stopping=None):
+        super().__init__(path)
+        self._effect_scope = effect_scope
+        self._stopping = stopping or (lambda: False)
+
     @classmethod
-    def for_wait(cls, path: Path):
-        return cls(marker_path(path))
+    def for_wait(cls, path: Path, *, effect_scope=None, stopping=None):
+        return cls(marker_path(path), effect_scope=effect_scope, stopping=stopping)
+
+    @contextmanager
+    def _write_scope(self, *, initial=None):
+        if self._effect_scope is None:
+            yield lambda _record: None
+            return
+        with self._effect_scope() as mark:
+            if initial is not None:
+                mark(initial)
+            yield mark
+
+    @contextmanager
+    def _update_admission(self):
+        with self._write_scope() as mark, self._serial():
+            yield mark
 
     def exists(self) -> bool:
         return not _missing(self.path)  # lstat retains broken-link exclusion.
 
     @contextmanager
     def _serial(self, *, create_lock=False):
+        from task_governance_tool.review_effect_scope import task_effect_is_held
+
         # Serialize ordinary reads and writes. The separate observation path
         # relies on the bounded native SQLite wait for a short commit overlap.
         # Only OS-lock acquisition is retried, never a transaction or effect.
@@ -235,7 +257,7 @@ class DirectRepository(ReviewWaitRepository):
                 lease = manager.__enter__()
                 break
             except RepositoryError as error:
-                if error.code != "writer_busy" or time.monotonic() >= deadline:
+                if error.code != "writer_busy" or task_effect_is_held() or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.01)
         try:
@@ -274,7 +296,7 @@ class DirectRepository(ReviewWaitRepository):
         payload = _encode(record)
         if self.exists():
             raise RepositoryError("state_exists")
-        with self._serial(create_lock=True):
+        with self._write_scope(initial=record), self._serial(create_lock=True):
             descriptor = None
             try:
                 descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -318,7 +340,15 @@ class DirectRepository(ReviewWaitRepository):
                timer_phase: str | None = None, timer_updated_at: int | None = None,
                timer_absent_at: str | None = None) -> DirectRecord:
         """Read-modify-save under one lease; settlement never overwrites an ack."""
-        with self._serial():
+        known_result = (status in {"accepted", "rejected"} or acknowledged_turn is not None
+                        or timer_phase in {"active", "deleted", "paused", "config_absent"})
+        from task_governance_tool.review_effect_scope import admit_known_result
+
+        admission = (admit_known_result(self._update_admission, timeout=self._connection_timeout,
+                     contended=lambda exc: isinstance(exc, RepositoryError) and exc.code == "writer_busy",
+                     stopping=self._stopping)
+                     if known_result and self._effect_scope is not None else self._update_admission())
+        with admission as mark:
             with self._connection(write=True) as connection:
                 before = self._load(connection)
                 if before.probe_id != probe_id:
@@ -356,6 +386,8 @@ class DirectRepository(ReviewWaitRepository):
                     timer_phase=timer_phase or before.timer_phase,
                     timer_absent_at=timer_absent_at if timer_phase == "config_absent" else before.timer_absent_at,
                     timer_updated_at=before.timer_updated_at if timer_updated_at is None else timer_updated_at)
+                if after != before:
+                    mark(before)
                 connection.execute("UPDATE direct_probe SET payload = ? WHERE singleton = 1", (_encode(after),))
                 return after
 
@@ -366,7 +398,7 @@ class DirectRepository(ReviewWaitRepository):
         The lifecycle observer and explicit stop may meet here; the first valid
         confirmation is retained. No status/timer/send/receipt transition occurs.
         """
-        with self._serial():
+        with self._write_scope() as mark, self._serial():
             with self._connection(write=True) as connection:
                 before = self._load(connection)
                 if (before.probe_id != probe_id or before.worker_id != worker_id
@@ -376,5 +408,6 @@ class DirectRepository(ReviewWaitRepository):
                     return before
                 after = replace(before, worker_stopped_at=observed_at, worker_stop_basis="thread_join",
                                 worker_stop_identity=worker_stop_identity(probe_id, worker_id, binding_digest))
+                mark(before)
                 connection.execute("UPDATE direct_probe SET payload = ? WHERE singleton = 1", (_encode(after),))
                 return after

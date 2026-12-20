@@ -22,9 +22,9 @@ The public v4 shape below is shared by the current
 [incremental projection](#conditional-incremental-projection) and the retained
 full-capture reader. Complete-source admission described below belongs to that
 full reader for explicit inspection and compatible older sources; routine
-current schema-37 maintenance uses the selected-Task boundary below.
+current schema-40 maintenance uses the selected-Task boundary below.
 
-Snapshot v4 accepts source schemas v5-v37. One query-only transaction validates
+Snapshot v4 accepts source schemas v5-v40. One query-only transaction validates
 schema/project/binding, reads generation, validates the complete source-aware
 Task batch through the stored-row and Contract-relationship boundary, and
 assembles rows; rendering and
@@ -40,13 +40,13 @@ Older source schemas retain independent compatible admission.
 It contains version/UTC `generated_at`, project ID/display, source schema,
 seven status counts, explicit Task allow-list, newest at most 10 sanitized
 events/review receipts/findings, and the exact completion-history projection. Sources
-v5-v14 synthesize zero cycles with `legacy_history_incomplete=true`; v15-v37
+v5-v14 synthesize zero cycles with `legacy_history_incomplete=true`; v15-v40
 read stored history in query batches of at most 500 Task IDs. For sources
-v17-v37, the batch reader validates version-1 completion-cycle Verification
+v17-v40, the batch reader validates version-1 completion-cycle Verification
 Receipt links; v18+ additionally validates subject, provenance, manifest, and
-Reference relations, while v19-v37 validate and discard the Bundle
-discriminator. Sources v20-v37 additionally validate the Bundle
-verification basis and Runner graph appropriate to the source schema; v21-v37
+Reference relations, while v19-v40 validate and discard the Bundle
+discriminator. Sources v20-v40 additionally validate the Bundle
+verification basis and Runner graph appropriate to the source schema; v21-v40
 validate the complete tagged union. These reads discard every Runner field without
 exposing it. Schema-23 declaration reasons are validated but not added to the
 Viewer projection or UI.
@@ -54,7 +54,7 @@ Source 29 also validates the sealed continuation graph when Bundle format three
 applies, and selects the same effective review heads as the native gates. Old
 judgments and Findings remain in durable/audit evidence; pagination never
 qualifies an incomplete graph or substitutes historical PASS as current PASS.
-Sources 30 through 37 additionally validate [collected v2 provenance, Bundle 4/index 3
+From source 30 onward, validation includes [collected v2 provenance, Bundle 4/index 3
 and graph 2](evidence-specification.md#collected-answer-evidence), including
 typed source/capture relations and the shared effective unable blocker.
 Preserved old Bundle formats retain their exact validators. No original body,

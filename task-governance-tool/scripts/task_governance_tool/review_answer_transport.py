@@ -5,7 +5,7 @@ Source metadata accompanies unchanged original bytes and never supplies a
 review verdict, an inferred provenance declaration or registration authority.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import binascii
 import hashlib
@@ -58,12 +58,19 @@ def _digest(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def historical_registration_matches(registration, submission_digest, receipt_id):
+    """Match an observed source to its native effect, including a lost acknowledgement."""
+    phase, digest, claimed = registration
+    return phase in {"dispatched", "unknown", "registered"} and digest == submission_digest and claimed in (None, receipt_id)
+
+
 @dataclass(frozen=True)
 class CollectedItem:
     slot: int
     raw: bytes
     metadata: dict
     answer: object
+    historical_registration: tuple[str, str | None, str | None] | None = field(default=None, compare=False, repr=False)
 
     @property
     def session_binding(self):
@@ -358,12 +365,8 @@ def decode_collected_submission(raw):
         if consumed != set(capture_sessions):
             raise _binding()
         if extended:
-            ranks = {"selected": 0, "captured": 1, "initial": 2}
             if (slots != list(range(1, len(items) + 1))
-                or [ranks[row.kind] for row in uses] != sorted(ranks[row.kind] for row in uses)
-                or any([row.session_id for row in uses if row.kind == kind] !=
-                       sorted(row.session_id for row in uses if row.kind == kind)
-                       for kind in ("captured", "initial"))):
+                    or not extended_source_order(tuple((row.kind, row.session_id) for row in uses))):
                 raise _binding()
         target = items[0].target
         if any(item.target != target for item in items):
@@ -374,6 +377,14 @@ def decode_collected_submission(raw):
         raise answer_input_error(error) from None
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, binascii.Error):
         raise _invalid() from None
+
+
+def extended_source_order(uses):
+    """Selected order is issued; retained and late initial groups are canonical."""
+    ranks = {"selected": 0, "captured": 1, "initial": 2}
+    return ([ranks[kind] for kind, _ in uses] == sorted(ranks[kind] for kind, _ in uses)
+            and all([actor for actual, actor in uses if actual == kind] ==
+                    sorted(actor for actual, actor in uses if actual == kind) for kind in ("captured", "initial")))
 
 
 def frame_collected_submission(preparation_id, items, *, continuation=None,

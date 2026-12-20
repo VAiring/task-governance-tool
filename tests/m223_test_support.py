@@ -200,11 +200,19 @@ def remove_v24_ownership_for_test(connection: sqlite3.Connection) -> None:
     from task_governance_tool import schema_runner_lookup_indexes as runner_indexes
     from task_governance_tool import schema_viewer_finding_index as finding_index
     from task_governance_tool import schema_evidence_reference_index as source_index
+    from task_governance_tool import schema_integrated_subject as subject_reference
+    from task_governance_tool import schema_verification_procedures as procedures
+    from task_governance_tool import schema_collection_task_indexes as collection_indexes
     version = storage.current_schema_version(connection)
-    if version not in (24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37):
+    validators = (
+        ownership, reviewer, slot, reacquisition, notes, continuation, answers, collector,
+        slot_index, review_indexes, viewer_tracking, runner_indexes, finding_index, source_index,
+        subject_reference, procedures, collection_indexes,
+    )
+    if not 24 <= version < 24 + len(validators):
         return
     connection.commit()
-    (source_index if version == 37 else finding_index if version == 36 else runner_indexes if version == 35 else viewer_tracking if version == 34 else review_indexes if version == 33 else slot_index if version == 32 else collector if version == 31 else answers if version == 30 else continuation if version == 29 else notes if version == 28 else reacquisition if version == 27 else slot if version == 26 else reviewer if version == 25 else ownership).validate_storage(connection)
+    validators[version - 24].validate_storage(connection)
     if (any(connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
             for table in ("task_executions", "task_owner_transitions", "task_execution_cycles"))
         or connection.execute("SELECT 1 FROM task_ownership WHERE generation != 0 LIMIT 1").fetchone()
@@ -228,6 +236,19 @@ def remove_v24_ownership_for_test(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA legacy_alter_table=ON")
     try:
         connection.execute("BEGIN IMMEDIATE")
+        if version >= 40:
+            for name in collection_indexes.INDEX_SQL:
+                connection.execute("DROP INDEX " + name)
+        if version >= 39:
+            if connection.execute("SELECT 1 FROM task_verification_procedures LIMIT 1").fetchone():
+                raise AssertionError("old fixture cannot discard an approved verification procedure")
+            connection.execute("DROP TABLE task_verification_procedures")
+        if version >= 38:
+            if connection.execute("SELECT 1 FROM artifact_manifests WHERE integrated_subject_reference IS NOT NULL "
+                                  "AND integrated_subject_reference != ? LIMIT 1", (subject_reference.MIGRATED_GIT_CAPTURE,)).fetchone():
+                raise AssertionError("old fixture cannot discard a captured subject reference")
+            connection.execute("DROP TRIGGER " + subject_reference.MIGRATION_ORIGIN_GUARD)
+            connection.execute("ALTER TABLE artifact_manifests DROP COLUMN integrated_subject_reference")
         if version >= 37:
             for name in source_index.INDEX_SQL:
                 connection.execute('DROP INDEX ' + name)
@@ -273,7 +294,7 @@ def remove_v24_ownership_for_test(connection: sqlite3.Connection) -> None:
         for sql in statements:
             if storage._schema20_statement_identity(sql)[0] != "table":
                 connection.execute(sql)
-        connection.execute("DELETE FROM schema_migrations WHERE version IN (24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37)")
+        connection.execute("DELETE FROM schema_migrations WHERE version IN (24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40)")
         declaration.validate_storage(connection)
         connection.commit()
     except Exception:

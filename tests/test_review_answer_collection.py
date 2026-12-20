@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "task-governance-tool/scripts"))
 from task_governance_tool.review_answer import AnswerError
 from task_governance_tool.review_answer_collection import CollectionService, source
-from task_governance_tool.review_answer_collection_repository import CollectionRepository
+from task_governance_tool.review_answer_collection_repository import CollectionRepository, initial_record
 from task_governance_tool.review_wait_runtime.review_wait_repository import RepositoryError
 from task_governance_tool import review_handoff_transport as files
 from task_governance_tool.review_answer_runtime import collect_bound, collect_hook_event, SourceGroup
@@ -83,6 +84,42 @@ class CollectionTests(unittest.TestCase):
             restarted.initialize((self.metadata["basis"],))
             self.assertFalse(write.called)
         self.assertNotIn("日本語".encode(), self.store.path.read_bytes())
+
+    def test_unissued_recovery_can_initialize_its_existing_empty_file(self):
+        recovery = CollectionRepository(self.root / "recovery.sqlite3")
+        bases = (self.metadata["basis"],)
+        with patch.object(recovery, "_connection", side_effect=RepositoryError("state_unreadable")):
+            with self.assertRaises(RepositoryError):
+                recovery.initialize(bases)
+        contents = recovery.path.stat()
+        self.assertEqual(recovery.path.read_bytes(), b"")
+        with self.assertRaises(RepositoryError):
+            recovery.initialize(bases)
+        self.assertEqual(recovery.initialize(bases, recover_unissued=True), (initial_record(bases[0]),))
+        self.assertEqual(recovery.path.stat().st_ino, contents.st_ino)
+        saved = recovery.path.read_bytes()
+        self.assertEqual(recovery.initialize(bases, recover_unissued=True), recovery.read())
+        self.assertEqual(recovery.path.read_bytes(), saved)
+
+    def test_recovery_snapshot_holds_unused_slot_against_competing_assignment(self):
+        recovery = CollectionRepository(self.root / "recovery.sqlite3")
+        basis = self.metadata["basis"]
+        initial = (initial_record(basis),)
+        recovery.initialize((basis,), recover_unissued=True)
+        before = recovery.path.read_bytes()
+        competing = CollectionService(self.root, CollectionRepository(recovery.path),
+            original_paths=(self.metadata["original"]["path"],), admit_basis=self.admit)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with recovery.serial_snapshot() as (_, records):
+                self.assertEqual(records, initial)
+                binding = worker.submit(competing.bind, 1, self.metadata["binding"])
+                with self.assertRaisesRegex(RepositoryError, "writer_busy"):
+                    binding.result(timeout=15)
+        self.assertEqual(recovery.path.read_bytes(), before)
+        competing.bind(1, self.metadata["binding"])
+        with recovery.serial_snapshot() as (_, records):
+            self.assertNotEqual(records, initial)
+            self.assertEqual(records[0]["binding"], self.metadata["binding"])
 
     def test_conflict_keeps_first_original_and_latches(self):
         self.service.observe(1, self.observed())

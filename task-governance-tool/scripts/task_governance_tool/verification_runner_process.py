@@ -10,19 +10,26 @@ from __future__ import annotations
 import re
 import sys
 import threading
+import time
 import unicodedata
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import NoReturn
 
 from task_governance_tool.verification_runner import (
+    RUNNER_CANDIDATE_POLICY_DIGESTS,
     RUNNER_CONTRACT_VERSION,
+    RUNNER_CPU_SECONDS,
     RUNNER_EXECUTABLE_ID,
+    RUNNER_EXECUTION_SECONDS,
     RUNNER_IMPLEMENTATION_VERSION,
     RUNNER_MAX_OUTPUT_BYTES,
     RUNNER_POLICY_DIGEST,
     RUNNER_POLICY_DIGESTS,
-    RUNNER_POSIX_POLICY_DIGEST,
+    RUNNER_POSIX_POLICY_DIGESTS,
     runner_accounting_valid,
 )
 
@@ -213,6 +220,9 @@ class RunnerCancelSignal:
     def requested(self) -> bool:
         return self._event.is_set() is True
 
+    def wait(self, timeout: float) -> bool:
+        return self._event.wait(timeout)
+
 
 @dataclass(frozen=True, slots=True)
 class RunnerProcessStepV1:
@@ -232,51 +242,89 @@ class RunnerProcessStepV1:
 
     def __post_init__(self) -> None:
         if (
-            type(self.ordinal) is not int
-            or not 1 <= self.ordinal <= 16
-            or type(self.step_id) is not str
-            or _IDENTIFIER.fullmatch(self.step_id) is None
-            or type(self.mode) is not str
-            or self.mode not in {"script", "module"}
-            or not (
-                _valid_relative_path(self.entrypoint, script=True)
-                if self.mode == "script"
-                else _valid_module(self.entrypoint)
-            )
-            or type(self.argv) is not tuple
-            or len(self.argv) > 64
-            or any(
-                not _valid_unicode(
-                    item,
-                    minimum_utf8=0,
-                    maximum_utf8=4096,
-                )
-                for item in self.argv
-            )
-            or not _valid_relative_path(self.cwd, script=False)
-            or self.shell is not False
+            self.shell is not False
             or self.path_lookup is not False
             or type(self.timeout_seconds) is not int
             or not 1 <= self.timeout_seconds <= 900
             or type(self.cpu_seconds) is not int
             or not 1 <= self.cpu_seconds <= 900
-            or not (
-                (self.memory_mib is None and self.process_limit is None)
-                or (
-                    type(self.memory_mib) is int
-                    and 64 <= self.memory_mib <= 2048
-                    and type(self.process_limit) is int
-                    and 1 <= self.process_limit <= 32
-                )
-            )
-            or type(self.output_byte_limit) is not int
-            or self.output_byte_limit != MAX_OUTPUT_BYTES
+            or type(self.argv) is not tuple or len(self.argv) > 64
         ):
             _fail()
+        _validate_process_step(self)
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerProcessStepV2:
+    """Literal execution values. The request policy owns both time limits."""
+
+    ordinal: int
+    step_id: str
+    mode: str
+    entrypoint: str
+    argv: tuple[str, ...]
+    cwd: str
+    memory_mib: int | None
+    process_limit: int | None
+    output_byte_limit: int
+
+    def __post_init__(self) -> None:
+        _validate_process_step(self)
+
+
+def _validate_process_step(step: RunnerProcessStepV1 | RunnerProcessStepV2) -> None:
+    if (
+        type(step.ordinal) is not int or not 1 <= step.ordinal <= 16
+        or type(step.step_id) is not str or _IDENTIFIER.fullmatch(step.step_id) is None
+        or type(step.mode) is not str or step.mode not in {"script", "module"}
+        or not (
+            _valid_relative_path(step.entrypoint, script=True)
+            if step.mode == "script" else _valid_module(step.entrypoint)
+        )
+        or type(step.argv) is not tuple
+        or any(not _valid_unicode(item, minimum_utf8=0, maximum_utf8=4096) for item in step.argv)
+        or not _valid_relative_path(step.cwd, script=False)
+        or not (
+            (step.memory_mib is None and step.process_limit is None)
+            or (
+                type(step.memory_mib) is int and 64 <= step.memory_mib <= 2048
+                and type(step.process_limit) is int and 1 <= step.process_limit <= 32
+            )
+        )
+        or type(step.output_byte_limit) is not int or step.output_byte_limit != MAX_OUTPUT_BYTES
+    ):
+        _fail()
+
+
+def _cpu_limit(step: RunnerProcessStepV1 | RunnerProcessStepV2) -> int:
+    return RUNNER_CPU_SECONDS if type(step) is RunnerProcessStepV2 else step.cpu_seconds
+
+
+class _ExecutionBudget:
+    """One monotonic budget shared by all managed intervals of a single run."""
+
+    def __init__(self) -> None:
+        self.remaining_ns = RUNNER_EXECUTION_SECONDS * 1_000_000_000
+
+    def begin(self) -> None:
+        if self.remaining_ns <= 0:
+            _fail()
+        self.deadline_ns = time.monotonic_ns() + self.remaining_ns
+
+    def expired(self) -> bool:
+        return time.monotonic_ns() >= self.deadline_ns
+
+    def seconds_left(self) -> float:
+        return (self.deadline_ns - time.monotonic_ns()) / 1_000_000_000
+
+    def finish(self) -> bool:
+        """Stop charging the step and report exhaustion at this observation."""
+        self.remaining_ns = max(0, self.deadline_ns - time.monotonic_ns())
+        return self.remaining_ns == 0
 
 
 def _validate_clean_environment_shape(entries: object) -> None:
-    if type(entries) is not tuple or len(entries) > 11:
+    if type(entries) is not tuple or len(entries) > 12:
         _fail()
     if any(
         type(item) is not tuple
@@ -299,11 +347,18 @@ class RunnerProcessRequestV1:
     materialized_root: PurePath
     scratch_root: PurePath
     clean_environment: tuple[tuple[str, str], ...]
-    steps: tuple[RunnerProcessStepV1, ...]
+    steps: tuple[RunnerProcessStepV1, ...] | tuple[RunnerProcessStepV2, ...]
     cancel_signal: RunnerCancelSignal
     runner_policy_digest: str = RUNNER_POLICY_DIGEST
 
     def __post_init__(self) -> None:
+        if (
+            type(self.runner_policy_digest) is not str
+            or self.runner_policy_digest not in RUNNER_POLICY_DIGESTS
+        ):
+            _fail()
+        candidate = self.runner_policy_digest in RUNNER_CANDIDATE_POLICY_DIGESTS
+        step_type = RunnerProcessStepV2 if candidate else RunnerProcessStepV1
         if (
             type(self.version) is not int
             or self.version != RUNNER_CONTRACT_VERSION
@@ -319,14 +374,12 @@ class RunnerProcessRequestV1:
             or self.materialized_root.parent.name != self.attempt_id
             or type(self.steps) is not tuple
             or not 1 <= len(self.steps) <= 16
-            or any(type(step) is not RunnerProcessStepV1 for step in self.steps)
+            or any(type(step) is not step_type for step in self.steps)
             or tuple(step.ordinal for step in self.steps)
             != tuple(range(1, len(self.steps) + 1))
             or len({step.step_id for step in self.steps}) != len(self.steps)
-            or sum(step.timeout_seconds for step in self.steps) > 1800
+            or (not candidate and sum(step.timeout_seconds for step in self.steps) > 1800)
             or type(self.cancel_signal) is not RunnerCancelSignal
-            or type(self.runner_policy_digest) is not str
-            or self.runner_policy_digest not in RUNNER_POLICY_DIGESTS
         ):
             _fail()
         _validate_clean_environment_shape(self.clean_environment)
@@ -492,7 +545,7 @@ def _aggregate(
         _fail()
     if not results or any(result.cpu_time_ms is None for result in results):
         return None, None, None
-    if results[0].runner_policy_digest == RUNNER_POSIX_POLICY_DIGEST:
+    if results[0].runner_policy_digest in RUNNER_POSIX_POLICY_DIGESTS:
         total_cpu = sum(result.cpu_time_ms for result in results)
         return (total_cpu if total_cpu <= MAX_RESULT_INTEGER else None), None, None
     total_cpu = 0
@@ -533,6 +586,12 @@ def _result(
     raw_output_discarded: bool,
     accounting_complete: bool = True,
 ) -> RunnerProcessResultV1:
+    if request.runner_policy_digest in RUNNER_CANDIDATE_POLICY_DIGESTS and not (
+        process_zero and handles_closed and raw_output_discarded
+    ):
+        # Keep an observed timeout/failure on the step, but never offer it as
+        # a terminal observation while resource retirement is unproved.
+        outcome, reason = "cleanup_failed", "process_cleanup_failed"
     if accounting_complete:
         cpu, memory, processes = _aggregate(steps)
     else:
@@ -582,10 +641,10 @@ def _validate_result_for_request(
         strict=True,
     ):
         if (
-            request.runner_policy_digest == RUNNER_POLICY_DIGEST
+            request.runner_policy_digest not in RUNNER_POSIX_POLICY_DIGESTS
             and step_result.cpu_time_ms is not None
             and (
-                step_result.cpu_time_ms > step.cpu_seconds * 1000
+                step_result.cpu_time_ms > _cpu_limit(step) * 1000
                 or step_result.peak_job_memory_bytes is None
                 or (
                     step.memory_mib is not None
@@ -596,42 +655,94 @@ def _validate_result_for_request(
             _fail("process_tree_unproved")
 
 
-def build_clean_environment(scratch_root: Path) -> tuple[tuple[str, str], ...]:
+def _native_adapter():
+    if sys.platform in {"linux", "darwin"}:
+        from task_governance_tool import _verification_runner_process_posix as adapter
+    elif sys.platform == "win32":
+        from task_governance_tool import _verification_runner_process_win32 as adapter
+    else:
+        _fail("runtime_unavailable")
+    return adapter
+
+
+def build_clean_environment(
+    scratch_root: Path, *, repo: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
     """Build the supported platform's credential-excluding environment."""
 
-    if sys.platform in {"linux", "darwin"}:
-        from task_governance_tool._verification_runner_process_posix import (
-            prepare_clean_environment,
-        )
+    adapter = _native_adapter()
+    if sys.platform == "win32":
+        return adapter.prepare_clean_environment(scratch_root, repo=repo)
+    return adapter.prepare_clean_environment(scratch_root)
 
-        return prepare_clean_environment(scratch_root)
-    if sys.platform != "win32":
-        _fail("runtime_unavailable")
-    from task_governance_tool._verification_runner_process_win32 import (
-        prepare_clean_environment,
+
+_deployment_launch_guard: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "runner_deployment_launch_guard", default=None,
+)
+
+
+@contextmanager
+def _bind_deployment_launch_guard(guard: Callable[[], AbstractContextManager[None]] | None):
+    token = _deployment_launch_guard.set(guard)
+    try:
+        yield
+    finally:
+        _deployment_launch_guard.reset(token)
+
+
+def _current_deployment_launch_guard() -> Callable[[], AbstractContextManager[None]] | None:
+    return _deployment_launch_guard.get()
+
+
+def _prelaunch_rejection(
+    request: RunnerProcessRequestV1, reason: str,
+) -> RunnerProcessResultV1:
+    """Only for definite rejection before resources or any creation attempt."""
+    return _result(
+        request, outcome="blocked_prelaunch", reason=reason, launch_state="no_launch",
+        failed_step_ordinal=None, duration_ms=0, steps=(),
+        process_zero=True, handles_closed=True, raw_output_discarded=True,
     )
 
-    return prepare_clean_environment(scratch_root)
+
+def _denied_step(request: RunnerProcessRequestV1, ordinal: int) -> RunnerProcessStepResultV1:
+    """Refusal at the ordinal boundary precedes all native step resources."""
+    return RunnerProcessStepResultV1(
+        ordinal, "blocked_prelaunch", "process_boundary_unproved", "no_launch",
+        None, None, None, request.runner_policy_digest,
+    )
 
 
-def run_process_request(
-    request: RunnerProcessRequestV1,
-) -> RunnerProcessResultV1:
+_ProcessSequence = Generator[int, bool | None, RunnerProcessResultV1]
+
+
+def _run_legacy(request: RunnerProcessRequestV1, sequence: _ProcessSequence) -> RunnerProcessResultV1:
+    if (
+        type(request) is not RunnerProcessRequestV1
+        or request.runner_policy_digest in RUNNER_CANDIDATE_POLICY_DIGESTS
+    ):
+        _fail()
+    while True:
+        try:
+            next(sequence)
+        except StopIteration as done:
+            return done.value
+
+
+def iter_process_request(request: RunnerProcessRequestV1) -> _ProcessSequence:
+    """Yield each ordinal. Sending False refuses that step while retaining prior results."""
+    if (
+        type(request) is not RunnerProcessRequestV1
+        or request.runner_policy_digest not in RUNNER_CANDIDATE_POLICY_DIGESTS
+    ):
+        _fail()
+    return _native_adapter().iter_process_request(request)
+
+
+def run_process_request(request: RunnerProcessRequestV1) -> RunnerProcessResultV1:
     """Dispatch one closed request to the supported platform implementation."""
 
-    if sys.platform in {"linux", "darwin"}:
-        from task_governance_tool._verification_runner_process_posix import (
-            run_process_request as run_posix_request,
-        )
-
-        return run_posix_request(request)
-    if sys.platform != "win32":
-        _fail("runtime_unavailable")
-    from task_governance_tool._verification_runner_process_win32 import (
-        run_process_request as run_windows_request,
-    )
-
-    return run_windows_request(request)
+    return _native_adapter().run_process_request(request)
 
 
 __all__ = [
@@ -645,6 +756,8 @@ __all__ = [
     "RunnerProcessResultV1",
     "RunnerProcessStepResultV1",
     "RunnerProcessStepV1",
+    "RunnerProcessStepV2",
     "build_clean_environment",
+    "iter_process_request",
     "run_process_request",
 ]

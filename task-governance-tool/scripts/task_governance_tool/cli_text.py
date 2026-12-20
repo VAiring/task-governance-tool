@@ -26,6 +26,16 @@ def ownership_text(task: dict[str, Any]) -> list[str]:
     )]
 
 
+def registration_folders_text(report: dict[str, Any]) -> str:
+    lines = [f"Work folder: {row['path']} ({row['status']})" for row in report["tasks"]]
+    if report["error"]:
+        lines.append(
+            f"Folders incomplete: {report['error']} ({report['root']}/ {report['root_status']}). "
+            "Registration committed. Check the work root and Git exclusions, then run setup. Do not register again."
+        )
+    return "\n".join(lines)
+
+
 def task_add_text(
     task: dict[str, Any],
     event: dict[str, Any],
@@ -173,9 +183,10 @@ def task_show_text(
     completion_history_latest_summary: dict[str, Any] | None,
     *,
     audit: bool = True,
+    folder_path: str | None = None,
 ) -> str:
     lines = [
-        f"Task: {task['task_id']}",
+        f"Task: {task['task_id']}" + (f"  Work folder: {folder_path}" if folder_path else ""),
         f"Title: {task['title']}",
         f"Status: {task['status']}  Priority: {task['priority']}  Kind: {task['kind']}",
     ]
@@ -261,6 +272,7 @@ def task_edit_text(
     contract_write: dict[str, Any] | None = None,
     *,
     completed: bool = False,
+    folder_path: str | None = None,
 ) -> str:
     changed = ", ".join(changed_fields) if changed_fields else "none"
     lines = [
@@ -271,7 +283,7 @@ def task_edit_text(
         ),
         f"Title: {task['title']}",
         f"Status: {task['status']}  Priority: {task['priority']}  Kind: {task['kind']}",
-        f"Changed: {changed}",
+        f"Changed: {changed}" + (f"  Work folder: {folder_path}" if folder_path else ""),
     ]
     if event is not None:
         lines.append(f"Event: {event['event_type']} - {event['summary']}")

@@ -50,6 +50,123 @@ class DebugLogTests(unittest.TestCase):
                 pass
         self.assertFalse((self.root / '.taskgov/diagnostics/logger').exists())
 
+    def test_resume_stop_retains_the_first_closed_reason_under_pressure(self):
+        from task_governance_tool import review_resume as recovery
+        self.configure()
+        offer = {"task_id": "tg_task_" + "3" * 16, "target_generation": 3}
+        with self.scope(), recovery.observe_intake(offer, "a" * 64):
+            recovery.stage("reviewer")
+            for _ in range(600):
+                log._current.get().emit("test.detail", {})
+            recovery.failed("finalization_reviewer_unavailable")
+            self.assertTrue(any(r["event"] == "review.resume" and r["outcome"] == "stopped"
+                                for r in self.records()))
+            recovery.failed("database_busy")
+        with self.scope(), recovery.observe_intake(offer, "b" * 64):
+            recovery.stage("parent_command")
+            recovery.failed(SECRET)
+        rows = [r for r in self.records() if r["event"] == "review.resume" and r["outcome"] == "stopped"]
+        self.assertEqual([(r["stage"], r["reason"]) for r in rows],
+                         [("reviewer", "finalization_reviewer_unavailable"), ("parent_command", "unknown")])
+        self.assertNotIn(SECRET, json.dumps(rows))
+        self.assertTrue(all(r["elapsed_ms"] >= 0 and r["target_generation"] == 3 for r in rows))
+
+    def test_resume_diagnostics_respect_opt_in_and_sink_failure(self):
+        from task_governance_tool import review_resume as recovery
+        offer = {"task_id": "tg_task_" + "4" * 16, "target_generation": 3}
+        with self.scope(), recovery.observe_intake(offer, "a" * 64):
+            recovery.failed("database_busy")
+        self.assertFalse(self.records())
+        self.configure("errors")
+        with self.scope(), recovery.observe_intake(offer, "b" * 64):
+            recovery.stage("registration")
+            recovery.failed("database_busy")
+        self.assertEqual([r["reason"] for r in self.records() if r["event"] == "review.resume"],
+                         ["database_busy"])
+        reasons = ["collection_unavailable", "binding_mismatch", "registration_unknown", "service_closed"]
+        for index, reason in enumerate(reasons):
+            with self.scope(), recovery.observe_intake(offer, str(index) * 64):
+                recovery.stage("registration")
+                recovery.failed(reason)
+                recovery.failed("database_busy")
+        self.assertEqual([r["reason"] for r in self.records() if r["event"] == "review.resume"],
+                         ["database_busy", *reasons])
+        with self.scope(), mock.patch.object(log.Session, "emit", side_effect=OSError()), self.assertRaisesRegex(
+                ValueError, "original"), recovery.observe_intake(offer, "c" * 64):
+            raise ValueError("original")
+
+    def test_resume_success_keeps_return_after_repeated_two_reviewer_guards(self):
+        from types import SimpleNamespace
+        from task_governance_tool import review_resume as recovery
+        self.configure()
+        worker = recovery.ResumeWorker()
+        self.addCleanup(worker.close)
+        finalizer = SimpleNamespace(task_id="tg_task_" + "4" * 16, generation=3, caller=mock.Mock())
+        finalizer.caller.require.return_value = "parent"
+
+        def execute():
+            recovery.stage("originals")
+            for effect in ("registration", "publication", "completion"):
+                for _ in range(4):
+                    for stage in ("authority", "parent_command", "reviewer", "reviewer", "task"):
+                        recovery.stage(stage)
+                if effect == "registration":
+                    recovery.stage("registration")
+            recovery.stage("report")
+            return {"ok": True}
+
+        now = 0
+        def save(_driver, _attempt, terminal, _value, *, claim=None):
+            nonlocal now
+            if not terminal:
+                now += 3_000_000_000
+
+        accepted = threading.Event()
+
+        def timed_execution():
+            nonlocal now
+            self.assertTrue(accepted.wait(10))
+            now += 2_000_000
+            return execute()
+
+        with (mock.patch.object(recovery, "_save", side_effect=save) as saved,
+              mock.patch.object(recovery, "time", monotonic_ns=lambda: now,
+                                monotonic=recovery.time.monotonic)):
+            offer = dict(task_id=finalizer.task_id, target_generation=finalizer.generation)
+            with self.scope(), recovery.observe_intake(offer, "a" * 64):
+                status = worker.start(SimpleNamespace(closed=False, _worker_scope=self.scope), finalizer,
+                                      "a" * 64, "basis", timed_execution)
+            accepted.set()
+            self.assertEqual(status, "resume_accepted")
+            worker.thread.join(10)
+            self.assertTrue(worker.close())
+            self.assertTrue(saved.call_args.args[2])
+            self.assertEqual(saved.call_args.args[3]["elapsed_ms"], 2)
+        rows = [r for r in self.records() if r["event"] == "review.resume"]
+        self.assertEqual([r["elapsed_ms"] for r in rows if r["outcome"] == "accepted"], [3000])
+        entered = [r["stage"] for r in rows if r["outcome"] == "entered"]
+        self.assertEqual(entered, ["originals", "authority", "parent_command", "reviewer", "task",
+                                   "registration", "report", "result"])
+        self.assertEqual((rows[-1]["outcome"], rows[-1]["stage"]), ("returned", "result"))
+
+    def test_resume_persistence_failure_is_logged_in_errors_mode_after_success(self):
+        from types import SimpleNamespace
+        from task_governance_tool import review_resume as recovery
+        self.configure("errors")
+        service = recovery.ResumeWorker()
+        finalizer = SimpleNamespace(task_id="tg_task_" + "4" * 16, generation=3, caller=mock.Mock())
+        finalizer.caller.require.return_value = "parent"
+        with mock.patch.object(recovery, "_save", side_effect=[None, OSError(SECRET)]) as saved:
+            status = service.start(SimpleNamespace(closed=False, _worker_scope=self.scope), finalizer,
+                                   "a" * 64, "basis", lambda: {"ok": True})
+            self.assertEqual(status, "resume_accepted")
+            service.thread.join(10)
+            self.assertTrue(service.close())
+        self.assertIsNone(saved.call_args.args[-1]["reason"])
+        rows = [r for r in self.records() if r["event"] == "review.resume"]
+        self.assertEqual([(r["outcome"], r["reason"]) for r in rows], [("observation_unavailable", None)])
+        self.assertNotIn(SECRET, json.dumps(rows))
+
     def test_usage_outcomes_are_closed_and_separate_from_method_return(self):
         self.configure()
         with self.scope(), log.span(example):

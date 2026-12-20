@@ -369,13 +369,21 @@ class ProjectScopeIgnoreTests(unittest.TestCase):
             repo = Path(tmp) / "project"
             repo.mkdir()
 
-            with mock.patch.object(
-                project_scope_service.subprocess,
-                "run",
-            ) as run:
+            # Runner scratch may itself be under Git. Model an absent marker
+            # at each ancestor while exercising the real walk to the root.
+            missing = mock.Mock(side_effect=FileNotFoundError)
+            with (
+                mock.patch.object(project_scope_service, "os", SimpleNamespace(lstat=missing)),
+                mock.patch.object(project_scope_service.subprocess, "run") as run,
+            ):
                 self.assertTrue(
                     project_scope_service._state_is_ignored(repo, "ordinary")
                 )
+                self.assertEqual(
+                    missing.call_args_list,
+                    [mock.call(path / ".git") for path in (repo, *repo.parents)],
+                )
+                self.assertIsNone(project_scope_service.work_folder_issue(repo))
                 run.assert_not_called()
 
             with (
@@ -391,6 +399,9 @@ class ProjectScopeIgnoreTests(unittest.TestCase):
             ):
                 self.assertFalse(
                     project_scope_service._state_is_ignored(repo, "ordinary")
+                )
+                self.assertEqual(
+                    project_scope_service.work_folder_issue(repo), "git_unavailable"
                 )
                 run.assert_not_called()
 

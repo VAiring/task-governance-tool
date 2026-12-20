@@ -4,6 +4,9 @@ No caller identity, numerical state or scheduling is consumed here. Existing
 Task, ownership, authority, manifest and Reference validators own their formats.
 """
 
+from dataclasses import dataclass
+from sqlite3 import Connection
+
 from task_governance_tool.contracts import read_current_contract
 from task_governance_tool.evidence_repository import (
     _validated_authority_context, _validate_artifact_manifest_storage,
@@ -77,9 +80,12 @@ def _read_wait_basis(connection, *, project_id, task_id):
 
 def read_review_basis(connection, *, project_id, task_id):
     """Observe full native identity; this read grants no caller/worker authority."""
+    return _review_basis(*_read_wait_basis(connection, project_id=project_id, task_id=task_id))
+
+
+def _review_basis(wait, task):
     from .review_continuation import validate_basis
     from .verification_declaration import verification_requirement
-    wait, task = _read_wait_basis(connection, project_id=project_id, task_id=task_id)
     if wait["task_status"] not in ("in_progress", "review_pending"):
         raise WaitBasisError("task_ownership_changed")
     return validate_basis({
@@ -95,12 +101,33 @@ def read_review_basis(connection, *, project_id, task_id):
     })
 
 
-def read_preparation_basis(connection, *, project_id, task_id, caller):
-    """Read the full retained basis and compare the actual preparation caller."""
-    basis = read_review_basis(connection, project_id=project_id, task_id=task_id)
+@dataclass(frozen=True)
+class PreparationBasisObservation:
+    connection: Connection
+    basis: dict
+    wait: dict
+    task: dict
+    subject_reference: str | None
+
+
+def observe_preparation_basis(connection, *, project_id, task_id, caller, packet_proof=None, runner_attempt_id=None):
+    """Retain the validated Task and caller basis within one core snapshot."""
+    wait, task = _read_wait_basis(connection, project_id=project_id, task_id=task_id)
+    basis = _review_basis(wait, task)
     if caller.require() != basis["parent_session_id"]:
         raise WaitBasisError("task_ownership_changed")
-    return basis
+    reference = None
+    if packet_proof is not None:
+        from .review_finalization_subject import subject_capture_from_basis
+        _, _, reference, _ = subject_capture_from_basis(connection, wait, task,
+            packet_proof=packet_proof, runner_attempt_id=runner_attempt_id)
+    return PreparationBasisObservation(connection, basis, wait, task, reference)
+
+
+def read_preparation_basis(connection, *, project_id, task_id, caller, packet_proof=None, runner_attempt_id=None):
+    """Read the full retained basis and compare the actual preparation caller."""
+    return observe_preparation_basis(connection, project_id=project_id, task_id=task_id, caller=caller,
+                                     packet_proof=packet_proof, runner_attempt_id=runner_attempt_id).basis
 
 
 def validate_historical_wait(target, current, binding, request, rounds):

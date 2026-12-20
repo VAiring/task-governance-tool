@@ -40,6 +40,7 @@ except ModuleNotFoundError:
     )
 
 from task_governance_tool import backup as backup_service
+from tests.setup_expectations import unattempted_setup_effects
 from task_governance_tool import setup as setup_service
 from task_governance_tool import tasks as task_repository
 from task_governance_tool.state_resolver import resolve_setup_project_state
@@ -175,6 +176,9 @@ class SetupManagedBackupRecoveryTests(unittest.TestCase):
             )
             self.assertEqual(preview_data["completed_writes"], [])
             self.assertEqual(preview_data["schema_from"], SCHEMA_VERSION)
+            planned, = preview_data["task_folders"]["tasks"]
+            self.assertEqual(planned["status"], "missing")
+            self.assertFalse((install.project_root / planned["path"]).exists())
             self.assertEqual(preview_data["evidence_status"], "not_present")
             self.assertFalse(preview_data["maintenance_enabled"])
             self.assertEqual(
@@ -187,6 +191,8 @@ class SetupManagedBackupRecoveryTests(unittest.TestCase):
             self.assertEqual(restored.returncode, 0, restored.stderr)
             restored_data = json_payload(restored)["data"]
             self.assertEqual(restored_data["status"], "setup_complete")
+            self.assertEqual(restored_data["task_folders"]["tasks"], [{**planned, "status": "created"}])
+            self.assertTrue((install.project_root / planned["path"]).is_dir())
             self.assertEqual(
                 restored_data["planned_writes"],
                 RECOVERY_WRITES,
@@ -369,23 +375,7 @@ class SetupManagedBackupRecoveryTests(unittest.TestCase):
                     "completed_writes": [],
                     "schema_from": None,
                     "schema_to": SCHEMA_VERSION,
-                    "usage": {"status": "not_attempted", "schema_to": 10,
-                              "planned_writes": [], "completed_writes": [], "error": None},
-                    "usage_hooks": {
-                        "status": "not_attempted", "planned_writes": [], "completed_writes": [],
-                        "trust": "unknown", "next_action": None, "error": None,
-                    },
-                    "optional_features": {
-                        "features": {
-                            name: {"requested": None, "selection": "undecided",
-                                   "selection_source": "none", "effective": "unknown",
-                                   "status": "not_attempted", "error": None}
-                            for name in ("usage_collection", "verification_runner",
-                                         "effort_advisory", "viewer_reload", "review_wait",
-                                         "review_answer_collection", "review_answer_correction")
-                        },
-                        "offer": [], "viewer_default_interval_seconds": 30,
-                    },
+                    **unattempted_setup_effects(),
                     "maintenance_enabled": None,
                     "backup_interval_minutes": None,
                     "backup_generations": None,

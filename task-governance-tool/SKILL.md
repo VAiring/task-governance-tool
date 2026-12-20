@@ -7,7 +7,7 @@ description: Project-scoped, local-first task governance for Codex using taskgov
 
 Use taskgov state as an execution aid, not authority. The target project's
 `AGENTS.md`, specifications, design, tests, and current user decisions govern
-the work. Registration or inspection grants no implementation, Git, network,
+the work. Registration or inspection grants no implementation, Git write, network,
 or external-operation permission.
 
 ## Scope And Invocation
@@ -61,14 +61,19 @@ for ordinary work, from selection through verification and review gates to compl
 ownership and conditional recovery. Retain the selected context for unchanged
 fields omitted by later write acknowledgements; changed values are returned
 and no extra read is needed.
+Save authorized working materials in the selected Task's work folder using
+`task_folder_path` from that context or the start/resume response. Follow the
+loop's folder safeguards. Formal deliverables, Evidence and review materials
+keep their existing destinations.
 
-Before review preparation, [choose the completion route](references/task_workflow.md#choose-the-completion-route):
-authorized supported snapshots use `prepare-finalization`; conditional manual
-and direct transports remain available. When reviews need waiting and the
-authorized service is enabled and available, use automatic waiting and end the
-parent turn after confirmed readiness. The linked procedure retains waiting-free
-continuation and the existing exceptions. Use the [review workflow](references/task_workflow.md#prepare-and-record-reviews)
-for dispatch. Assigned independent reviewers use the separate entry above.
+For authorized staged-snapshot work, use the [standard verification entry](references/task_workflow.md#delegate-verification-through-completion)
+once with `--commit-message` in the project's language. Taskgov adds the Task
+trailer and uses the existing exact Plan or registers a missing Task entry from
+its already approved verification procedure. End the parent turn only when the same invocation's Desktop hook
+confirms `parent_may_end=true`. Make no separate MCP call, intermediate
+query or reviewer launch. Report a missing prerequisite without retrying an
+unknown effect. For an explicitly manual path, follow
+[manual completion](references/task_workflow.md#manual-completion).
 
 Report a received integrated body directly when it matches the original
 Task/target generation, has `status=completed`, successful stages, actual Task
@@ -97,7 +102,7 @@ confirmation is required.
 | Review-wait failure, stop, diagnosis, or old association | [Wait recovery and compatibility](references/review_wait.md#failures-stop-and-diagnosis) |
 | `project_relocation_required` | [Relocation preview and approval](references/cli_contracts.md#relocation-preview-and-approval) |
 | Explicit diagnosis or state/package error | [Doctor](references/cli_contracts.md#doctor) |
-| Explicit introduction/diagnosis of ordinary-Task host preapproval | [Optional preapproval](references/cli_contracts.md#optional-task-preapproval) |
+| Explicit introduction, update or diagnosis of ordinary-Task host preapproval | [Optional preapproval](references/cli_contracts.md#optional-task-preapproval) |
 | Configured preapproval invocation missing from this session | [Recover only invocation information](references/cli_contracts.md#configured-preapproval-invocation) |
 | Explicit taskization | [Completion-based Task boundaries and registration](references/task_workflow.md#taskize-or-add-scope) |
 | New concrete evidence of an unsuitable Task boundary | [Propose boundary reassessment](references/task_workflow.md#reassess-task-boundaries) |
@@ -122,11 +127,15 @@ Python/package/repo/shell invocation with `-I -S -B` and `--records-only` from
 introduction or handoff; use generated restricted continuations unchanged.
 No normal hook/bootstrap/approval-guide read is needed. Only missing invocation
 information uses the recovery link above, which does not prove host trust.
+Even with `--records-only`, registration can create folders for the newly
+registered Tasks under a prepared `task-work/`.
 Contract/configuration, Runner, Git and integrated finalization retain their
 current authorization route.
 At registration or an existing edit, state the required verification or use
 `--verification-not-required` with an authorized short reason. Omission is
 unspecified, not waived, and blocks completion; do not infer a waiver from prose.
+When an executable verification procedure is already approved, record it with
+that [Task registration or edit](references/cli_contracts.md#approved-verification-procedure).
 
 ## Keep Scope And Evidence Honest
 

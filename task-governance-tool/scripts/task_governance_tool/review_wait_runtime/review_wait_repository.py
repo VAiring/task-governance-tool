@@ -11,11 +11,17 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from task_governance_tool.sqlite_connection import (
+    ReadOnlyDatabaseBusy, close_read_connection, current_read_observation, is_confirmed_read_busy,
+    is_native_sqlite_busy, record_sqlite_read_error,
+)
 from task_governance_tool.sqlite_transaction_trace import connect_traced
 from task_governance_tool.sqlite_file_access import file_reader
+from task_governance_tool.state_paths import record_path_read_error
 import stat
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -33,6 +39,14 @@ _SCHEMA = {
 }
 
 
+class ReviewAdmissionError(ValueError):
+    """A closed review decision, separate from the public storage error vocabulary."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
 class RepositoryError(Exception):
     """A fixed development diagnostic; never contains rejected data or paths."""
 
@@ -46,6 +60,93 @@ class ObservationBusy(RepositoryError):
 
     def __init__(self):
         super().__init__("observation_busy")
+
+
+_REVIEW_ERRORS = (RepositoryError, ReviewAdmissionError)
+_READ_STOPS = (*_REVIEW_ERRORS, ReadOnlyDatabaseBusy)
+_resume_reads = ContextVar("review_resume_reads", default=None)
+
+
+@contextmanager
+def classify_resume_reads(*, intake=False):
+    """Intake distinguishes nonblocking observations from authority reads."""
+    token = _resume_reads.set("intake" if intake else "finalization")
+    try:
+        yield
+    finally:
+        _resume_reads.reset(token)
+
+
+def _read_busy(error):
+    if isinstance(error, _REVIEW_ERRORS):
+        return error.code in ("database_busy", "observation_busy")
+    return is_confirmed_read_busy(error)
+
+
+def resume_read_busy(error):
+    """Historical projections must not hide confirmed contention during recovery."""
+    return _resume_reads.get() == "finalization" and _read_busy(error)
+
+
+def preserve_resume_contention(error):
+    if resume_read_busy(error):
+        raise RepositoryError("database_busy") from None
+
+
+def classified_read_stop(error):
+    """Carry only a classified read failure across lease or Task fence release."""
+    if _resume_reads.get() and isinstance(error, _READ_STOPS) and _read_busy(error):
+        return error.code
+    return None
+
+
+def unconfirmed_release(read_stop):
+    failure = RepositoryError("state_unreadable")
+    if read_stop is not None:
+        raise RepositoryError(read_stop) from failure
+    raise failure from None
+
+
+def _read_contention(*, observation):
+    resume = _resume_reads.get()
+    if resume == "finalization" or (resume == "intake" and not observation):
+        return RepositoryError("database_busy")
+    return ObservationBusy()
+
+
+def _close_snapshot(connection, *, busy=False, observation=False):
+    """Only read-owned cleanup runs here. A transferred fence belongs to the writer."""
+    try:
+        close_read_connection(connection, busy=busy)
+    except Exception as error:
+        if _resume_reads.get() and is_confirmed_read_busy(error):
+            raise _read_contention(observation=observation) from None
+        raise
+
+
+@contextmanager
+def review_read(connection, *, retain=None):
+    """Classify only the proof. A successful snapshot may fence a later write."""
+    busy = False
+    try:
+        yield connection
+    except Exception as error:
+        busy = _resume_reads.get() is not None and _read_busy(error)
+        if busy and not isinstance(error, _REVIEW_ERRORS):
+            raise RepositoryError("database_busy") from None
+        raise
+    else:
+        if retain is not None:
+            retain.callback(connection.close)
+            connection = None
+    finally:
+        _close_snapshot(connection, busy=busy)
+
+
+def is_repository_contention(error):
+    """Only a busy observation or a writer with no committed transition."""
+    return (isinstance(error, ReadOnlyDatabaseBusy)
+            or isinstance(error, RepositoryError) and error.code in {"database_busy", "observation_busy", "writer_busy"})
 
 
 @dataclass(frozen=True)
@@ -74,7 +175,8 @@ def _path(value: Path) -> Path:
             if not _physical(parent.lstat(), directory=True):
                 raise RepositoryError("state_path_invalid")
         return path
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as error:
+        record_path_read_error(error)
         raise RepositoryError("state_path_invalid") from None
 
 
@@ -89,7 +191,8 @@ def _file(path: Path, *, maximum: int = MAX_DATABASE_BYTES,
         if missing_ok:
             return None
         raise RepositoryError("state_unreadable") from None
-    except OSError:
+    except OSError as error:
+        record_path_read_error(error)
         raise RepositoryError("state_unreadable") from None
 
 
@@ -99,7 +202,8 @@ def _missing(path: Path) -> bool:
         return False
     except FileNotFoundError:
         return True
-    except OSError:
+    except OSError as error:
+        record_path_read_error(error)
         raise RepositoryError("state_unreadable") from None
 
 
@@ -254,24 +358,52 @@ class ReviewWaitRepository:
                 header = stream.read(20)
             if header[:16] == b"SQLite format 3\x00" and len(header) == 20 and (header[18] == 2 or header[19] == 2):
                 raise RepositoryError("unsupported_journal_mode")
-        except OSError:
+        except OSError as error:
+            record_path_read_error(error)
             raise RepositoryError("state_unreadable") from None
         return details
 
+    def _initial_sidecars_absent(self) -> bool:
+        return all(_missing(self.path.with_name(self.path.name + suffix)) for suffix in ("-journal", "-wal", "-shm"))
+
+    def _empty_initial_file(self) -> os.stat_result | None:
+        details = self._inspect()
+        return details if details.st_size == 0 and self._initial_sidecars_absent() else None
+
+    def _recheck_empty_initial_file(self, connection, expected):
+        # Opening a write transaction can itself allocate SQLite's header.
+        if (_identity(self._inspect()) != _identity(expected)
+                or connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is not None
+                or connection.execute("PRAGMA user_version").fetchone() != (0,)
+                or connection.execute("PRAGMA application_id").fetchone() != (0,)):
+            raise RepositoryError("state_unreadable")
+
     @contextmanager
-    def _connection(self, *, write: bool = False, observation: bool = False) -> Iterator[sqlite3.Connection]:
+    def _connection(self, *, write: bool = False, observation: bool = False,
+                    classify_busy: bool = False, no_wait: bool = False) -> Iterator[sqlite3.Connection]:
         if write and observation:
             raise RepositoryError("invalid_request")
+        from ..review_effect_scope import task_effect_is_held
+
+        if write and task_effect_is_held():
+            no_wait = classify_busy = True
+        read_scope = None if write else current_read_observation()
+        if read_scope is not None:
+            # The Task fence changes the timeout, not the role of the read.
+            no_wait = no_wait or read_scope.nonblocking
+            classify_busy = True
         before = self._inspect()
         connection = None
+        began = False
         try:
             connection = connect_traced(self.path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True,
-                timeout=0 if observation else self._connection_timeout, isolation_level=None, role="operational",
+                timeout=0 if observation or no_wait else self._connection_timeout, isolation_level=None, role="operational",
                 access="readwrite" if write else "readonly", file_guard_path=self.path)
             connection.execute("PRAGMA trusted_schema = OFF")
             if not write:
                 connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            began = True
             if _identity(self._inspect()) != _identity(before):
                 raise RepositoryError("state_unreadable")
             yield connection
@@ -280,15 +412,39 @@ class ReviewWaitRepository:
             connection.commit()
         except sqlite3.Error as error:
             # The ordinary rollback-journal writer contention has a native
-            # SQLITE_BUSY code. Do not infer retryability from error text or
-            # treat corruption, I/O failures or SQLITE_LOCKED as that case.
-            code = getattr(error, "sqlite_errorcode", None)
-            if observation and type(code) is int and (code & 0xFF) == sqlite3.SQLITE_BUSY:
-                raise ObservationBusy() from None
+            # SQLITE_BUSY code. Read availability is separate from contention.
+            if not write:
+                record_sqlite_read_error(error)
+            if is_native_sqlite_busy(error):
+                if not write and (observation or classify_busy or _resume_reads.get()):
+                    close_read_connection(connection, busy=True)
+                    connection = None
+                    if read_scope is not None:
+                        read_scope.busy = True
+                    raise _read_contention(observation=observation) from None
+                if write and classify_busy:
+                    if not began:
+                        raise RepositoryError("writer_busy") from None
+                    # A busy COMMIT can leave the transition pending. Confirm
+                    # rollback before authorizing the worker to try it again.
+                    if connection.in_transaction:
+                        try:
+                            connection.rollback()
+                        except sqlite3.Error:
+                            raise RepositoryError("state_unreadable") from None
+                        if not connection.in_transaction:
+                            raise RepositoryError("writer_busy") from None
             raise RepositoryError("state_unreadable") from None
+        except OSError as error:
+            if not write:
+                record_path_read_error(error)
+            raise
         finally:
             if connection is not None:
-                connection.close()
+                if write:
+                    connection.close()
+                else:
+                    _close_snapshot(connection, observation=observation)
 
     @staticmethod
     def _load(connection: sqlite3.Connection) -> StoredWait:
@@ -313,27 +469,40 @@ class ReviewWaitRepository:
         A caller may defer only ObservationBusy to its next bounded poll.
         Both success and failure close the connection before returning.
         """
-        with self._connection(observation=True) as connection:
-            return self._load(connection)
+        with self.observation_snapshot() as snapshot:
+            return snapshot
 
     @contextmanager
-    def _lease(self, *, create_lock: bool = False) -> Iterator[WriterLease]:
+    def observation_snapshot(self):
+        """Hold one non-waiting, query-only snapshot for a bounded local check."""
+        with self._connection(observation=True) as connection:
+            yield self._load(connection)
+
+    @contextmanager
+    def _lease(self, *, create_lock: bool = False, new_only: bool = False) -> Iterator[WriterLease]:
         _path(self.path)
         descriptor = None
         locked = False
         lease = None
+        read_stop = None
         try:
-            if create_lock and _missing(self.lock_path):
+            if new_only or create_lock and _missing(self.lock_path):
                 try:
                     descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                     os.write(descriptor, b"\x00")
                     os.fsync(descriptor)
                 except FileExistsError:
+                    if new_only:
+                        raise RepositoryError("writer_busy") from None
                     descriptor = None
-            if descriptor is None:
-                _file(self.lock_path, maximum=1)
-                descriptor = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-            details = os.fstat(descriptor)
+            try:
+                if descriptor is None:
+                    _file(self.lock_path, maximum=1)
+                    descriptor = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                details = os.fstat(descriptor)
+            except OSError as error:
+                record_path_read_error(error)
+                raise
             if not _physical(details) or details.st_size != 1 or _identity(_file(self.lock_path, maximum=1)) != _identity(details):
                 raise RepositoryError("state_unreadable")
             try:
@@ -343,6 +512,9 @@ class ReviewWaitRepository:
             locked = True
             lease = WriterLease(self, descriptor, _identity(details))
             yield lease
+        except _READ_STOPS as error:
+            read_stop = classified_read_stop(error)
+            raise
         except OSError:
             raise RepositoryError("state_unreadable") from None
         finally:
@@ -353,14 +525,16 @@ class ReviewWaitRepository:
                 try:
                     if locked:
                         _lock(descriptor, release=True)
-                except OSError:
+                except OSError as error:
+                    record_path_read_error(error)
                     cleanup_failed = True
                 try:
                     os.close(descriptor)
-                except OSError:
+                except OSError as error:
+                    record_path_read_error(error)
                     cleanup_failed = True
                 if cleanup_failed:
-                    raise RepositoryError("state_unreadable") from None
+                    unconfirmed_release(read_stop)
 
     @contextmanager
     def writer(self) -> Iterator[WriterLease]:

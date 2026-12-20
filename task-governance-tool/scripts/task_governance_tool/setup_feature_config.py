@@ -18,9 +18,18 @@ from task_governance_tool.state_paths import (
 )
 
 FEATURES = ("usage_collection", "verification_runner", "effort_advisory", "viewer_reload", "review_wait",
-            "review_answer_collection", "review_answer_correction")
+            "review_answer_collection", "review_answer_correction", "automatic_finalization")
+CANDIDATE_FEATURES = ("usage_collection", "runner", "effort_advisory", "viewer_reload",
+                      "review_answer_correction")
+LEGACY_RUNNER_FEATURES = tuple(name for name in FEATURES if name not in CANDIDATE_FEATURES)
 CHOICES_PATH = Path("config/setup-features.json")
 MAX_BYTES = 16 * 1024
+
+
+def hook_diagnostic(label):
+    """Initial result also covers failure before hook inspection starts."""
+    return dict(status="unavailable", planned_writes=[], completed_writes=[],
+                connection="unknown", trust="unknown", error=label + "_setup_unavailable")
 
 
 def _unique(pairs):
@@ -105,6 +114,14 @@ def answer_collection_allowed(skill_root):
     """Separate explicit answer-retention policy; absence is disabled."""
     try:
         return read_choices(Path(skill_root))[1].get("review_answer_collection") is True
+    except Exception:
+        return False
+
+
+def automatic_finalization_allowed(skill_root):
+    """Default route selection grants no Runner, collection, or host authority."""
+    try:
+        return read_choices(Path(skill_root))[1].get("automatic_finalization", True)
     except Exception:
         return False
 

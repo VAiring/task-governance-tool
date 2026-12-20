@@ -1,0 +1,661 @@
+"""Run the isolated candidate through the service and the existing completion reader."""
+
+from contextlib import closing, nullcontext
+from dataclasses import replace
+import unittest
+from unittest.mock import Mock, patch
+
+from tests import test_runner_native_candidate as native
+from tests.runner_execution_support import RunnerExecutionCase
+from tests.test_m242_runner_git import git
+from tests.test_runner_procedure_input import draft, step
+from task_governance_tool import _verification_runner_win32 as win32
+from task_governance_tool import runner_execution as execution
+from task_governance_tool import verification_runner_service as runner
+from task_governance_tool import verification_runner_process as process
+from task_governance_tool.runner_execution import ExecutionAdmission
+from task_governance_tool.runner_execution_choice import ExecutionChoice, Operation
+from task_governance_tool.sqlite_connection import connect_existing
+from task_governance_tool.task_values import TaskValidationError
+from task_governance_tool.verification_procedure import ResolvedProcedure
+from task_governance_tool.verification_runner import RUNNER_POSIX_POLICY_DIGESTS
+from task_governance_tool.verification_runner_repository import (
+    ProcedureResolution, read_current_verification_runner_gate_snapshot,
+)
+from task_governance_tool.verification_runner_runtime import VerificationRunnerRuntimeError
+
+
+def procedure(count):
+    return ResolvedProcedure(draft(steps=[step(
+        entrypoint="focused.py", step_id=f"step{ordinal}", argv=["", "literal"],
+    ) for ordinal in range(1, count + 1)]))
+
+
+class RunnerExecutionTests(RunnerExecutionCase):
+    def setUp(self):
+        super().setUp()
+        self.phases = []
+        self.link = Mock()
+        self.resolve = Mock()
+        self.admission = ExecutionAdmission(
+            automatic=False, require_right=self.authorize,
+            link_attempt=self.link, resolve_attempt=self.resolve,
+            deployment_matches=lambda root, identity: root == self.skill,
+            review=Operation("unavailable", "connection_missing", "inspect_connection"),
+        )
+
+    def authorize(self, db, phase):
+        self.phases.append(phase)
+        if phase == "capture":
+            self.assertTrue(db.in_transaction)
+        return True
+
+    def capture(self, **kw):
+        return runner.set_review_target_with_optional_runner(
+            self.target, self.task, caller=self.caller, admission=self.admission,
+            kind=kw.pop("kind", "git_snapshot"), **kw,
+        )
+
+    def reserve(self, **kw):
+        return runner.reserve_runner_execution(
+            self.target, self.task, caller=self.caller, admission=self.admission, **kw)
+
+    def task_row(self):
+        with closing(connect_existing(self.db)) as db:
+            return runner.read_internal_task(db, *self.key)
+
+    def select(self):
+        return runner.select_current_verification_runner_basis(self.target, task=self.task_row())
+
+    def graph(self):
+        with closing(connect_existing(self.db)) as db:
+            return read_current_verification_runner_gate_snapshot(db, project_id=self.key[0], task_id=self.task)
+
+    def assert_admission_refusal(self, error, code):
+        self.assertEqual(error.code, code)
+        self.assertIsNone(error.facts)
+        self.assertEqual(error.guidance, dict(
+            runner="on", verification="unavailable", review="unavailable", completion="unavailable",
+            reason=code, next_action="inspect_required_state",
+        ))
+
+    def test_manual_pass_survives_permission_only_edits_but_not_policy_drift(self):
+        self.approve(selected=True)
+        with patch.object(runner, "observe_fixed_package_runtime", wraps=runner.observe_fixed_package_runtime) as runtime:
+            result = self.capture()
+            self.assertEqual(result.verification_route, "runner_pass")
+            runtime.assert_called_once()
+        self.assertEqual(result.guidance["reason"], "connection_missing")
+        graph = self.graph()
+        self.assertIsInstance(graph["resolution"], ProcedureResolution)
+        self.assertIsNone(graph["resolution"].runtime_digest)
+        self.assertEqual(graph["resolution"].procedure_digest, self.state().digest)
+        self.assertEqual(result.facts.cleanup, "complete")
+        self.assertTrue(result.facts.terminal_saved)
+        with patch.object(runner, "observe_fixed_package_runtime", side_effect=AssertionError):
+            for edit in (self.detach, lambda: self.approve(selected=True),
+                         lambda: self.grant(False), lambda: self.grant(True)):
+                edit()
+                gate = self.select()
+                self.assertEqual(gate.mode, "runner_observation")
+                self.assertEqual(gate.verification_runner_observation_id,
+                                 graph["observation"].verification_runner_observation_id)
+            with patch("task_governance_tool.verification_runner_selection.current_runner_policy_digest",
+                       return_value="sha256:" + "0" * 64):
+                self.assertEqual(self.select().mode, "stale")
+
+    def test_initial_choice_is_manual_receipt_until_authenticated_capture(self):
+        self.approve()
+        initial = self.state()
+        self.assertEqual(self.capture().verification_route, "receipt_required")
+        self.assertEqual(self.state(), initial)
+        self.admission = replace(self.admission, automatic=True)
+        reserved = self.reserve()
+        self.assertEqual(self.state(), initial)
+        previous = self.task_row()
+        self.link.side_effect = RuntimeError("intent fault")
+        with self.assertRaises(RuntimeError):
+            self.capture(reservation=reserved)
+        self.assertEqual(self.task_row(), previous)
+        self.assertEqual(self.state(), initial)
+        self.link.side_effect = None
+        result = self.capture(reservation=reserved)
+        self.assertEqual(result.verification_route, "runner_pass")
+        self.assertEqual(self.state().revision, initial.revision + 1)
+        self.assertEqual(self.state().selection, "selected")
+        self.assertEqual(self.graph()["resolution"].binding_digest, self.state().binding_digest())
+        self.resolve.assert_called_once()
+        with self.assertRaises(runner.VerificationRunnerServiceError):
+            self.capture(reservation=reserved)
+        self.assertEqual(self.phases.count("launch"), 1)
+        self.assertEqual(self.phases.count("result"), 1)
+
+    def test_saved_commit_pass_cannot_continue_automatically_after_grant_change(self):
+        self.approve(selected=True)
+        self.admission = replace(self.admission, automatic=True, published_commit=self.base)
+        target = dict(kind="git_commit", revision=self.base)
+        reserved = self.reserve(**target)
+        persist = runner._persist_terminal
+
+        def withdraw_after_save(*args, **kwargs):
+            saved = persist(*args, **kwargs)
+            self.grant(False)
+            return saved
+
+        with patch.object(runner, "_persist_terminal", withdraw_after_save):
+            with self.assertRaises(runner.VerificationRunnerServiceError) as error:
+                self.capture(reservation=reserved, **target)
+        self.assertTrue(error.exception.facts.terminal_saved)
+        self.assertEqual(error.exception.guidance["runner"], "off")
+        self.assertEqual(error.exception.guidance["review"], "unavailable")
+        self.assertEqual(error.exception.guidance["reason"], "authorization_unconfirmed")
+        self.resolve.assert_called_once()
+        with patch.object(runner, "observe_fixed_package_runtime", side_effect=AssertionError):
+            self.assertEqual(self.select().mode, "runner_observation")
+
+    def test_reinstating_identical_permission_or_selection_cannot_authorize_old_offer(self):
+        self.approve(selected=True)
+        self.admission = replace(self.admission, automatic=True)
+        previous = self.task_row()
+
+        def refused(offer, code):
+            with self.assertRaises(runner.VerificationRunnerServiceError) as error:
+                self.capture(reservation=offer)
+            self.assert_admission_refusal(error.exception, code)
+
+        reserved = self.reserve()
+        busy = runner.VerificationRunnerLifecycleError("runner_busy")
+        with (
+            patch.object(runner, "_prepare_material", return_value=reserved),
+            patch.object(runner, "zero_wait_runner_lock", side_effect=busy),
+            self.subTest(reason="runner_busy"),
+        ):
+            refused(reserved, "runner_busy")
+        self.grant(False)
+        self.grant(True)
+        refused(reserved, "target_stale")
+        reserved = self.reserve()
+        self.detach()
+        self.approve(selected=True)
+        refused(reserved, "target_stale")
+        self.assertEqual(self.task_row(), previous)
+        self.link.assert_not_called()
+
+    def test_records_only_and_opaque_targets_never_start_a_runner(self):
+        self.approve(selected=True)
+        before = self.task_row()
+        with self.assertRaises(runner.VerificationRunnerServiceError) as error:
+            self.capture(allow_runner=False)
+        self.assertEqual(error.exception.code, "runner_execution_requires_authorization")
+        self.assertEqual(self.task_row(), before)
+        for kind, revision in (("external_revision", "rev-1"), ("diff_fingerprint", "sha256:" + "1" * 64)):
+            self.assertEqual(self.capture(kind=kind, revision=revision).verification_route, "receipt_required")
+        self.link.assert_not_called()
+
+    def test_manual_unsupported_tree_only_falls_back_after_selection_and_material_checks(self):
+        self.approve(selected=True)
+        # A symlink is valid for ordinary capture but cannot be materialized by Runner.
+        blob = git(self.repo, "hash-object", "-w", "--stdin", input_bytes=b"focused.py").stdout.decode().strip()
+        git(self.repo, "update-index", "--add", "--cacheinfo", "120000", blob, "link")
+        before = self.task_row()
+        self.admission = replace(self.admission, automatic=True)
+        with self.assertRaises(runner.VerificationRunnerServiceError) as refused:
+            self.reserve()
+        self.assert_admission_refusal(refused.exception, "target_unsupported")
+        self.admission = replace(self.admission, automatic=False)
+        with (patch("task_governance_tool.verification_runner_git.TARGET_TOTAL_BYTE_LIMIT", 1),
+              self.assertRaises(runner.VerificationRunnerServiceError) as mixed):
+            self.capture(allow_runner=False)
+        self.assert_admission_refusal(mixed.exception, "target_too_large")
+        for code in ("target_stale", "target_too_large", "object_drift"):
+            with (self.subTest(code=code),
+                  patch.object(runner, "observe_staged_runner_target", side_effect=runner.VerificationRunnerGitError(code)),
+                  self.assertRaises(runner.VerificationRunnerServiceError) as error):
+                self.capture(allow_runner=False)
+            self.assert_admission_refusal(error.exception, code)
+        self.assertEqual(self.task_row(), before)
+        result = self.capture(allow_runner=False)
+        self.assertEqual(result.verification_route, "receipt_required")
+        self.assertEqual(result.guidance["reason"], "manual_receipt_required")
+        self.assertEqual(self.task_row()["review_target_runner_basis_version"], 0)
+        self.link.assert_not_called()
+        self.resolve.assert_not_called()
+
+    def test_ignore_withdrawal_before_observation_cannot_bind_an_initial_procedure(self):
+        self.approve()
+        self.admission = replace(self.admission, automatic=True)
+        reserved = self.reserve()
+        before = self.task_row(), self.state()
+        observe = runner._observe_runner_launch_inputs
+
+        def withdraw(target):
+            (self.repo / ".gitignore").write_text("/.taskgov/\n", encoding="utf-8")
+            return observe(target)
+
+        with (patch.object(runner, "_observe_runner_launch_inputs", withdraw),
+              patch.object(runner, "_run_intent_under_lock") as launch,
+              self.assertRaises(runner.VerificationRunnerServiceError) as error):
+            self.capture(reservation=reserved)
+        self.assertEqual(error.exception.code, "target_stale")
+        self.assertEqual(error.exception.guidance["runner"], "unknown")
+        self.assertEqual((self.task_row(), self.state()), before)
+        self.link.assert_not_called()
+        launch.assert_not_called()
+
+    def test_fresh_grant_checks_do_not_change_the_recorded_identity(self):
+        self.approve(selected=True)
+        authority = Mock(task={"task_id": self.task})
+        choice = runner._candidate_choice(self.target, authority, "git_snapshot", None, self.admission, self.caller)
+        self.assertTrue(choice.grant.enabled)
+        self.grant(False)
+        for expected in ("off", "unknown"):
+            with self.subTest(expected=expected):
+                facts = runner.ExecutionFacts("attempt", grant=choice.grant)
+                if expected == "unknown":
+                    self.config.write_bytes(b"{}")
+                with self.assertRaises(runner.VerificationRunnerServiceError) as refused:
+                    runner._require_effective_grant(self.target, choice, facts)
+                self.assertEqual(refused.exception.guidance["runner"], expected)
+                guidance = facts.guidance(choice, self.admission)
+                self.assertEqual(guidance["runner"], expected)
+                self.assertEqual(guidance["reason"], "authorization_unconfirmed")
+                self.assertEqual(guidance["next_action"], "confirm_execution_right")
+                self.assertTrue(choice.grant.enabled)
+
+    def test_no_launch_and_approval_only_have_different_completion_evidence(self):
+        self.approve(selected=True)
+        for automatic in (False, True):
+            self.admission = replace(self.admission, automatic=automatic)
+            reserved = self.reserve() if automatic else None
+            with (
+                self.subTest(automatic=automatic),
+                patch.object(runner, "observe_fixed_package_runtime",
+                             side_effect=VerificationRunnerRuntimeError("runtime_unavailable", "unavailable")),
+                patch.object(runner, "run_authorized_steps") as run,
+            ):
+                result = self.capture(reservation=reserved)
+                run.assert_not_called()
+                self.assertEqual(result.verification_route, "receipt_required")
+                self.assertEqual(self.graph()["observation"].reason, "runtime_unavailable")
+                self.assertEqual(result.facts.launch, "no_launch")
+                self.assertEqual(result.guidance["reason"],
+                                 "runtime_unavailable" if automatic else "manual_receipt_required")
+                self.assertEqual(result.guidance["review"], "unavailable")
+        self.detach()
+        self.assertEqual(self.select().mode, "m21_fallback")
+
+    def test_each_native_creation_requires_current_rights(self):
+        self.approve(selected=True, value=procedure(3))
+        checks = []
+
+        def withdraw(db, phase):
+            if phase == "launch":
+                checks.append(phase)
+            return len(checks) < 2
+
+        self.admission = replace(self.admission, require_right=withdraw)
+        result = self.capture()
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(result.verification_route, "blocked")
+        self.assertEqual(result.facts.launch, "launched")
+        self.assertEqual(result.facts.cleanup, "complete")
+        self.assertEqual(self.select().mode, "blocking")
+        self.assertEqual(result.guidance["reason"], "authorization_unconfirmed")
+        self.assertEqual(result.guidance["next_action"], "confirm_execution_right")
+
+    def test_rejected_setup_never_bypasses_withdrawal_or_the_execution_right(self):
+        self.approve(selected=True)
+        for when in ("after_intent", "runtime", "before_ordinal", "save"):
+            signal = process.RunnerCancelSignal()
+
+            def check(db, phase):
+                if when == "save" and phase == "launch":
+                    self.assertTrue(db.in_transaction)
+                    return False
+                return True
+
+            def fail_runtime(*args):
+                if when == "runtime":
+                    signal.request()
+                raise VerificationRunnerRuntimeError("runtime_unavailable", "unavailable")
+
+            def reject(request):
+                if when == "before_ordinal":
+                    signal.request()
+                return process._prelaunch_rejection(request, "process_setup_failed")
+                yield  # The adapter returns without reaching its first ordinal.
+
+            self.link.side_effect = (lambda *_: signal.request()) if when == "after_intent" else None
+            self.admission = replace(self.admission, require_right=check, cancel_signal=signal)
+            runtime = patch.object(runner, "observe_fixed_package_runtime", side_effect=fail_runtime)
+            with (self.subTest(when=when), runtime if when in ("runtime", "after_intent") else nullcontext(),
+                  patch.object(process, "iter_process_request", reject)):
+                result = self.capture()
+                self.assertEqual((result.facts.launch, result.facts.cleanup), ("no_launch", "complete"))
+                self.assertEqual(result.verification_route, "blocked")
+                self.assertEqual(result.guidance["reason"], "authorization_unconfirmed")
+                observation = self.graph()["observation"]
+                self.assertEqual(observation.reason, "process_boundary_unproved" if when == "save" else "cancelled")
+                self.assertEqual(self.resolve.call_args.args[1], observation)
+                self.assertEqual(self.select().mode, "blocking")
+
+    def test_refused_capture_cannot_select_and_replay_is_write_free(self):
+        self.approve()
+        self.admission = replace(self.admission, automatic=True, require_right=lambda db, phase: phase != "capture")
+        reserved = self.reserve()
+        before = self.task_row(), self.state()
+        with self.assertRaises(TaskValidationError):
+            self.capture(reservation=reserved)
+        self.assertEqual(before, (self.task_row(), self.state()))
+        self.link.assert_not_called()
+
+    def test_lost_terminal_is_not_a_verdict_even_when_cleanup_is_proved(self):
+        self.approve(selected=True)
+        self.resolve.side_effect = RuntimeError("lost")
+        with self.assertRaises(runner.VerificationRunnerServiceError) as error:
+            self.capture()
+        facts = error.exception.facts
+        self.assertEqual((facts.launch, facts.stopped, facts.cleanup), ("launched", True, "complete"))
+        self.assertIsNone(facts.terminal_saved)
+        self.assertEqual(self.graph()["state"], "pending")
+        self.assertIsNone(self.graph()["observation"])
+        self.assertEqual(self.select().mode, "stale")
+
+    def timed_capture(self, *, cleanup):
+        self.approve(selected=True, value=procedure(3))
+
+        def timed(request):
+            auxiliary = None if request.runner_policy_digest in RUNNER_POSIX_POLICY_DIGESTS else 1
+            steps = tuple(process.RunnerProcessStepResultV1(
+                ordinal=i, outcome=status, reason=None if i == 1 else "timeout", launch_state="launched",
+                cpu_time_ms=1, peak_job_memory_bytes=auxiliary, total_process_count=auxiliary,
+                runner_policy_digest=request.runner_policy_digest,
+            ) for i, status in enumerate(("pass", "timeout"), 1))
+            for i in (1, 2):
+                yield i
+                with process._current_deployment_launch_guard()():
+                    pass
+            return process._result(request, outcome="timeout", reason="timeout", launch_state="launched",
+                                   failed_step_ordinal=2, duration_ms=1800000, steps=steps,
+                                   process_zero=True, handles_closed=cleanup, raw_output_discarded=True)
+
+        with patch.object(process, "iter_process_request", timed):
+            return self.capture()
+
+    def test_proved_timeout_is_durable_and_cannot_release_reviews(self):
+        result = self.timed_capture(cleanup=True)
+        self.assertEqual(result.verification_route, "blocked")
+        self.assertEqual(result.guidance["timeout"], dict(limit_seconds=1800, completed=(1,), stopped=(2,),
+                                                         unstarted=(3,), cleanup="complete"))
+        self.assertEqual(result.facts.timeout.cleanup, result.facts.cleanup)
+        self.assertEqual(result.facts.cleanup, result.guidance["timeout"]["cleanup"])
+        self.assertEqual(result.guidance["review"], "unavailable")
+        self.assertEqual(result.guidance["reason"], "execution_timeout")
+        self.assertEqual(self.graph()["observation"].outcome, "timeout")
+        self.assertEqual(self.select().mode, "blocking")
+        self.resolve.assert_called_once()
+
+    def test_timeout_preserves_step_disposition_and_cleanup_unknown(self):
+        with self.assertRaises(runner.VerificationRunnerServiceError) as error:
+            self.timed_capture(cleanup=False)
+        guidance = error.exception.guidance
+        self.assertIn("timeout", guidance, repr(error.exception.__cause__))
+        self.assertEqual(guidance["timeout"], dict(limit_seconds=1800, completed=(1,), stopped=(2,),
+                                                 unstarted=(3,), cleanup="unconfirmed"))
+        self.assertEqual(error.exception.facts.timeout.cleanup, error.exception.facts.cleanup)
+        self.assertEqual(error.exception.facts.cleanup, guidance["timeout"]["cleanup"])
+        self.assertEqual(guidance["next_action"], "reconcile_cleanup")
+        self.assertEqual(self.graph()["state"], "pending")
+        self.resolve.assert_not_called()
+
+    def test_invalid_deployment_directory_blocks_reservation_and_capture(self):
+        self.approve()
+        self.admission = replace(self.admission, automatic=True)
+        before = self.task_row(), self.state()
+        reserved = self.reserve()
+        paths = runner.canonical_state_paths(self.skill, repo=self.repo)
+        paths.package_deployment_root.write_bytes(b"not a directory")
+        for operation in (self.reserve, lambda: self.capture(reservation=reserved)):
+            with self.subTest(operation=operation), self.assertRaises(runner.VerificationRunnerServiceError) as held:
+                operation()
+            self.assertEqual(held.exception.code, "runner_state_invalid")
+            self.assertEqual(held.exception.guidance, dict(
+                runner="on", verification="unavailable", review="unavailable", completion="unavailable",
+                reason="runtime_unavailable", next_action="inspect_required_state",
+            ))
+        self.assertEqual((self.task_row(), self.state()), before)
+        self.link.assert_not_called()
+
+    def check_unlaunched_attempt(self, *, automatic, failure, expected_state, reason, action):
+        self.approve(selected=True)
+        self.admission = replace(self.admission, automatic=automatic)
+        reserved = self.reserve() if automatic else None
+        with (
+            patch.object(runner, "materialize_runner_target", side_effect=failure),
+            patch.object(runner, "run_authorized_steps") as run,
+            self.assertRaises(runner.VerificationRunnerServiceError) as error,
+        ):
+            self.capture(reservation=reserved)
+        run.assert_not_called()
+        self.resolve.assert_not_called()
+        facts = error.exception.facts
+        graph = self.graph()
+        self.assertEqual(facts.attempt_id, graph["attempt"].verification_runner_attempt_id)
+        self.assertEqual((facts.launch, facts.stopped, facts.cleanup), ("no_launch", True, "complete"))
+        self.assertIsNone(facts.terminal_saved)
+        self.assertEqual(graph["state"], expected_state)
+        self.assertIsNone(graph["observation"])
+        self.assertEqual(error.exception.guidance["reason"], reason)
+        self.assertEqual(error.exception.guidance["next_action"], action)
+        self.assertNotEqual(action, "reconcile_cleanup")
+
+    def test_manual_git_outage_preserves_pending_intent_and_proved_cleanup(self):
+        self.check_unlaunched_attempt(automatic=False, failure=runner.VerificationRunnerGitUnavailable(),
+                                      expected_state="pending", reason="target_unavailable",
+                                      action="inspect_required_state")
+
+    def test_automatic_material_drift_records_only_proved_cleanup(self):
+        self.check_unlaunched_attempt(automatic=True, failure=runner.VerificationRunnerGitError("object_drift"),
+                                      expected_state="restart_cleaned", reason="object_drift",
+                                      action="inspect_saved_target")
+
+
+class PrelaunchFailureTests(unittest.TestCase):
+    """Exercise an already committed intent without creating a database or a child."""
+
+    def setUp(self):
+        def stub(name, **options):
+            return self.enterContext(patch.object(runner, name, **options))
+
+        stub("create_attempt_directories")
+        stub("create_scratch_directories")
+        self.materialize = stub("materialize_runner_target")
+        self.basis = stub("_basis_is_current", return_value=True)
+        self.cancel = Mock(return_value=False)
+        stub("observe_fixed_package_runtime")
+        self.build = stub("build_clean_environment")
+        self.run_steps = stub("run_authorized_steps", wraps=runner.run_authorized_steps)
+        self.cleanup = stub("cleanup_attempt_tree", return_value=Mock(state="absent"))
+        self.save = stub("_persist_cleanup_only")
+        self.terminal = stub("_persist_terminal")
+
+    def check_failure(self, error_type=runner.VerificationRunnerServiceError, *, cleanup="complete"):
+        facts = self.facts = runner.ExecutionFacts("attempt")
+        target = Mock(project=Mock(canonical_repo="."))
+        paths, intent = Mock(), Mock()
+        intent.attempt.verification_runner_attempt_id = facts.attempt_id
+        with self.assertRaises(error_type) as error:
+            runner._run_intent_under_lock(target, paths, Mock(plan=procedure(1)), intent,
+                                          cancel_requested=self.cancel, facts=facts)
+        self.run_steps.assert_not_called()
+        self.terminal.assert_not_called()
+        self.cleanup.assert_called_once_with(paths, facts.attempt_id)
+        self.assertEqual((facts.launch, facts.stopped, facts.cleanup), ("no_launch", True, cleanup))
+        self.assertIsNone(facts.terminal_saved)
+        return error.exception
+
+    def test_basis_drift_keeps_tree_proof_even_if_cleanup_record_fails(self):
+        self.basis.return_value = False
+        self.save.side_effect = runner._state_invalid()
+        self.check_failure()
+        self.save.assert_called_once()
+        self.assertEqual(self.facts.obstruction, Operation("unavailable", "target_stale", "inspect_saved_target"))
+
+    def test_material_change_survives_unconfirmed_cleanup(self):
+        self.cleanup.return_value.state = "uncertain"
+        for code in ("target_stale", "object_drift"):
+            with self.subTest(code=code):
+                self.cleanup.reset_mock()
+                self.materialize.side_effect = runner.VerificationRunnerGitError(code)
+                self.check_failure(cleanup="unconfirmed")
+                self.assertEqual(self.facts.obstruction, Operation("unavailable", code, "inspect_saved_target"))
+                self.save.assert_not_called()
+
+    def test_drift_before_saving_a_setup_refusal_does_not_offer_manual_verification(self):
+        self.materialize.side_effect = runner.VerificationRunnerGitError("materialization_failed")
+        with patch.object(runner, "_physical_basis_matches", return_value=False):
+            self.check_failure()
+        self.save.assert_called_once()
+        self.assertEqual(self.facts.obstruction, Operation("unavailable", "target_stale", "inspect_saved_target"))
+
+    def test_unconfirmed_tree_removal_cannot_close_the_attempt(self):
+        self.basis.return_value = False
+        self.cleanup.return_value.state = "uncertain"
+        self.check_failure(cleanup="unconfirmed")
+        self.save.assert_not_called()
+
+    def test_busy_basis_read_removes_the_tree_but_keeps_the_pending_intent(self):
+        failure = runner.StorageError("database_busy", "database is busy")
+        self.basis.side_effect = failure
+        self.assertIs(self.check_failure(runner.StorageError), failure)
+        self.save.assert_not_called()
+        self.cleanup.reset_mock()
+        self.cleanup.return_value.state = "uncertain"
+        self.check_failure(cleanup="unconfirmed")
+        self.assertEqual(self.facts.obstruction.reason, "database_busy")
+
+    def test_cancellation_check_failure_cannot_generate_a_manual_exception(self):
+        self.cancel.side_effect = RuntimeError()
+        self.check_failure()
+        self.cancel.assert_called_once()
+        self.save.assert_not_called()
+
+    def test_environment_build_failure_cannot_generate_a_manual_exception(self):
+        self.build.side_effect = RuntimeError()
+        self.check_failure()
+        self.build.assert_called_once()
+        self.save.assert_not_called()
+
+    def unsettled_execution(self, request, *, checks=None, confirm=None):
+        """Run the service and real adapter loop with simulated OS resources."""
+        self.cleanup.reset_mock()
+        target, paths, intent = Mock(project=Mock(canonical_repo=".")), Mock(), Mock()
+        intent.attempt.verification_runner_attempt_id = request.attempt_id
+        choice = ExecutionChoice("project", "task", "git_snapshot", False, "selected", "run",
+                                 None, Mock(enabled=True), None, None)
+        facts = runner.ExecutionFacts(request.attempt_id, grant=choice.grant)
+        with (patch.object(runner, "RunnerProcessRequestV1", return_value=request),
+              patch.object(runner, "_candidate_fence", side_effect=lambda *a, **kw: nullcontext(confirm or Mock())),
+              patch.object(execution, "require_current_attempt", side_effect=checks),
+              self.assertRaises(runner.VerificationRunnerServiceError)):
+            runner._run_intent_under_lock(target, paths, Mock(plan=procedure(2)), intent,
+                                          cancel_requested=self.cancel, facts=facts)
+        self.terminal.assert_not_called()
+        self.save.assert_not_called()
+        self.assertIsNone(facts.terminal_saved)
+        guidance = facts.guidance(choice, intent.admission)
+        self.assertEqual([guidance[key] for key in ("verification", "review", "completion")],
+                         ["unavailable"] * 3)
+        return facts, guidance
+
+    def test_interrupted_authorization_retires_the_attempt_without_a_verdict(self):
+        for policy in (native.WINDOWS, native.POSIX):
+            for prior in (0, 1):
+                for final in (False, True):
+                    with (self.subTest(policy=policy, prior=prior, final=final),
+                          native.creation_request(policy) as request):
+                        interrupt = Mock(side_effect=[None] * prior + [KeyboardInterrupt()])
+                        facts, guidance = self.unsettled_execution(
+                            request, checks=None if final else interrupt, confirm=interrupt if final else None,
+                        )
+                        self.assertEqual(interrupt.call_count, prior + 1)
+                        self.cleanup.assert_called_once()
+                        self.assertEqual(facts.launch, "launched" if prior else "no_launch")
+                        self.assertEqual((facts.stopped, facts.cleanup), (True, "complete"))
+                        self.assertEqual(guidance["reason"], "controller_interrupted")
+
+    def test_known_failure_survives_uncertain_process_or_private_tree_cleanup(self):
+        cases = ((native.WINDOWS, 1800, 0, "cpu_limit"), (native.POSIX, 1, -24, "cpu_limit"),
+                 (native.POSIX, 1, 1, "step_nonzero"), (native.WINDOWS, 1, 1, "step_nonzero"))
+        self.cleanup.return_value.state = "uncertain"
+        for policy, cpu, code, reason in cases:
+            failures = ("private_tree", "process", "handles") if policy == native.WINDOWS else ("private_tree", "process")
+            for failure in failures:
+                with (self.subTest(policy=policy, reason=reason, failure=failure),
+                      native.creation_request(policy, cpu=cpu, exit_code=code, cleanup=failure != "process") as request):
+                    if failure == "handles":
+                        win32.create_stdio_pipes.return_value.close_parent_ends.side_effect = OSError()
+                    facts, guidance = self.unsettled_execution(request)
+                    self.assertEqual(self.cleanup.call_count, int(failure == "private_tree"))
+                    self.assertEqual((facts.launch, facts.cleanup), ("launched", "unconfirmed"))
+                    # Windows needs the final Job observation to establish the exit or CPU limit.
+                    expected = "process_tree_unproved" if policy == native.WINDOWS and failure == "process" else reason
+                    self.assertEqual((facts.process_reason, guidance["reason"]), (expected, expected))
+                    self.assertEqual(guidance["next_action"], "reconcile_cleanup")
+                    self.assertNotIn("timeout", guidance)
+
+    def test_reservation_failure_precedes_permission_inspection(self):
+        busy = runner.StorageError("database_busy", "busy")
+        with (patch.object(runner, "connect_initialized_readonly", side_effect=busy),
+              patch.object(runner, "_candidate_choice") as select,
+              self.assertRaises(runner.VerificationRunnerServiceError) as refused):
+            runner.reserve_runner_execution(Mock(), "tg_task_" + "a" * 16, caller=Mock(), admission=Mock(automatic=True))
+        select.assert_not_called()
+        self.assertEqual(refused.exception.code, busy.code)
+        self.assertEqual(refused.exception.guidance["reason"], busy.code)
+        self.assertEqual(refused.exception.guidance["runner"], "unknown")
+
+    def test_handoff_preserves_saved_pass_and_reports_the_first_obstruction(self):
+        grant = Mock(enabled=True)
+        choice = ExecutionChoice("project", "task", "git_snapshot", True, "selected", "run",
+                                 None, grant, None, None)
+        intent = Mock(choice=choice)
+        intent.admission.cancel_signal = process.RunnerCancelSignal()
+        unavailable = runner._service_error("target_stale", "unobserved")
+        unavailable.__cause__ = runner.VerificationRunnerGitUnavailable()
+        busy = runner.TaskEffectBusy()
+        for error, reason, action in ((busy, busy.code, "inspect_required_state"),
+                                      (KeyboardInterrupt(), "controller_interrupted", "inspect_verification"),
+                                      (unavailable, "target_unavailable", "inspect_required_state"),
+                                      (runner._service_error("target_stale", "stale"), "target_stale", "inspect_saved_target")):
+            facts = runner.ExecutionFacts("attempt", grant=grant, terminal_saved=True)
+            with (self.subTest(reason=reason),
+                  patch.object(runner, "_candidate_fence", return_value=nullcontext(Mock(side_effect=error))),
+                  patch.object(runner, "require_current_attempt"),
+                  self.assertRaises(runner.VerificationRunnerServiceError) as held):
+                runner._confirm_handoff(Mock(), Mock(), intent, facts)
+            self.assertTrue(held.exception.facts.terminal_saved)
+            self.assertEqual(held.exception.guidance, dict(
+                verification="available", review="unavailable", completion="unavailable",
+                runner="on", reason=reason, next_action=action,
+            ))
+
+    def test_withdrawal_during_handoff_confirmation_keeps_the_saved_pass(self):
+        grant = Mock(enabled=True)
+        choice = ExecutionChoice("project", "task", "git_snapshot", True, "selected", "run",
+                                 None, grant, None, None)
+        intent = Mock(choice=choice)
+        signal = intent.admission.cancel_signal = process.RunnerCancelSignal()
+        facts = runner.ExecutionFacts("attempt", grant=grant, terminal_saved=True)
+        confirm = Mock(side_effect=signal.request)
+        with (patch.object(runner, "_candidate_fence", return_value=nullcontext(confirm)),
+              patch.object(runner, "require_current_attempt"),
+              patch.object(runner, "_terminal_runner_mode", return_value="runner_observation"),
+              self.assertRaises(runner.VerificationRunnerServiceError) as held):
+            runner._confirm_handoff(Mock(), Mock(), intent, facts)
+        confirm.assert_called_once()
+        self.assertTrue(held.exception.facts.terminal_saved)
+        self.assertEqual(held.exception.guidance, dict(
+            verification="available", review="unavailable", completion="unavailable",
+            runner="on", reason="authorization_unconfirmed", next_action="confirm_execution_right",
+        ))

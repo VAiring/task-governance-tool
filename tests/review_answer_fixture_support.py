@@ -31,6 +31,9 @@ from task_governance_tool import schema_own_review_indexes as schema33
 from task_governance_tool import schema_runner_lookup_indexes as schema35
 from task_governance_tool import schema_viewer_finding_index as schema36
 from task_governance_tool import schema_evidence_reference_index as schema37
+from task_governance_tool import schema_integrated_subject as schema38
+from task_governance_tool import schema_verification_procedures as schema39
+from task_governance_tool import schema_collection_task_indexes as schema40
 from task_governance_tool.review_continuation_evidence_repository import freeze_basis_locked
 from task_governance_tool.review_answer import decode_answer
 from task_governance_tool.review_answer_repository import CollectedReceiptInput, record_dispatch_locked
@@ -209,7 +212,7 @@ class ReviewFixture:
             consumer = repository.advance_prepared_locked(connection, consumer, self.caller)
         return consumer
 
-    def register_collected_source(self):
+    def register_collected_source(self, *, expose_registered_originals=False):
         from task_governance_tool.review_answer_repository import read_native_collected_captures
         from task_governance_tool.review_answer_transport import CollectedItem, frame_collected_submission, decode_collected_submission
         from task_governance_tool.review_collected_results import add_collected_review_results
@@ -231,7 +234,7 @@ class ReviewFixture:
                 decode_collected_submission(raw), caller=self.caller, database_target=self.target)
             if registered["review_gate"]["blocking_code"] is not None:
                 raise AssertionError(registered["review_gate"])
-        return consumer
+        return (consumer, (metadata, current)) if expose_registered_originals else consumer
 
     def collected_source_artifact(self):
         """Complete the real schema-30 collected continuation scenario."""
@@ -244,7 +247,7 @@ class ReviewFixture:
             raise AssertionError(completed.stdout)
         with closing(storage.connect_initialized(self.target)) as connection:
             from task_governance_tool import schema_viewer_projection as schema34
-            {30: schema30, 31: schema31, 32: schema32, 33: schema33, 34: schema34, 35: schema35, 36: schema36, 37: schema37}[self.schema_version].validate_storage(connection)
+            {30: schema30, 31: schema31, 32: schema32, 33: schema33, 34: schema34, 35: schema35, 36: schema36, 37: schema37, 38: schema38, 39: schema39, 40: schema40}[self.schema_version].validate_storage(connection)
             _, artifacts = _bundle_artifacts(connection, self.basis["project_id"])
             return next(iter(artifacts.values()))
 
@@ -283,8 +286,8 @@ def attach_existing(*, db, repo, task_id, schema_version, target=None):
 def review_fixture(*, schema_version, contract: ReviewContract | None = None):
     """Own temporary state and exactly one final runtime, including failed setup."""
     from task_governance_tool import schema_viewer_projection as schema34
-    if type(schema_version) is not int or schema_version not in (29, 30, 31, 32, 33, 34, 35, 36, 37):
-        raise ValueError("review fixture requires schema 29 through 37")
+    if type(schema_version) is not int or schema_version not in (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40):
+        raise ValueError("review fixture requires schema 29 through 40")
     if contract is not None and not isinstance(contract, ReviewContract):
         raise TypeError("contract must be ReviewContract or None")
     with ExitStack() as stack:
@@ -299,7 +302,7 @@ def review_fixture(*, schema_version, contract: ReviewContract | None = None):
                 if result.returncode != 0:
                     raise AssertionError(response)
             set_target(db, repo, task_id)
-        for version, module in ((29, schema29), (30, schema30), (31, schema31), (32, schema32), (33, schema33), (34, schema34), (35, schema35), (36, schema36), (37, schema37)):
+        for version, module in ((29, schema29), (30, schema30), (31, schema31), (32, schema32), (33, schema33), (34, schema34), (35, schema35), (36, schema36), (37, schema37), (38, schema38), (39, schema39), (40, schema40)):
             if version > schema_version:
                 break
             with candidate_runtime(version), closing(storage.connect(db)) as connection:

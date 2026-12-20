@@ -44,6 +44,10 @@ def _invalid_number(value: str) -> None:
 def _task_fields(values: dict[str, Any]) -> None:
     """Validate even common values overridden by every item, without inference."""
     for key, value in values.items():
+        if key == "verification_procedure":
+            if type(value) is not dict:
+                raise _invalid()
+            continue
         if key == "contract":
             continue
         if key in {"lane_order", "review_tier"}:
@@ -105,7 +109,7 @@ def decode_task_registration(raw: bytes) -> list[dict[str, Any]]:
         common_contract = _contract_fields(common.get("contract", {}), common=True)
         result = []
         for item in items:
-            if (type(item) is not dict or set(item) - (TASK_REGISTRATION_FIELDS | {"contract"})
+            if (type(item) is not dict or set(item) - (TASK_REGISTRATION_FIELDS | {"contract", "verification_procedure"})
                     or not {"title", "contract"} <= set(item)):
                 raise _invalid()
             _task_fields(item)
@@ -115,7 +119,10 @@ def decode_task_registration(raw: bytes) -> list[dict[str, Any]]:
             if "review_tier" not in merged:
                 raise _invalid()
             contract = merged.pop("contract")
+            procedure = merged.pop("verification_procedure", None)
             normalized = validate_task_input(**merged)
+            if procedure is not None:
+                normalized["verification_procedure"] = procedure
             if not normalized["verification_not_required_reason"]:
                 normalized.pop("verification_not_required_reason")
             if contract is not None:

@@ -327,10 +327,48 @@ WHERE receipt.review_receipt_id=?""", (receipt_id,)).fetchall()
 
 
 def read_continuations(connection: sqlite3.Connection, *, project_id: str,
-                       task_id: str) -> tuple[Continuation, ...]:
-    rows = connection.execute("SELECT * FROM review_continuations WHERE project_id=? AND task_id=? ORDER BY preparation_id,sequence",
-                              (project_id, task_id)).fetchall()
+                       task_id: str, generation: int | None = None) -> tuple[Continuation, ...]:
+    generation_scope = "" if generation is None else " AND target_generation=?"
+    parameters = (project_id, task_id) if generation is None else (project_id, task_id, generation)
+    rows = connection.execute("SELECT * FROM review_continuations WHERE project_id=? AND task_id=?"
+                              + generation_scope + " ORDER BY preparation_id,sequence", parameters).fetchall()
     return _validate_continuations(connection, rows, project_id=project_id, task_id=task_id)
+
+
+def historical_continuation_rows(connection, task_id, first_generation, last_generation):
+    """Partition one bounded Task scan for the caller's admitted read snapshot."""
+    groups = {}
+    rows = connection.execute("""SELECT * FROM review_continuations
+        WHERE task_id=? AND target_generation BETWEEN ? AND ? ORDER BY preparation_id,sequence""",
+        (task_id, first_generation, last_generation))
+    for row in rows:
+        groups.setdefault(row["target_generation"], []).append(row)
+    return {generation: tuple(items) for generation, items in groups.items()}
+
+
+def validate_historical_continuations(connection, rows, *, project_id, task_id, generation):
+    """Use the regular validator on one previously selected historical generation."""
+    if any((row["project_id"], row["task_id"], row["target_generation"]) != (project_id, task_id, generation)
+           for row in rows):
+        raise _inconsistent()
+    return _validate_continuations(connection, rows, project_id=project_id, task_id=task_id)
+
+
+def has_target_continuation(connection, *, project_id, task_id, target_generation):
+    """A native round of any phase closes the initial notification occurrence."""
+    return connection.execute(
+        "SELECT 1 FROM review_continuations WHERE project_id=? AND task_id=? AND target_generation=? LIMIT 1",
+        (project_id, task_id, target_generation),
+    ).fetchone() is not None
+
+
+def read_target_continuations(connection, *, project_id, task_id, target_generation):
+    """Keep the relevant generation within one validated Task history."""
+    if not has_target_continuation(connection, project_id=project_id, task_id=task_id,
+                                   target_generation=target_generation):
+        return ()
+    return tuple(row for row in read_continuations(connection, project_id=project_id, task_id=task_id)
+                 if row.basis["target_generation"] == target_generation)
 
 
 def _validate_continuations(connection, rows, *, project_id, task_id):

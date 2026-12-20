@@ -50,8 +50,8 @@ def setup_usage(inspection, core_result, *, read_only: bool) -> dict:
     from task_governance_tool.storage import SCHEMA_VERSION
     repository_type = UsageRepository
     if SCHEMA_VERSION >= 34:
-        from task_governance_tool.usage_reconciliation_repository import UsageReconciliationRepository
-        repository_type = UsageReconciliationRepository
+        from task_governance_tool.usage_integer_repository import UsageIntegerReconciliationRepository
+        repository_type = UsageIntegerReconciliationRepository
     elif SCHEMA_VERSION >= 25:
         from task_governance_tool.usage_work_order_repository import UsageWorkOrderRepository
         repository_type = UsageWorkOrderRepository

@@ -25,13 +25,18 @@ from task_governance_tool.evidence_ledger import (
     canonical_json_bytes,
 )
 from task_governance_tool.git_snapshot import (
+    GIT_COMMAND_TIMEOUT_SECONDS,
     RAW_DIFF_HEADER,
     GitIndexObservation,
     GitSnapshotEntry,
     GitSnapshotError,
+    GitSnapshotMismatch,
+    GitSnapshotUnavailable,
     GitStreamIdentity,
     GitTreeObservation,
+    manifest_fingerprint,
     parse_commit_tree_and_parents,
+    require_matching_intent_views,
     run_git_bytes,
     run_git_stream,
     split_nul_records,
@@ -78,8 +83,8 @@ _WINDOWS_RESERVED_BASENAMES = frozenset(
     }
 )
 _BATCH_OBJECT_LIMIT = ARTIFACT_ENTRY_LIMIT * 2
-_BATCH_INPUT_BYTE_LIMIT = _BATCH_OBJECT_LIMIT * (64 + 1)
-_BATCH_OUTPUT_BYTE_LIMIT = _BATCH_OBJECT_LIMIT * (64 + len(" blob ") + 20 + 1)
+_BATCH_INPUT_RECORD_LIMIT = 64 + 1
+_BATCH_OUTPUT_RECORD_LIMIT = 64 + len(" blob ") + 20 + 1
 _BATCH_CHECK_ARGUMENT = "--batch-check=%(objectname) %(objecttype) %(objectsize)"
 _BATCH_CHECK_RECORD = re.compile(
     rb"(?P<object_id>(?:[0-9a-f]{40}|[0-9a-f]{64})) "
@@ -898,6 +903,8 @@ def _raw_diff_leaves(
             (not before_present or set(before_object_id) != {ord("0")})
             and (not after_present or set(after_object_id) != {ord("0")})
         )
+        valid_objects = (len(before_object_id) == len(after_object_id) == expected_length
+                         and valid_absence and valid_presence)
         expected_status = (
             b"A"
             if not before_present and after_present
@@ -905,11 +912,14 @@ def _raw_diff_leaves(
             if before_present and not after_present
             else None
         )
+        if (valid_objects and not commit and status == b"U" and not after_present
+                and (not before_present or before_mode.decode("ascii") in _MODES)):
+            error = GitSnapshotMismatch(code, message, field)
+            if stale:
+                raise _stale() from error
+            raise error
         if (
-            len(before_object_id) != expected_length
-            or len(after_object_id) != expected_length
-            or not valid_absence
-            or not valid_presence
+            not valid_objects
             or not (before_present or after_present)
             or (expected_status is not None and status != expected_status)
             or (expected_status is None and status not in {b"M", b"T"})
@@ -952,24 +962,35 @@ def _require_manifest_objects(
     """Fail closed when a blob named by a changed manifest entry is absent."""
 
     entries = build_artifact_entries(before, after)
-    object_ids = sorted(
-        {
-            object_id
-            for entry in entries
-            for mode, object_id in (
-                (entry.before_mode, entry.before_object_id),
-                (entry.after_mode, entry.after_object_id),
-            )
-            if mode is not None and object_id is not None and mode != "160000"
-        }
+    blob_ids = (
+        object_id
+        for entry in entries
+        for mode, object_id in (
+            (entry.before_mode, entry.before_object_id),
+            (entry.after_mode, entry.after_object_id),
+        )
+        if mode is not None and object_id is not None and mode != "160000"
     )
+    try:
+        read_git_blob_sizes(repo, blob_ids, object_limit=_BATCH_OBJECT_LIMIT)
+    except GitSnapshotUnavailable as exc:
+        # Preserve the manifest error contract and the cause for admission.
+        raise _stale() from exc
+
+
+def read_git_blob_sizes(
+    repo: Path, blob_ids: Iterable[str], *, object_limit: int, size_limit: int | None = None,
+) -> tuple[tuple[str, int], ...]:
+    """Query validated blob IDs once. An incomplete reply cannot prove target drift."""
+    object_ids = sorted(set(blob_ids))
     if not object_ids:
-        return
-    if len(object_ids) > _BATCH_OBJECT_LIMIT:
+        return ()
+    if len(object_ids) > object_limit:
         raise _too_large()
     request = b"".join(object_id.encode("ascii") + b"\n" for object_id in object_ids)
-    if len(request) > _BATCH_INPUT_BYTE_LIMIT:
+    if len(request) > object_limit * _BATCH_INPUT_RECORD_LIMIT:
         raise _too_large()
+    unavailable = GitSnapshotUnavailable(STALE_CODE, STALE_MESSAGE, "review_target_value")
     try:
         result = subprocess.run(
             [
@@ -982,27 +1003,33 @@ def _require_manifest_objects(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
-            timeout=15,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
             env=safe_git_environment(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise _stale() from exc
+        raise unavailable from exc
     if (
         result.returncode != 0
-        or len(result.stdout) > _BATCH_OUTPUT_BYTE_LIMIT
+        or len(result.stdout) > object_limit * _BATCH_OUTPUT_RECORD_LIMIT
         or not result.stdout.endswith(b"\n")
     ):
-        raise _stale()
+        raise unavailable
     records = result.stdout[:-1].split(b"\n")
     if len(records) != len(object_ids):
-        raise _stale()
+        raise unavailable
+    sizes = []
     for expected_object_id, record in zip(object_ids, records):
         match = _BATCH_CHECK_RECORD.fullmatch(record)
         if (
             match is None
             or match.group("object_id").decode("ascii") != expected_object_id
         ):
-            raise _stale()
+            raise unavailable
+        size = int(match.group("object_size"))
+        if size_limit is not None and size > size_limit:
+            raise _too_large()
+        sizes.append((expected_object_id, size))
+    return tuple(sizes)
 
 
 def _commit_tree(
@@ -1044,27 +1071,47 @@ class _StagedMaterial:
     index: GitIndexObservation
 
 
-def _initial_staged_material(repo: Path) -> tuple[_StagedMaterial, tuple[ArtifactLeaf, ...], tuple[ArtifactLeaf, ...]]:
+def _require_matching_identity(observed: object, expected: object) -> None:
+    if observed != expected:
+        raise _stale() from GitSnapshotMismatch(STALE_CODE, STALE_MESSAGE, "review_target_value")
+
+
+def _capture_staged_material(
+    repo: Path, *, expected: ArtifactObservation | None, stale: bool,
+) -> tuple[_StagedMaterial, tuple[ArtifactLeaf, ...], tuple[ArtifactLeaf, ...]]:
     try:
         head = resolve_git_commit(repo, "HEAD")
     except CompletionEvidenceError as exc:
+        if stale:
+            raise _stale() from exc
         raise GitSnapshotError(exc.code, exc.message, "review_target_base_revision") from exc
-    object_format = _object_format(repo, stale=False)
+    if expected is not None:
+        _require_matching_identity(head, expected.target_base_revision)
+    object_format = _object_format(repo, stale=stale)
+    if expected is not None:
+        _require_matching_identity(object_format, expected.object_format)
     expected_length = 40 if object_format == "sha1" else 64
     if len(head) != expected_length:
+        if stale:
+            raise _stale()
         raise GitSnapshotError(
             "invalid_review_evidence",
             "Git object format is unsupported",
             "review_target_value",
         )
-    head_commit, tree_id, _parents = _commit_tree(repo, head, stale=False)
+    index = _stream_index_material(repo, head, object_format, stale=stale)
+    if expected is not None:
+        _require_matching_identity(index.fingerprint, expected.target_value)
+    head_commit, tree_id, _parents = _commit_tree(repo, head, stale=stale)
     if len(tree_id) != expected_length:
+        if stale:
+            raise _stale()
         raise GitSnapshotError(
             "invalid_review_evidence",
             "Git object format is unsupported",
             "review_target_value",
         )
-    head_tree = _stream_tree_material(repo, tree_id, object_format, stale=False)
+    head_tree = _stream_tree_material(repo, tree_id, object_format, stale=stale)
     common = [
         "diff-index",
         "--relative",
@@ -1080,106 +1127,36 @@ def _initial_staged_material(repo: Path) -> tuple[_StagedMaterial, tuple[Artifac
     visible_payload, visible = _bounded_diff_payload(
         repo,
         [*common, "--ita-visible-in-index", head, "--"],
-        stale=False,
+        stale=stale,
     )
     invisible_payload, invisible = _bounded_diff_payload(
         repo,
         [*common, "--ita-invisible-in-index", head, "--"],
-        stale=False,
+        stale=stale,
     )
-    if visible_payload != invisible_payload:
-        raise GitSnapshotError(
-            "invalid_review_evidence",
-            "Git snapshot does not support intent-to-add index entries",
-            "review_target_value",
-        )
+    try:
+        require_matching_intent_views(visible_payload, invisible_payload)
+    except GitSnapshotError as exc:
+        if stale:
+            raise _stale() from exc
+        raise
     before, after = _raw_diff_leaves(
-        visible_payload,
-        object_format,
-        stale=False,
-        commit=False,
+        visible_payload, object_format, stale=stale, commit=False,
     )
-    index = _stream_index_material(repo, head, object_format, stale=False)
     return (
-        _StagedMaterial(
-            object_format,
-            head,
-            head_commit,
-            head_tree,
-            visible,
-            invisible,
-            index,
-        ),
+        _StagedMaterial(object_format, head, head_commit, head_tree, visible, invisible, index),
         before,
         after,
     )
 
 
-def _repeat_staged_material(repo: Path, initial: _StagedMaterial) -> _StagedMaterial:
-    try:
-        head = resolve_git_commit(repo, "HEAD")
-    except CompletionEvidenceError as exc:
-        raise _stale() from exc
-    object_format = _object_format(repo, stale=True)
-    expected_length = 40 if object_format == "sha1" else 64
-    if len(head) != expected_length:
-        raise _stale()
-    commit_identity, tree_id, _parents = _commit_tree(repo, head, stale=True)
-    if len(tree_id) != expected_length:
-        raise _stale()
-    tree = _stream_tree_material(repo, tree_id, object_format, stale=True)
-    common = [
-        "diff-index",
-        "--relative",
-        "--cached",
-        "--raw",
-        "-z",
-        "--no-abbrev",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=none",
-    ]
-    visible_payload, visible = _bounded_diff_payload(
-        repo,
-        [*common, "--ita-visible-in-index", head, "--"],
-        stale=True,
-    )
-    invisible_payload, invisible = _bounded_diff_payload(
-        repo,
-        [*common, "--ita-invisible-in-index", head, "--"],
-        stale=True,
-    )
-    if visible_payload != invisible_payload:
-        raise _stale()
-    _raw_diff_leaves(
-        visible_payload,
-        object_format,
-        stale=True,
-        commit=False,
-    )
-    index = _stream_index_material(repo, head, object_format, stale=True)
-    return _StagedMaterial(
-        object_format,
-        head,
-        commit_identity,
-        tree,
-        visible,
-        invisible,
-        index,
-    )
-
-
-def observe_staged_git_manifest(repo: Path) -> ArtifactObservation:
+def observe_staged_git_manifest(
+    repo: Path, *, expected: ArtifactObservation | None = None,
+) -> ArtifactObservation:
     """Observe exact HEAD-tree versus stable stage-0 index material."""
 
-    initial, before, after = _initial_staged_material(repo)
-    _require_manifest_objects(repo, before, after)
-    repeated = _repeat_staged_material(repo, initial)
-    if initial != repeated:
-        raise _stale()
-    _require_manifest_objects(repo, before, after)
-    return ArtifactObservation(
+    initial, before, after = _capture_staged_material(repo, expected=expected, stale=False)
+    observed = ArtifactObservation(
         state="complete_git",
         object_format=initial.object_format,
         comparison_base=initial.head,
@@ -1189,6 +1166,13 @@ def observe_staged_git_manifest(repo: Path) -> ArtifactObservation:
         before_leaves=before,
         after_leaves=after,
     )
+    if expected is not None:
+        _require_matching_identity(observed, expected)
+    _require_manifest_objects(repo, before, after)
+    repeated, _, _ = _capture_staged_material(repo, expected=observed, stale=True)
+    _require_matching_identity(repeated, initial)
+    _require_manifest_objects(repo, before, after)
+    return observed
 
 
 @dataclass(frozen=True)
@@ -1210,6 +1194,7 @@ def _capture_commit_material(
     revision: str,
     *,
     stale: bool,
+    expected: ArtifactObservation | None,
 ) -> _CommitMaterial:
     try:
         commit_id = resolve_git_commit(repo, revision)
@@ -1217,7 +1202,11 @@ def _capture_commit_material(
         if stale:
             raise _stale() from exc
         raise
+    if expected is not None:
+        _require_matching_identity(commit_id, expected.target_value)
     object_format = _object_format(repo, stale=stale)
+    if expected is not None:
+        _require_matching_identity(object_format, expected.object_format)
     expected_length = 40 if object_format == "sha1" else 64
     if len(commit_id) != expected_length:
         if stale:
@@ -1238,9 +1227,10 @@ def _capture_commit_material(
             "Git object format is unsupported",
             "review_target_value",
         )
-    target_tree = _stream_tree_material(repo, tree_id, object_format, stale=stale)
     if parents:
         comparison_base = parents[0]
+        if expected is not None:
+            _require_matching_identity(comparison_base, expected.comparison_base)
         comparison_commit, before_tree_id, _ = _commit_tree(
             repo,
             comparison_base,
@@ -1287,6 +1277,9 @@ def _capture_commit_material(
                 "review_target_value",
             )
         before_tree_id = comparison_base
+        if expected is not None:
+            _require_matching_identity(comparison_base, expected.comparison_base)
+    target_tree = _stream_tree_material(repo, tree_id, object_format, stale=stale)
     before_tree = _stream_tree_material(
         repo,
         before_tree_id,
@@ -1333,16 +1326,13 @@ def _capture_commit_material(
     )
 
 
-def observe_git_commit_manifest(repo: Path, revision: str) -> ArtifactObservation:
+def observe_git_commit_manifest(
+    repo: Path, revision: str, *, expected: ArtifactObservation | None = None,
+) -> ArtifactObservation:
     """Observe one canonical commit versus its first parent or the empty tree."""
 
-    initial = _capture_commit_material(repo, revision, stale=False)
-    _require_manifest_objects(repo, initial.before_leaves, initial.after_leaves)
-    repeated = _capture_commit_material(repo, revision, stale=True)
-    if initial != repeated:
-        raise _stale()
-    _require_manifest_objects(repo, initial.before_leaves, initial.after_leaves)
-    return ArtifactObservation(
+    initial = _capture_commit_material(repo, revision, stale=False, expected=expected)
+    observed = ArtifactObservation(
         state="complete_git",
         object_format=initial.object_format,
         comparison_base=initial.comparison_base,
@@ -1352,3 +1342,38 @@ def observe_git_commit_manifest(repo: Path, revision: str) -> ArtifactObservatio
         before_leaves=initial.before_leaves,
         after_leaves=initial.after_leaves,
     )
+    if expected is not None:
+        _require_matching_identity(observed, expected)
+    _require_manifest_objects(repo, initial.before_leaves, initial.after_leaves)
+    repeated = _capture_commit_material(repo, revision, stale=True, expected=observed)
+    _require_matching_identity(repeated, initial)
+    _require_manifest_objects(repo, initial.before_leaves, initial.after_leaves)
+    return observed
+
+
+def matches_staged_change_at_base(repo, staged, *, base, fingerprint):
+    """Prove an old offer carried this delta when its Manifest was never captured."""
+    _, tree, _ = _commit_tree(repo, base, stale=False)
+    old = {}
+    stream_tree_entries(repo, tree, object_id_length=len(base),
+                        consume_entry=lambda entry: old.__setitem__(entry.path, entry))
+
+    def changes(leaves):
+        result = {}
+        for item in leaves:
+            path = item.relative_posix_path.encode("utf-8")
+            result[path] = GitSnapshotEntry(item.mode.encode("ascii"), item.object_id.encode("ascii"), path)
+        return result
+
+    before, after = changes(staged.before_leaves), changes(staged.after_leaves)
+    for path in before.keys() | after.keys():
+        if before.get(path) == after.get(path):
+            continue
+        if before.get(path) != old.get(path):
+            return False
+        if path in after:
+            old[path] = after[path]
+        else:
+            del old[path]
+    rebuilt = [old[path] for path in sorted(old)]
+    return manifest_fingerprint(base, rebuilt) == fingerprint

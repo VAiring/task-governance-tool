@@ -27,6 +27,7 @@ state root       <governed-project>/.taskgov
 SQLite diagnostics <state-root>/diagnostics/sqlite
 Common diagnostics <state-root>/diagnostics/logger
 transition lock  <state-root>/taskgov-state.lock
+deployment      <state-root>/package-deployment/pending
 fixed root       <state-root>/current
 database         <fixed-root>/taskgov.sqlite
 numerical usage  <fixed-root>/taskgov-usage.sqlite
@@ -47,8 +48,10 @@ Runner lock       <fixed-root>/verification-runner/taskgov-verification-runner.l
 Runner attempts   <fixed-root>/verification-runner/attempts
 Runner quarantine <fixed-root>/verification-runner/quarantine
 Review waits      <fixed-root>/review-wait/<sha256-reservation-id>.sqlite
+Commit subject    <fixed-root>/review-wait/subject-<sha256-preparation-binding>.json
 Wait send state   <wait-store-filename>.direct.sqlite
 Wait dispatch lock <fixed-root>/review-wait/dispatch-<sha256-parent-UUID>.sqlite.lock
+Review effects    <fixed-root>/review-effects/
 ```
 
 The resolver returns canonical paths, the in-memory governed root/hash/display
@@ -62,6 +65,27 @@ Review-wait association, request and lock-only dispatch paths are derived by
 this same resolver; their operational protocol is owned by
 [Review/completion design](review-completion-design.md#host-owned-review-waiting).
 No dispatch database, alternate state root or core migration is introduced.
+
+The same resolver owns the review-effect directory. A SHA-256 over the
+canonical Project ID, a NUL delimiter and the Task ID gives each Task one
+`.lock` file and one `<generation>.dirty` suffix per affected generation,
+including generation zero for a legacy Finding or retired review basis.
+An otherwise admitted cleanup of an old wait with no provable generation uses
+the Task's `.history.dirty` suffix. A later reconciliation reader must treat a
+changed history marker as invalidating prior wait observations for that Task.
+The restore marker is `restore-<sha256-project-id>.dirty`. A writer replaces a
+marker atomically using a flushed sibling containing one random 32-character
+hexadecimal token. If a marker cannot be read, validated or replaced, the
+writer leaves its intended effect unmodified. A process interrupted after
+replacement leaves the generation requiring reconciliation. The official
+restore writes the project marker after the private database has been checked
+and immediately before canonical publication, within the existing transition
+and restore guards. POSIX uses the existing shared/exclusive directory guard.
+On Windows a review writer pins the existing core file for its short scope,
+including when its only update is an operational journal. The marker covers
+every Task without enumerating Task
+leases. Backup and migration retain their native database format. Inspection
+creates neither the review-effect directory nor any marker or lock.
 
 The backup-runtime path belongs to the same fixed resolver. Its bounded
 attempt record and locks follow the
@@ -136,6 +160,9 @@ part of core admission or core recovery inventory. Only the explicit outer
 `run_setup` entry adds independent usage initialization/validation after the
 core result, never private separation-candidate setup. Its nested `usage`
 result does not alter the core ordered stages, success or rollback boundary.
+Its factory selects numerical schema 11; only explicit Setup invokes the
+conversion and compact publication in
+[numerical persistence](database-design.md#numerical-collection-persistence).
 Before a preview's core initialization/relocation is admitted, numerical status
 is `pending_core_setup`, not a guessed binding or claim that a file is absent.
 
@@ -220,7 +247,7 @@ The nested `usage_hooks` result and text notice describe preparation and the
 user's remaining trust action independently of core success. Failure is
 non-gating and does not rerun or roll back core or numerical setup.
 
-The schema-10 reconciliation repository discovers participants through finite
+The schema-11 reconciliation repository discovers participants through finite
 pages of changed Tasks' committed owner acquisitions and actual Receipt-session
 bindings. `registered_participants` remains the full-replay oracle.
 `UsageRepository` exposes the
@@ -376,7 +403,12 @@ source ingestion and the final publication guard retain separate boundaries.
 short registry/candidate writes it durably accepts closed structural metadata,
 so interruption at that boundary does not lose an accepted SessionStart or hint.
 `usage_continuation_intake.py` validates and reconstructs only internal capture
-arguments. The ordinary participant/locator admission is repeated before reads;
+arguments. Parent `Stop` exits `collect_hook` after `state.request` and state
+lease release, reporting pending with zero sources. It keeps the same numerical
+admission and conditional crash recovery before intake. Only the service
+performs its subsequent capture from the retained metadata, under the existing
+request comparison and execution lease. Other lifecycle events still attempt
+capture and bounded collection inline. Ordinary participant/locator admission is repeated before reads;
 this is not synthetic host event delivery. Retained failures rotate fairly and
 do not stop other accepted sources. The original Hook deadline and neutral
 protocol remain unchanged.
@@ -406,7 +438,7 @@ cannot erase that earlier unlocated-input observation.
 After a guarded publication observes no retained intake or pending reviewer,
 the same request can resume that discovery page directly; a new Hook supersedes
 the request and rejects its old scheduling CAS.
-Normal Hook inventory retains its existing inline collection. No admission
+Inline inventory for events other than parent Stop retains its existing collection. No admission
 certificate is cached, numerical unit is split, or page/Hook budget is extended.
 
 `DatabaseTarget.resolved_usage_runtime` derives `current/usage/runtime` from
@@ -430,7 +462,7 @@ evicting accepted entries or claiming completion. Root changes discard these
 scheduling hints. A new request preserves valid unfinished traversal but always
 gets a fresh request identity. Its old CAS cannot acknowledge the new intake.
 
-`usage_continuation_repository.py` uses the existing schema-10 repository for
+`usage_continuation_repository.py` uses the existing schema-11 repository for
 finite inventory/source traversal. A checkpoint binds the numerical epoch,
 physical/schema/algorithm identity and nonregressing generation, inventory
 cycle and indexed source queue ceiling/cursor. It is never an admission cache.
@@ -537,11 +569,13 @@ original database bytes. Fresh preparation has no source basis and persists
 its UUID once. Missing preparation digests are permitted only in `private`
 and cannot authorize fencing. No arbitrary path or business row is recorded.
 
-The state-root inventory also admits the physical `diagnostics/` directory as
-a non-state sibling. It validates the directory boundary without traversing,
-copying, deleting or treating its contents as transition/recovery evidence.
-Other unknown root entries and non-directory/linklike `diagnostics` entries
-retain the existing refusal. The diagnostic sink owns its deeper path checks.
+The state-root inventory admits physical `diagnostics/` and
+`package-deployment/` directories as operational siblings. It validates their
+directory boundaries without traversing, copying, deleting or treating their
+contents as state transition or recovery evidence. Unknown root entries and
+non-directory or linklike entries retain the existing refusal. The diagnostic
+sink and the [deployment publisher](release-install.md#managed-package-publication)
+own the deeper path checks for their respective directories.
 
 `setup_state_separation.py` owns explicit offline planning and the retained
 lock sequence: new-root transition, old-root transition, then source Runner,
@@ -705,16 +739,17 @@ mechanically newest structural head. Without a reusable record it calls the
 storage-owned exact validator with that candidate's source schema. The validator returns normally
 or raises a sanitized internal privacy/capacity rejection; every other storage
 failure remains structural and set-fatal. The current implementation accepts
-at most 500 characters through schema v17 and 1,000 at schema v18-v37. The source
+at most 500 characters through schema v17 and 1,000 at schema v18-v40. The source
 schema is selected before migration or recovery publication; no recovery-only
 limit or migration laundering exists.
 
-For schemas 29 through 37, both resolver discovery and managed-backup selection
+For schemas 29 through 40, both resolver discovery and managed-backup selection
 dispatch to their version's validator: `schema_review_continuation`,
 `schema_review_answers`, `schema_criterion_link_collector`,
 `schema_session_slot_index`, `schema_own_review_indexes`, `schema_viewer_projection`,
-`schema_runner_lookup_indexes`, `schema_viewer_finding_index` and
-`schema_evidence_reference_index`, respectively,
+`schema_runner_lookup_indexes`, `schema_viewer_finding_index`,
+`schema_evidence_reference_index`, `schema_integrated_subject`,
+`schema_verification_procedures`, and `schema_collection_task_indexes`, respectively,
 with `validate_storage(recovery=True)`.
 Each validator finishes Bundle and continuation graph checks before returning a deferred
 Task-verification rejection; a local rejection cannot hide structural damage.
@@ -869,7 +904,7 @@ tgr1.<unpadded-base64url-canonical-json>.<sha256>
 Its exact payload binds version 1, project ID/scheme, current binding
 generation, distinct old/new 64-hex hashes, source layout, source schema, issue
 time, and expiry exactly 900 seconds later. A fixed-current source may be
-schema v1-v37; `legacy_projects_v1` is capped at the explicit v14 transition,
+schema v1-v40; `legacy_projects_v1` is capped at the explicit v14 transition,
 while ordinary legacy discovery remains v1-v13 plus that v14 shape. Canonical JSON uses
 sorted keys, compact separators, UTF-8, and `ensure_ascii=True`; the checksum
 is SHA-256 over ASCII `tgr1.<payload>` and is compared with
@@ -1104,8 +1139,18 @@ forward slashes and directory semantics.
 The process uses safe Git environment, null stdin/stdout/stderr, and a
 two-second timeout. Return 0 is accepted; every other result is
 `state_ignore_required`. No marker means a valid non-Git target and no
-process. The governed target is never re-rooted. Normal task/handoff/review
-commands perform no ignore process.
+process. The governed target is never re-rooted. Ordinary Task, Handoff and
+review commands skip this generated-state ignore check during admission.
+The managed package publisher reuses this observation in `project_scope.py`
+before acquiring the transition lock and under the lock before proceeding
+with publication. The
+[preflight contract](setup-state-specification.md#effective-git-ignore-preflight)
+defines the failure result at either point.
+
+The [Task work folder checks](#task-work-folder-preparation) run separately
+after core Setup succeeds (including preview) and after the single or batch
+registration writer commits and closes. Registration checks only the
+existing work area for the new IDs, including with `--records-only`.
 
 ### Doctor
 
@@ -1156,7 +1201,7 @@ standalone public validators still return no proof, and recovery retains its
 existing exception and no-batch behavior. An empty admitted batch is consumed
 as empty, not treated as a request to fetch again. Schema20 and earlier paths
 have no such returned admitted batch and retain their existing reads. Current
-schema33/34/35/36/37 sharing is unchanged. Only the target project association is checked
+schema33/34/35/36/37/38 sharing is unchanged. Only the target project association is checked
 by the consuming Setup reader; the historical version's validation is not rerun.
 Standalone Setup, Doctor and schema-validation entries still perform their
 full applicable validation. Older-schema and recovery paths retain their
@@ -1179,6 +1224,52 @@ target, or OS error is emitted. The co-located manifest is unsigned and is a
 local drift detector, not authentication. Doctor never downloads, repairs,
 updates, or compares upstream state.
 
+### Task Work Folder Preparation
+
+The outer Setup service retains the physical project identity from preflight.
+It imports and runs [folder preparation](setup-state-specification.md#task-work-folders)
+only after core success, outside database transactions and private migration stages.
+Setup owns the failure projection and text summary so a missing folder module
+cannot mask a package error. `SetupStorageState` passes the validated Task IDs through
+`SetupServiceResult` as internal data. Use the planning snapshot for preview,
+including an ID-only read over the selected backup connection when needed.
+Use the admitted destination inventory after restoration. A known empty
+inventory permits root creation. An unavailable inventory permits no writes.
+
+`project_scope.py` checks the work area once per batch. Under Git it reuses
+the [bounded invocation policy](#shared-scope-preflight) with
+`check-ignore --quiet --no-index -- task-work/` (require exit 0), followed by
+`ls-files --error-unmatch -- :(icase,literal)task-work` (require exit 1).
+Other outcomes leave the work area untouched. No check runs a Git process
+for a physical non-Git project.
+
+`project_scope.py` supplies the pure relative path mapping shared by
+folder preparation and CLI display. `task_work_folders.py` rechecks the
+project and processes the supplied IDs without listing user materials,
+paging or per-Task queries. [Registration](task-operation-design.md#registration-adapter-and-partial-add-recovery)
+uses the same checks and creation steps with root creation disabled.
+Until inspection of the work root starts, failure to confirm or pin the
+project leaves the registration root and all rows `not_checked` with
+`folder_unavailable`. Once inspection starts, retain the observed root
+failure or conflict and any completed rows.
+During creation, hold the physical parent chain against rename on Windows.
+These handles leave write sharing enabled. A process that deliberately
+converts an empty parent to a reparse point between the final check and
+path-based creation could redirect the write before detection. This is a
+[limit of the trusted-local guarantee](specification.md#trusted-local-filesystem-threat-model).
+Reject observed reparse points and stop the batch on shared-parent drift.
+
+On POSIX, open the admitted project without following links and verify its
+identity. Open the work root by its single name relative to this project
+descriptor, with the same no-follow and identity checks. At both levels,
+use the held parent descriptor for creation and compare each named entry
+with its physical path observation, including existing directories and
+concurrent creations. Close these handles at batch exit.
+Preview uses only physical observations. Check every resulting directory,
+including one created concurrently. Confirm both project and work root
+identities and the absence of a nested `.git` marker before each child and
+at batch end.
+
 ### Setup Plan And Stages
 
 `run_setup` owns one [common diagnostic scope](logger-design.md#connection-inventory),
@@ -1186,8 +1277,8 @@ reusing an enclosing CLI scope. Matching resolution permits output; fresh or
 relocated destinations require the existing successful publication outcome.
 No diagnostic DB reread is added. Read-only suppression also covers nested calls.
 
-After core and numerical setup, `setup_features.py` applies only the seven
-explicit optional choices and projects saved intent separately from current
+After core and numerical setup, `setup_features.py` applies optional choices
+and the automatic-finalization default separately from current
 configuration. `setup_feature_config.py` owns the closed local choice file and
 bounded physical compare-before-replace publication for choices/profiles;
 invalid originals are preserved. No SQLite transaction spans these writes.
@@ -1219,6 +1310,11 @@ capability remain separate. `state_resolver.py` derives each collection
 store from the retained parent/Task/generation/preparation and optional round,
 under the existing operational subtree. It is not core backup material.
 Neither Setup nor operational restart sends a correction or resumes a wait.
+
+The same bounded physical hook publisher prepares `review_verification_entry`
+under `PostToolUse` with the Bash matcher. It only observes the existing
+server/tool policy, preserves explicit allowlist and denylist bytes, and
+leaves host trust unknown. The default is ON, apart from a saved explicit OFF.
 
 Feature config application and saved-choice publication are separate. A later
 failure rereads observable state and returns an unavailable feature, not a
@@ -1267,8 +1363,18 @@ candidate plan exists, drift, copy, normalization, or no-clobber publication
 failure maps to `setup_restore_failed`. Recovery holds the artifact lock,
 revalidates the candidate, copies it through SQLite backup to a
 sibling temporary DB, reconciles only supported backup metadata, validates
-schema/identity/quick/FK/regular-file state, and publishes no-clobber. A
-lexical rollback journal beside a missing canonical DB is rejected before
+schema/identity/quick/FK/regular-file state, and publishes no-clobber.
+On POSIX, immediately before its final recovery checks, Setup takes an
+exclusive nonblocking `flock` on the existing physical parent directory of
+the canonical database and holds it through publication. Integrated review
+preparation takes the shared lock on that directory for its evidence checks
+and the corresponding writes. Contention stops the restore with
+`setup_restore_failed` or the preparation write with `database_busy`.
+This directory lock coordinates the two product operations even if the
+database path was removed externally. Routine backup uses its existing
+artifact lock.
+
+A lexical rollback journal beside a missing canonical DB is rejected before
 selection and publication and never opened/deleted. A concurrently appearing
 canonical DB is never overwritten.
 
@@ -1731,3 +1837,33 @@ backup_request_deferred | backup_request_failed
 ```
 
 Messages state that the primary result is unchanged and include no path, exception, hash, raw output, retry, stop, or model choice. Doctor observes the latest outcome without starting work.
+
+## Conditional Runner Configuration
+
+For [R2](automatic-completion-redesign-plan.md#runner-storage), keep a single
+versioned project grant in Setup-owned local configuration with a revision
+that changes on withdrawal and later grant. Preserve the physical, ignored
+and untracked configuration boundary. Replace the four independent policy
+readers in the candidate with one effective-choice reader. The Task DB
+contains no second writable project switch. Do not publish an empty Plan.
+
+Reuse `config/verification-runner.json`. The closed version 3 document has
+only integer `version` equal to 3, boolean `enabled` and `revision` with 32
+lowercase hexadecimal digits. Generate a fresh UUID4 in that form on each
+explicit change, including the first choice. Omission and identical replay
+retain the bytes. Never copy this grant to `setup-features.json`.
+`setup_runner_choice.read_runner_choice` uses the existing bounded physical
+reader and distinguishes confirmed absence from an unavailable source.
+Version 1 and 2 Plans remain unavailable to the candidate until
+[migration](automatic-completion-redesign-plan.md#runner-transition).
+Setup preserves their bytes. Share the existing source comparison and
+atomic replacement with the Plan publisher, keeping each format's validation
+separate. Select the candidate only by internal injection until activation.
+
+The [choice](setup-state-specification.md#conditional-runner-choice)
+and hook readiness have separate outcomes. Preserve the existing explicit
+preparation scope and partial-write reporting. A failed hook or connection
+check disables the affected operation and never overrides an explicit
+denial. Existing processes check fresh permission before further issuance.
+Use the project transition lock for configuration changes and the final
+launch check. Setup does not run the Task or contact reviewers.

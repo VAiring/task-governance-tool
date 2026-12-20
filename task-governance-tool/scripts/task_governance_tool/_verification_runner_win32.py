@@ -13,9 +13,12 @@ import platform
 import threading
 import time
 from ctypes import wintypes
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NoReturn
+
+from task_governance_tool.verification_runner import RUNNER_CPU_SECONDS
 
 
 _SAFE_CODES = frozenset(
@@ -50,17 +53,21 @@ def _fail(code: str, *, after_create: bool = False) -> NoReturn:
 
 @dataclass(frozen=True)
 class JobLimits:
-    timeout_seconds: int
+    timeout_seconds: int | None
     cpu_seconds: int
     memory_mib: int
     process_limit: int
 
     def __post_init__(self) -> None:
         if (
-            type(self.timeout_seconds) is not int
-            or not 1 <= self.timeout_seconds <= 900
-            or type(self.cpu_seconds) is not int
-            or not 1 <= self.cpu_seconds <= 900
+            type(self.cpu_seconds) is not int
+            or not (
+                (self.timeout_seconds is None and self.cpu_seconds == RUNNER_CPU_SECONDS)
+                or (
+                    type(self.timeout_seconds) is int and 1 <= self.timeout_seconds <= 900
+                    and 1 <= self.cpu_seconds <= 900
+                )
+            )
             or type(self.memory_mib) is not int
             or not 64 <= self.memory_mib <= 2048
             or type(self.process_limit) is not int
@@ -97,6 +104,7 @@ ERROR_INSUFFICIENT_BUFFER = 122
 FILE_SHARE_READ = 0x1
 FILE_SHARE_WRITE = 0x2
 OPEN_EXISTING = 3
+_LOCAL_DRIVE_TYPES = frozenset({2, 3, 5, 6})  # Removable, fixed, CD-ROM, RAM disk.
 
 STARTF_USESTDHANDLES = 0x00000100
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -277,6 +285,7 @@ class _Apis:
         self._prototype(
             kernel32.GetWindowsDirectoryW, [wintypes.LPWSTR, DWORD], DWORD
         )
+        self._prototype(kernel32.GetDriveTypeW, [wintypes.LPCWSTR], wintypes.UINT)
         self._prototype(
             kernel32.CreateFileW,
             [
@@ -556,6 +565,11 @@ def verified_windows_directory() -> Path:
     """Return the OS-reported absolute Windows directory."""
 
     return _windows_directory()
+
+
+def is_local_drive(root: str) -> bool:
+    """Classify an absolute drive root before inspecting any files below it."""
+    return _apis().kernel32.GetDriveTypeW(root) in _LOCAL_DRIVE_TYPES
 
 
 class NativeJob:
@@ -1057,6 +1071,7 @@ def create_suspended_child(
     cwd: str | os.PathLike[str],
     job: NativeJob,
     stdio: StdioPipes,
+    launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> SuspendedChild:
     """Create an ordinary child already assigned to the Job, still suspended."""
 
@@ -1113,24 +1128,25 @@ def create_suspended_child(
             startup.lpAttributeList = attributes.pointer
             command_buffer = ctypes.create_unicode_buffer(command_line)
             environment_buffer = ctypes.create_unicode_buffer(environment_block)
-            create_entered = True
-            created = bool(
-                _apis().kernel32.CreateProcessW(
-                    str(application_path),
-                    command_buffer,
-                    None,
-                    None,
-                    True,
-                    EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_SUSPENDED
-                    | CREATE_NO_WINDOW
-                    | CREATE_UNICODE_ENVIRONMENT,
-                    ctypes.cast(environment_buffer, LPVOID),
-                    str(cwd_path),
-                    ctypes.byref(startup.StartupInfo),
-                    ctypes.byref(process_info),
-                )
+            create_process = _apis().kernel32.CreateProcessW
+            create_args = (
+                str(application_path),
+                command_buffer,
+                None,
+                None,
+                True,
+                EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
+                ctypes.cast(environment_buffer, LPVOID),
+                str(cwd_path),
+                ctypes.byref(startup.StartupInfo),
+                ctypes.byref(process_info),
             )
+            with launch_guard() if launch_guard is not None else nullcontext():
+                create_entered = True
+                created = bool(create_process(*create_args))
             if not created:
                 _fail("process_create_failed")
             process_handle = OwnedHandle(process_info.hProcess)

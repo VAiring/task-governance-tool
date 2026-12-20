@@ -35,6 +35,7 @@ try:
     from task_governance_tool.git_snapshot import (
         GitSnapshotEntry,
         GitSnapshotError,
+        GitSnapshotUnavailable,
         manifest_fingerprint,
         run_git_bytes,
         stream_index_fingerprint,
@@ -681,26 +682,31 @@ class GitObservationTests(unittest.TestCase):
                     (leaf("safe.txt", OID_A),),
                 )
             self.assertEqual(raised.exception.code, "artifact_manifest_stale")
+            self.assertIsInstance(raised.exception.__cause__, GitSnapshotUnavailable)
             self.assertEqual(
                 str(raised.exception),
                 "Git material changed while capturing the artifact manifest",
             )
 
-        with patch.object(
-            artifact_manifest.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(["git"], 15),
-        ), self.assertRaises(ArtifactManifestError) as raised:
-            artifact_manifest._require_manifest_objects(
-                Path("unused"),
-                (),
-                (leaf("safe.txt", OID_A),),
+        for failure in (
+            subprocess.TimeoutExpired(["git"], 15),
+            OSError("private Git detail"),
+            subprocess.CompletedProcess([], 1, stdout=f"{OID_A} blob 1\n".encode("ascii")),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                artifact_manifest.subprocess, "run", side_effect=[failure],
+            ), self.assertRaises(ArtifactManifestError) as raised:
+                artifact_manifest._require_manifest_objects(
+                    Path("unused"),
+                    (),
+                    (leaf("safe.txt", OID_A),),
+                )
+            self.assertIsInstance(raised.exception.__cause__, GitSnapshotUnavailable)
+            self.assertEqual(raised.exception.code, "artifact_manifest_stale")
+            self.assertEqual(
+                str(raised.exception),
+                "Git material changed while capturing the artifact manifest",
             )
-        self.assertEqual(raised.exception.code, "artifact_manifest_stale")
-        self.assertEqual(
-            str(raised.exception),
-            "Git material changed while capturing the artifact manifest",
-        )
 
     def test_staged_observation_is_head_tree_vs_index_and_read_only(self):
         with tempfile.TemporaryDirectory() as temp:

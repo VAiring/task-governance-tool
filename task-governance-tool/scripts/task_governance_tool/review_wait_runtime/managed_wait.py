@@ -4,6 +4,7 @@ Only explicit wait/stop mutate. An unresolved intent, restart or inspection
 never restarts a worker or creates a competing reservation.
 """
 
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -12,7 +13,7 @@ import json
 from .request_repository import RequestRecord, RequestRepository, creation_origin
 from .review_wait_direct_repository import DirectRepository, marker_exists
 from .review_wait_host import executor_turn_id, reviewer_references
-from .review_wait_repository import ReviewWaitRepository
+from .review_wait_repository import RepositoryError, ReviewWaitRepository
 from .review_wait_direct import _terminal
 from .review_wait_service import ten_minute_appointment
 from task_governance_tool.state_paths import path_lexically_exists
@@ -27,6 +28,111 @@ def basis_digest(binding):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+class _ManagedRequestWriter(RequestRepository):
+    """Phase changes under the Task fence, inside the existing request permit."""
+
+    def __init__(self, path, target, paths, parent_id, task_id, *, binding=None, continued=None, owner=None):
+        super().__init__(path)
+        self.target, self.paths, self.parent_id, self.task_id = target, paths, parent_id, task_id
+        self.binding, self.continued, self.owner = binding, continued, owner
+
+    @contextmanager
+    def _effect(self, lease, *, known_result=False):
+        from task_governance_tool.review_effect_scope import (
+            TaskEffectBusy, admit_known_result, task_effect,
+        )
+        if self.target is None:
+            yield None
+            return
+        lease._check()
+        def acquire():
+            return task_effect(self.target, self.task_id)
+
+        scope = (admit_known_result(acquire, contended=lambda exc: isinstance(exc, TaskEffectBusy),
+                                    timeout=self._connection_timeout, stopping=lambda: self.owner.closed)
+                 if known_result else acquire())
+        try:
+            with scope as effect:
+                yield effect
+        except TaskEffectBusy as error:
+            # Preserve the existing request contention diagnostic and do not
+            # re-enter any unconfirmed host effect.
+            raise RepositoryError("writer_busy") from error
+
+    def _current_binding(self):
+        from task_governance_tool.review_wait_basis_repository import WaitBasisError, read_wait_basis
+        from task_governance_tool.storage import connect_initialized_readonly
+        from .review_wait_controller import WaitBinding
+
+        with closing(connect_initialized_readonly(self.target, operation_local=True,
+                                                  review_task_id=self.task_id)) as connection:
+            try:
+                raw = read_wait_basis(connection, project_id=self.target.project.project_id, task_id=self.task_id)
+            except WaitBasisError as error:
+                if error.code in {"wait_basis_inactive", "wait_basis_target_required"}:
+                    return None
+                raise
+        if raw["parent_thread_id"] != self.parent_id or raw["task_status"] not in {"in_progress", "review_pending"}:
+            return None
+        return WaitBinding(wait_id="request", **{key: raw[key] for key in WaitBinding.__dataclass_fields__ if key != "wait_id"})
+
+    def _retained_binding(self, record):
+        if self.binding is not None and basis_digest(self.binding) == record.basis_digest:
+            return self.binding
+        if record.automation_id is not None:
+            path = self.paths.review_wait_store(record.automation_id)
+            if path_lexically_exists(path):
+                from .continuation_cleanup_repository import _read_bound_controller
+                return _read_bound_controller(path, self.parent_id, self.task_id, record).binding
+        current = self._current_binding()
+        return current if current is not None and basis_digest(current) == record.basis_digest else None
+
+    def append(self, lease, record):
+        from task_governance_tool.review_effect_scope import native_intent_reservation
+        with self._effect(lease) as effect:
+            if effect is None:
+                return super().append(lease, record)
+            with native_intent_reservation(self.target, self.task_id):
+                current = self._current_binding()
+                if current is None or basis_digest(current) != record.basis_digest or current != self.binding:
+                    raise DiagnosticError("review_wait_binding_changed")
+                self.owner._wait_round_current(current, self.continued, paths=self.paths)
+                effect.mark(current.target_generation)
+                return super().append(lease, record)
+
+    def advance(self, lease, phase, *, known_result=False, **details):
+        with self._effect(lease, known_result=known_result) as effect:
+            if effect is not None:
+                _, record = self.read()
+                if record is None:
+                    raise RepositoryError("state_transition_invalid")
+                source = self._retained_binding(record)
+                if source is None:
+                    # The old request can precede controller creation and only
+                    # stores a digest. Keep its existing bounded cleanup path.
+                    effect.mark_history()
+                else:
+                    effect.mark(source.target_generation)
+            return super().advance(lease, phase, **details)
+
+    def publish_without_wait(self, lease, record):
+        from task_governance_tool.review_effect_scope import native_intent_reservation
+        with self._effect(lease) as effect:
+            if effect is None:
+                return super().publish_without_wait(lease, record)
+            with native_intent_reservation(self.target, self.task_id):
+                if record.wait_basis_digest == basis_digest(self.binding):
+                    current = self._current_binding()
+                    if current != self.binding:
+                        raise DiagnosticError("review_wait_binding_changed")
+                    generation = current.target_generation
+                else:
+                    retained = self.owner._continuation(self.binding, record, historical=True)
+                    generation = retained.basis["target_generation"]
+                effect.mark(generation)
+                return super().publish_without_wait(lease, record)
+
+
 @dataclass(frozen=True)
 class _PreparedReviewerIdentity:
     """Stored occurrence identity, not an observation of current turn status."""
@@ -36,8 +142,14 @@ class _PreparedReviewerIdentity:
 
 
 class ManagedWait:
-    def __init__(self, owner):
+    def __init__(self, owner, *, effect_target=None):
         self.owner = owner
+        self.effect_target = effect_target
+
+    def _request_writer(self, path, paths, task_id, metadata, *, binding=None, continued=None):
+        target = None if self.effect_target is None else self.effect_target(paths)
+        return _ManagedRequestWriter(path, target, paths, metadata["threadId"], task_id,
+                                     binding=binding, continued=continued, owner=self.owner)
 
     @staticmethod
     def _failure(code="review_wait_unresolved"):
@@ -411,7 +523,7 @@ class ManagedWait:
                 repository.advance(lease, "closing")
                 closing = True
             try:
-                repository.advance(lease, "closed")
+                repository.advance(lease, "closed", known_result=deleted_here)
             except Exception as error:
                 diagnostics.event(Stage.TIMER_SAVE, Outcome.FAILED,
                     reason="delete_save_failed" if deleted_here else "request_save_failed", error=error)
@@ -459,6 +571,7 @@ class ManagedWait:
                 if read_diagnostic is not None:
                     result["read_diagnostic"] = read_diagnostic
                 return result
+            repository = self._request_writer(path, paths, task_id, metadata)
             with diagnostic.retained_context(repository.serial()) as lease:
                 attempt, record = repository.read()
                 diagnostics.bind_request(sequence=attempt)
@@ -477,7 +590,7 @@ class ManagedWait:
         diagnostic.local_state = "may_have_changed"
         diagnostic.invalidate_record()
         self.owner._ensure_root(paths)
-        repository = RequestRepository(path)
+        repository = self._request_writer(path, paths, task_id, metadata, binding=binding, continued=continued)
         with diagnostic.retained_context(repository.serial(create=True)) as lease:
             diagnostic.stage = "request_read"
             diagnostic.invalidate_record()
@@ -581,12 +694,12 @@ class ManagedWait:
                 diagnostics.request(diagnostic, error=exc)
                 repository.advance(lease, "unknown")
                 return self._failure("heartbeat_create_unknown")
-            record = repository.advance(lease, "created", automation_id=automation)
+            record = repository.advance(lease, "created", known_result=True, automation_id=automation)
             try:
                 diagnostic.stage = "verify_created"
                 created = host.verify_created(appointment.rule)
                 if created is not None and created.store_digest is not None:
-                    record = repository.advance(lease, "created", verified_origin=creation_origin(
+                    record = repository.advance(lease, "created", known_result=True, verified_origin=creation_origin(
                         created.store_digest, created.created_at, created.identity_digest))
                 def prepare_reviewer_reader(current_binding, current_host, reviewer):
                     if basis_digest(current_binding) != digest:

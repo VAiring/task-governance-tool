@@ -198,6 +198,7 @@ class ManagedPollingTests(unittest.TestCase):
 
         observer = ObservationOnly()
         observer.journal = journal
+        observer._write_journal = journal.serial
         observer.observe_reviewers = Mock(wraps=observer.observe_reviewers)
         return observer
 

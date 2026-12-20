@@ -2,23 +2,29 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from task_governance_tool.state_paths import (
     StatePathError, inspect_physical_directory, inspect_physical_file,
 )
-from task_governance_tool.verification_runner import RUNNER_POSIX_POLICY_DIGEST
+from task_governance_tool.verification_runner import (
+    RUNNER_CANDIDATE_POSIX_POLICY_DIGEST, RUNNER_POSIX_POLICY_DIGESTS,
+)
 from task_governance_tool.verification_runner_process import (
     FIXED_BOOTSTRAP, MAX_RESULT_INTEGER, RunnerProcessError,
-    RunnerProcessRequestV1, RunnerProcessResultV1, RunnerProcessStepV1,
-    RunnerProcessStepResultV1, _result, _valid_absolute_path,
+    RunnerProcessRequestV1, RunnerProcessResultV1, RunnerProcessStepV1, RunnerProcessStepV2,
+    RunnerProcessStepResultV1, _ExecutionBudget, _ProcessSequence, _current_deployment_launch_guard,
+    _cpu_limit, _denied_step, _prelaunch_rejection, _result, _run_legacy, _valid_absolute_path,
 )
 
 
@@ -62,7 +68,7 @@ _POSIX_BOOTSTRAP = (
 
 
 def _prepare_step(
-    request: RunnerProcessRequestV1, step: RunnerProcessStepV1,
+    request: RunnerProcessRequestV1, step: RunnerProcessStepV1 | RunnerProcessStepV2,
 ) -> tuple[tuple[str, ...], Path]:
     root = request.materialized_root
     cwd = root if step.cwd == "." else root.joinpath(*step.cwd.split("/"))
@@ -78,9 +84,25 @@ def _prepare_step(
         raise RunnerProcessError("process_boundary_unproved") from exc
     return (
         str(request.executable), "-I", "-S", "-B", "-X", "utf8", "-c",
-        _POSIX_BOOTSTRAP, str(step.cpu_seconds), str(root), str(cwd),
+        _POSIX_BOOTSTRAP, str(_cpu_limit(step)), str(root), str(cwd),
         step.mode, resolved, step.entrypoint, *step.argv,
     ), cwd
+
+
+def _check_exec_capacity(argv: tuple[str, ...], environment: tuple[tuple[str, str], ...]) -> None:
+    """Account for literal bytes, NULs and native pointer vectors before exec."""
+    try:
+        limit = os.sysconf("SC_ARG_MAX")
+        size = (len(argv) + len(environment)) * struct.calcsize("P")
+        size += sum(len(os.fsencode(arg)) + 1 for arg in argv)
+        size += sum(len(os.fsencode(key + "=" + value)) + 1 for key, value in environment)
+        if sys.platform == "linux":
+            # The kernel copies the executable name separately from argv[0].
+            size += len(os.fsencode(argv[0])) + 1
+    except (OSError, ValueError) as exc:
+        raise RunnerProcessError() from exc
+    if size > limit:
+        raise RunnerProcessError()
 
 
 def _admit_request(request: RunnerProcessRequestV1) -> None:
@@ -88,7 +110,7 @@ def _admit_request(request: RunnerProcessRequestV1) -> None:
         raise RunnerProcessError("runtime_unavailable")
     if (
         type(request) is not RunnerProcessRequestV1
-        or request.runner_policy_digest != RUNNER_POSIX_POLICY_DIGEST
+        or request.runner_policy_digest not in RUNNER_POSIX_POLICY_DIGESTS
         or any(not isinstance(path, Path) for path in (
             request.executable, request.materialized_root, request.scratch_root,
         ))
@@ -103,7 +125,9 @@ def _admit_request(request: RunnerProcessRequestV1) -> None:
         if request.clean_environment != prepare_clean_environment(request.scratch_root):
             raise RunnerProcessError()
         for step in request.steps:
-            _prepare_step(request, step)
+            argv, _cwd = _prepare_step(request, step)
+            if type(step) is RunnerProcessStepV2:
+                _check_exec_capacity(argv, request.clean_environment)
     except StatePathError as exc:
         raise RunnerProcessError("process_boundary_unproved") from exc
 
@@ -243,7 +267,8 @@ def _exit_outcome(returncode: int) -> tuple[str, str | None]:
 
 
 def _execute_step(
-    request: RunnerProcessRequestV1, step: RunnerProcessStepV1,
+    request: RunnerProcessRequestV1, step: RunnerProcessStepV1 | RunnerProcessStepV2,
+    budget: _ExecutionBudget | None = None,
 ) -> _StepExecution:
     state = None
     drain = None
@@ -253,24 +278,37 @@ def _execute_step(
     handles_closed = True
     raw_output_discarded = True
     outcome, reason = "blocked_prelaunch", "process_setup_failed"
-    deadline = time.monotonic() + step.timeout_seconds
+    deadline = time.monotonic() + step.timeout_seconds if budget is None else None
     try:
         argv, cwd = _prepare_step(request, step)
-        create_started = True
-        try:
-            child = subprocess.Popen(
-                argv, executable=str(request.executable), cwd=cwd,
-                env=dict(request.clean_environment), shell=False,
-                start_new_session=True, close_fds=True,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, bufsize=0,
-            )
-        except (OSError, ValueError):
-            create_started = False  # Popen proved creation/setup did not succeed.
-            raise RunnerProcessError("process_create_failed") from None
-        state = _ChildState(child)
-        launched = True
-        process_zero = False
+        executable = str(request.executable)
+        environment = dict(request.clean_environment)
+        guard = _current_deployment_launch_guard()
+        if budget is not None and guard is None:
+            raise RunnerProcessError("process_boundary_unproved")
+        check_started = time.monotonic() if guard is not None and budget is None else None
+        with guard() if guard is not None else nullcontext():
+            if budget is not None:
+                budget.begin()
+            elif check_started is not None:
+                deadline += time.monotonic() - check_started
+            create_started = True
+            try:
+                child = subprocess.Popen(
+                    argv, executable=executable, cwd=cwd,
+                    env=environment, shell=False,
+                    start_new_session=True, close_fds=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, bufsize=0,
+                )
+            except (OSError, ValueError) as exc:
+                create_started = False  # Popen proved creation/setup did not succeed.
+                if budget is not None and isinstance(exc, OSError) and exc.errno == errno.E2BIG:
+                    raise RunnerProcessError() from None
+                raise RunnerProcessError("process_create_failed") from None
+            state = _ChildState(child)
+            launched = True
+            process_zero = False
         drain = _DiscardingPipes(child, step.output_byte_limit)
         while True:
             drain.poll()
@@ -283,16 +321,22 @@ def _execute_step(
             if request.cancel_signal.requested():
                 outcome, reason = "cancelled", "cancelled"
                 break
-            if time.monotonic() >= deadline:
+            expired = budget.expired() if budget is not None else time.monotonic() >= deadline
+            if expired:
                 outcome, reason = "timeout", "timeout"
                 break
             _poll_root(state)
             if child.returncode is not None:
+                if budget is not None and budget.expired():
+                    outcome, reason = "timeout", "timeout"
+                    break
                 outcome, reason = _exit_outcome(child.returncode)
                 if outcome != "pass":
                     break
                 if _group_absent(child.pid):
                     process_zero = True
+                    if budget is not None and budget.finish():
+                        outcome, reason = "timeout", "timeout"
                     break
             time.sleep(0.01)
     except RunnerProcessError as exc:
@@ -330,7 +374,8 @@ def _execute_step(
                     elif drain.overflow and outcome == "pass":
                         outcome, reason = "output_rejected", "output_limit"
                 except BaseException:
-                    outcome, reason = "controller_interrupted", "controller_interrupted"
+                    if budget is None or outcome == "pass":
+                        outcome, reason = "controller_interrupted", "controller_interrupted"
             for stream in (state.child.stdout, state.child.stderr):
                 try:
                     stream.close()
@@ -340,7 +385,9 @@ def _execute_step(
                     handles_closed = False
             # No drain worker or byte collection survives closure of these pipes.
             raw_output_discarded = handles_closed
-    if not (process_zero and handles_closed and raw_output_discarded):
+    if not (process_zero and handles_closed and raw_output_discarded) and (
+        budget is None or outcome == "pass" or not launched
+    ):
         outcome, reason = "cleanup_failed", "process_cleanup_failed"
     cpu = state.cpu_time_ms if state is not None else None
     if outcome == "pass" and cpu is None:
@@ -355,7 +402,18 @@ def _execute_step(
 
 def run_process_request(request: RunnerProcessRequestV1) -> RunnerProcessResultV1:
     """Execute a private POSIX request without parent-state or cleanup decisions."""
-    _admit_request(request)
+    return _run_legacy(request, iter_process_request(request))
+
+
+def iter_process_request(request: RunnerProcessRequestV1) -> _ProcessSequence:
+    candidate = request.runner_policy_digest == RUNNER_CANDIDATE_POSIX_POLICY_DIGEST
+    try:
+        _admit_request(request)
+    except RunnerProcessError as exc:
+        if not candidate:
+            raise
+        return _prelaunch_rejection(request, exc.code)
+    budget = _ExecutionBudget() if candidate else None
     started = time.monotonic()
     completed: list[RunnerProcessStepResultV1] = []
 
@@ -377,13 +435,17 @@ def run_process_request(request: RunnerProcessRequestV1) -> RunnerProcessResultV
         )
 
     for step in request.steps:
+        proceed = yield step.ordinal
         try:
             cancelled = request.cancel_signal.requested()
         except BaseException:
             return result("controller_interrupted", "controller_interrupted")
         if cancelled:
             return result("cancelled" if completed else "blocked_prelaunch", "cancelled")
-        execution = _execute_step(request, step)
+        if proceed is False:
+            execution = _StepExecution(_denied_step(request, step.ordinal), True, True, True)
+        else:
+            execution = _execute_step(request, step, budget) if candidate else _execute_step(request, step)
         current = execution.result
         proofs = (
             execution.process_zero, execution.handles_closed,
@@ -404,4 +466,4 @@ def run_process_request(request: RunnerProcessRequestV1) -> RunnerProcessResultV
     return result("pass", None)
 
 
-__all__ = ["prepare_clean_environment", "run_process_request"]
+__all__ = ["prepare_clean_environment", "run_process_request", "iter_process_request"]

@@ -38,19 +38,41 @@ class SetupFeaturesTests(unittest.TestCase):
         path.write_text(json.dumps(value), encoding="utf-8")
         return path
 
-    def test_initial_offer_no_silent_enable_and_no_write_preview(self):
+    def test_initial_automatic_default_prepares_only_its_definition(self):
         before = file_snapshot(self.root)
         preview = self.run_setup(True)
         self.assertEqual(file_snapshot(self.root), before)
-        self.assertEqual(preview.data["optional_features"]["offer"], list(config.FEATURES))
+        independent_choices = [name for name in config.FEATURES if name != "automatic_finalization"]
+        self.assertEqual(preview.data["optional_features"]["offer"], independent_choices)
         result = self.run_setup()
-        self.assertEqual(result.data["optional_features"]["offer"], list(config.FEATURES))
+        self.assertEqual(result.data["optional_features"]["offer"], independent_choices)
         self.assertEqual(result.data["usage_hooks"]["status"], "not_requested")
-        self.assertFalse((self.root / ".codex/hooks.json").exists())
+        document = json.loads((self.root / ".codex/hooks.json").read_bytes())
+        self.assertEqual(set(document["hooks"]), {"PostToolUse"})
+        self.assertFalse((self.root / ".codex/config.toml").exists())
         self.assertFalse((self.skill / "config").exists())
-        for row in self.rows(result).values():
-            self.assertEqual(row["selection"], "undecided")
+        for name, row in self.rows(result).items():
+            self.assertEqual(row["selection"], "on" if name == "automatic_finalization" else "undecided")
             self.assertEqual(row["effective"], "off")
+        entry = result.data["optional_features"]["verification_entry_setup"]
+        self.assertEqual((entry["connection"], entry["trust"]), ("missing", "unknown"))
+
+    def test_automatic_upgrade_keeps_existing_mcp_allowlist_and_saved_off(self):
+        host_config = self.root / ".codex/config.toml"
+        host_config.parent.mkdir(exist_ok=True)
+        settings = b'[mcp_servers.taskgov_review_wait]\ncommand="fixture"\nenabled_tools=["review_wait_inspect"]\n'
+        host_config.write_bytes(settings)
+        self.write_config("setup-features.json", {"schema_version": 1, "choices": {"review_wait": True}})
+        result = self.run_setup()
+        self.assertEqual(host_config.read_bytes(), settings)
+        self.assertEqual(result.data["optional_features"]["verification_entry_setup"]["connection"], "tool_not_allowed")
+        self.assertEqual(self.rows(result)["automatic_finalization"]["selection_source"], "default")
+        self.run_setup(automatic_finalization=False)
+        self.assertFalse(config.automatic_finalization_allowed(self.skill))
+        result = self.run_setup()
+        self.assertEqual(self.rows(result)["automatic_finalization"]["selection_source"], "saved")
+        self.assertEqual(self.rows(result)["automatic_finalization"]["effective"], "off")
+        self.assertEqual(host_config.read_bytes(), settings)
 
     def test_batch_on_off_preserves_values_and_explicit_off_across_repeated_setup(self):
         # Answer collection requires an existing server definition. This inert
@@ -102,10 +124,10 @@ class SetupFeaturesTests(unittest.TestCase):
         before = file_snapshot(self.root)
         preview = self.run_setup(True, **{name: True for name in config.FEATURES})
         self.assertEqual(file_snapshot(self.root), before)
-        for row in self.rows(preview).values():
+        for name, row in self.rows(preview).items():
             self.assertEqual(row["status"], "preview")
             self.assertEqual(row["effective"], "off")
-            self.assertEqual(row["selection"], "undecided")
+            self.assertEqual(row["selection"], "on" if name == "automatic_finalization" else "undecided")
             self.assertTrue(row["requested"])
 
     def test_existing_profiles_and_manual_edits_are_truth_not_saved_preference(self):

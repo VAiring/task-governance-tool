@@ -16,6 +16,8 @@ from typing import Callable
 from task_governance_tool.completion import (
     CompletionEvidenceError,
     FULL_GIT_OBJECT_ID,
+    call_git_reader,
+    record_unavailable_git_read,
     resolve_git_commit,
     safe_git_command,
     safe_git_environment,
@@ -57,9 +59,19 @@ class GitSnapshotError(Exception):
     code: str
     message: str
     field: str
+    # Set only for an observed nonzero command exit after successful I/O and cleanup.
+    exit_status: int | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         return self.message
+
+
+class GitSnapshotMismatch(GitSnapshotError):
+    """Observed Git material cannot match a previously captured valid snapshot."""
+
+
+class GitSnapshotUnavailable(GitSnapshotError):
+    """The expected snapshot could not be observed for comparison."""
 
 
 @dataclass(frozen=True)
@@ -181,34 +193,40 @@ def run_git_stream(
     with aggregate(run_git_stream, unit='bytes') as measurement:
 
         try:
-            process = subprocess.Popen(
+            process = call_git_reader(subprocess.Popen,
                 [*safe_git_command(repo), *arguments],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
                 env=safe_git_environment(),
+                unavailable=GitSnapshotUnavailable(code, message, field),
             )
-        except OSError as exc:
-            raise snapshot_error(code, message, field) from exc
+        except (OSError, subprocess.SubprocessError):
+            raise snapshot_error(code, message, field) from GitSnapshotUnavailable(code, message, field)
 
         digest = hashlib.sha256()
         byte_count = 0
-        reader_errors: list[Exception] = []
+        reader_error: Exception | None = None
+        stdout_failure: OSError | ValueError | None = None
 
         def read_stdout() -> None:
-            nonlocal byte_count
+            nonlocal byte_count, reader_error, stdout_failure
             try:
                 assert process.stdout is not None
                 while True:
-                    chunk = process.stdout.read(GIT_STREAM_CHUNK_SIZE)
+                    try:
+                        chunk = process.stdout.read(GIT_STREAM_CHUNK_SIZE)
+                    except (OSError, ValueError) as exc:
+                        stdout_failure = exc
+                        raise
                     if not chunk:
                         break
                     byte_count += len(chunk)
                     digest.update(chunk)
                     consume(chunk)
             except Exception as exc:  # Propagated on the calling thread below.
-                reader_errors.append(exc)
+                reader_error = exc
                 try:
                     process.kill()
                 except OSError:
@@ -259,13 +277,19 @@ def run_git_stream(
                 except (OSError, ValueError):
                     cleanup_incomplete = True
 
-        if reader_errors:
-            reader_error = reader_errors[0]
-            if not isinstance(reader_error, (OSError, ValueError)):
-                raise reader_error
-            cleanup_incomplete = True
-        if cleanup_incomplete or reader.is_alive() or timed_out or returncode != 0:
-            raise snapshot_error(code, message, field)
+        if cleanup_incomplete or reader.is_alive() or isinstance(stdout_failure, ValueError):
+            # Preserve the failed observation without authorizing a retry after incomplete cleanup.
+            raise snapshot_error(code, message, field) from GitSnapshotUnavailable(code, message, field)
+        if timed_out or stdout_failure is not None:
+            raise record_unavailable_git_read(GitSnapshotUnavailable(code, message, field)) from stdout_failure
+        if reader_error is not None:
+            # A rejected record can itself stop Git. Once cleanup is confirmed,
+            # preserve the parser's diagnosis ahead of that nonzero exit.
+            if isinstance(reader_error, (OSError, ValueError)):
+                raise snapshot_error(code, message, field) from reader_error
+            raise reader_error
+        if returncode != 0:
+            raise GitSnapshotError(code, message, field, exit_status=returncode)
         measurement.count(byte_count)
         return GitStreamIdentity(
             byte_count=byte_count,
@@ -395,13 +419,14 @@ def parse_raw_diff_paths(payload: bytes) -> tuple[bytes, ...]:
     return tuple(paths)
 
 
-def _parse_index_record(
+def _parse_index_header(
     record: bytes,
     *,
+    object_id_length: int | None,
     code: str,
     field: str,
     message: str,
-) -> GitSnapshotEntry:
+) -> tuple[GitSnapshotEntry, bytes, bool]:
     try:
         metadata, path = record.split(b"\t", 1)
     except ValueError as exc:
@@ -412,8 +437,34 @@ def _parse_index_record(
     mode = match.group("mode")
     object_id = match.group("object_id")
     stage = match.group("stage")
+    sparse = mode in SPARSE_DIRECTORY_MODES
+    if (
+        (object_id_length is not None and len(object_id) != object_id_length)
+        or not object_id.strip(b"0")
+        or (not sparse and mode not in INDEX_LEAF_MODES)
+        or (sparse and stage != b"0")
+    ):
+        raise snapshot_error(code, message, field)
+    return GitSnapshotEntry(mode=mode, object_id=object_id, path=path), stage, sparse
+
+
+def _parse_index_record(
+    record: bytes,
+    *,
+    object_id_length: int | None = None,
+    code: str,
+    field: str,
+    message: str,
+) -> GitSnapshotEntry:
+    entry, stage, sparse = _parse_index_header(
+        record, object_id_length=object_id_length, code=code, field=field, message=message,
+    )
+    # Only a complete record can prove that a stage-zero snapshot changed.
+    # Intent-to-add is established independently by the two diff-index views.
+    if sparse != entry.path.endswith(b"/"):
+        raise snapshot_error(code, message, field)
     if stage != b"0":
-        raise snapshot_error(
+        raise GitSnapshotMismatch(
             code,
             (
                 "Git snapshot requires a fully merged stage-0 index"
@@ -422,8 +473,8 @@ def _parse_index_record(
             ),
             field,
         )
-    if mode in SPARSE_DIRECTORY_MODES:
-        raise snapshot_error(
+    if sparse:
+        raise GitSnapshotMismatch(
             code,
             (
                 "Git snapshot does not support sparse-directory index entries"
@@ -432,30 +483,7 @@ def _parse_index_record(
             ),
             field,
         )
-    if mode not in INDEX_LEAF_MODES:
-        raise snapshot_error(
-            code,
-            (
-                "Git snapshot contains an unsupported index mode"
-                if code == "invalid_review_evidence"
-                else message
-            ),
-            field,
-        )
-    return GitSnapshotEntry(
-        mode=mode,
-        object_id=validate_object_id(
-            object_id,
-            code=code,
-            field=field,
-            message=(
-                "Git snapshot contains an unsupported index object"
-                if code == "invalid_review_evidence"
-                else message
-            ),
-        ),
-        path=path,
-    )
+    return entry
 
 
 def parse_index_entries(payload: bytes) -> list[GitSnapshotEntry]:
@@ -577,12 +605,14 @@ class _NulRecordStream:
         self,
         *,
         record_byte_limit: int,
-        overflow_error: Callable[[], Exception],
+        overflow_error: Callable[[], Exception] | None,
+        validate_header: Callable[[bytes], object],
         consume_record: Callable[[bytes], None],
         incomplete_error: Callable[[], Exception],
     ) -> None:
         self._record_byte_limit = record_byte_limit
         self._overflow_error = overflow_error
+        self._validate_header = validate_header
         self._consume_record = consume_record
         self._incomplete_error = incomplete_error
         self._pending = bytearray()
@@ -592,7 +622,14 @@ class _NulRecordStream:
         while True:
             end = chunk.find(b"\0", start)
             segment = chunk[start:] if end < 0 else chunk[start:end]
-            if len(self._pending) > self._record_byte_limit - len(segment):
+            remaining = self._record_byte_limit - len(self._pending)
+            if len(segment) > remaining:
+                if self._overflow_error is None:
+                    raise self._incomplete_error()
+                # Only a valid header justifies attributing excess bytes to the path.
+                # Never publish a truncated entry or inspect its path suffix.
+                self._pending.extend(segment[:remaining])
+                self._validate_header(bytes(self._pending))
                 raise self._overflow_error()
             self._pending.extend(segment)
             if end < 0:
@@ -647,12 +684,11 @@ def stream_index_fingerprint(
         nonlocal entry_count, previous_path
         entry = _parse_index_record(
             record,
+            object_id_length=len(base_revision),
             code=code,
             field=field,
             message=message,
         )
-        if len(entry.object_id) != len(base_revision):
-            raise snapshot_error(code, message, field)
         if previous_path is not None and previous_path >= entry.path:
             raise snapshot_error(code, message, field)
         previous_path = entry.path
@@ -666,12 +702,12 @@ def stream_index_fingerprint(
         fingerprint.update(b"\0")
         entry_count += 1
 
-    overflow = record_overflow_error or (
-        lambda: _stream_parse_error(code, field, message)
-    )
     parser = _NulRecordStream(
         record_byte_limit=record_byte_limit,
-        overflow_error=overflow,
+        overflow_error=record_overflow_error,
+        validate_header=lambda prefix: _parse_index_header(
+            prefix, object_id_length=len(base_revision), code=code, field=field, message=message,
+        ),
         consume_record=on_record,
         incomplete_error=lambda: _stream_parse_error(code, field, message),
     )
@@ -699,6 +735,31 @@ def stream_index_fingerprint(
     )
 
 
+def staged_material_matches_earlier(
+    repo: Path, *, base_revision: str, fingerprint: str,
+    earlier: list[tuple[str, str]],
+) -> bool:
+    """Compare one current stage-0 stream with earlier snapshots across bases."""
+    hashers = {}
+    for base, _value in earlier:
+        manifest_fingerprint(base, [])  # Retain the canonical base validation.
+        if len(base) != len(base_revision):
+            raise snapshot_error("invalid_review_evidence", "Git object formats differ", "review_target_value")
+        if base not in hashers:
+            hashers[base] = hashlib.sha256(MANIFEST_PREFIX + base.encode("ascii") + b"\0")
+
+    def consume(entry):
+        record = b"\0".join((entry.mode, entry.object_id, entry.path)) + b"\0"
+        for hasher in hashers.values():
+            hasher.update(record)
+
+    observed = stream_index_fingerprint(repo, base_revision, consume_entry=consume)
+    if observed.fingerprint != fingerprint:
+        raise GitSnapshotMismatch("review_target_mismatch", "Git index changed during material comparison",
+                                  "review_target_value")
+    return any("sha256:" + hashers[base].hexdigest() == value for base, value in earlier)
+
+
 def stream_tree_entries(
     repo: Path,
     tree_id: str,
@@ -724,8 +785,7 @@ def stream_tree_entries(
     entry_count = 0
     previous_path: bytes | None = None
 
-    def on_record(record: bytes) -> None:
-        nonlocal entry_count, previous_path
+    def parse_entry(record: bytes) -> GitSnapshotEntry:
         entry = _parse_tree_record(
             record,
             code=code,
@@ -734,6 +794,11 @@ def stream_tree_entries(
         )
         if len(entry.object_id) != object_id_length:
             raise snapshot_error(code, message, field)
+        return entry
+
+    def on_record(record: bytes) -> None:
+        nonlocal entry_count, previous_path
+        entry = parse_entry(record)
         if previous_path is not None and previous_path >= entry.path:
             raise snapshot_error(code, message, field)
         previous_path = entry.path
@@ -741,12 +806,10 @@ def stream_tree_entries(
             consume_entry(entry)
         entry_count += 1
 
-    overflow = record_overflow_error or (
-        lambda: _stream_parse_error(code, field, message)
-    )
     parser = _NulRecordStream(
         record_byte_limit=record_byte_limit,
-        overflow_error=overflow,
+        overflow_error=record_overflow_error,
+        validate_header=parse_entry,
         consume_record=on_record,
         incomplete_error=lambda: _stream_parse_error(code, field, message),
     )
@@ -794,6 +857,18 @@ def read_intent_to_add_views(repo: Path, base_revision: str) -> tuple[bytes, byt
     return visible, invisible
 
 
+def require_matching_intent_views(visible: bytes, invisible: bytes) -> None:
+    if visible != invisible:
+        # Only two complete, well-formed Git observations establish a mismatch.
+        parse_raw_diff_paths(visible)
+        parse_raw_diff_paths(invisible)
+        raise GitSnapshotMismatch(
+            "invalid_review_evidence",
+            "Git snapshot does not support intent-to-add index entries",
+            "review_target_value",
+        )
+
+
 def capture_git_snapshot(repo: Path) -> GitSnapshot:
     try:
         base_before = resolve_git_commit(repo, "HEAD")
@@ -813,17 +888,14 @@ def capture_git_snapshot(repo: Path) -> GitSnapshot:
         or invisible_before != invisible_after
         or index_before != index_after
     ):
-        raise snapshot_error(
+        for view in (visible_before, invisible_before, visible_after, invisible_after):
+            parse_raw_diff_paths(view)
+        raise GitSnapshotMismatch(
             "invalid_review_evidence",
             "Git HEAD or index changed while the review snapshot was being captured",
             "review_target_value",
         )
-    if visible_before != invisible_before:
-        raise snapshot_error(
-            "invalid_review_evidence",
-            "Git snapshot does not support intent-to-add index entries",
-            "review_target_value",
-        )
+    require_matching_intent_views(visible_before, invisible_before)
     return GitSnapshot(
         base_revision=base_before,
         fingerprint=index_before.fingerprint,
@@ -835,6 +907,7 @@ def capture_git_snapshot(repo: Path) -> GitSnapshot:
 def parse_commit_tree_and_parents(
     payload: bytes,
     *,
+    object_id_length: int,
     code: str = "review_target_mismatch",
     field: str = "completion_revision",
     message: str = "completion commit topology is unsupported",
@@ -842,19 +915,18 @@ def parse_commit_tree_and_parents(
     header = payload.split(b"\n\n", 1)[0]
     tree_ids: list[str] = []
     parent_ids: list[str] = []
-    try:
-        for line in header.splitlines():
-            if line.startswith(b"tree "):
-                tree_ids.append(line[5:].decode("ascii", errors="strict"))
-            elif line.startswith(b"parent "):
-                parent_ids.append(line[7:].decode("ascii", errors="strict"))
-    except UnicodeDecodeError as exc:
-        raise snapshot_error(code, message, field) from exc
-    if (
-        len(tree_ids) != 1
-        or not FULL_GIT_OBJECT_ID.fullmatch(tree_ids[0])
-        or any(not FULL_GIT_OBJECT_ID.fullmatch(parent) for parent in parent_ids)
-    ):
+    for line in header.split(b"\n"):
+        key, _, value = line.partition(b" ")
+        if key not in (b"tree", b"parent"):
+            if line.startswith((b"tree\t", b"parent\t")):
+                raise snapshot_error(code, message, field)
+            continue
+        if len(value) != object_id_length:
+            raise snapshot_error(code, message, field)
+        validate_object_id(value, code=code, message=message, field=field)
+        ids = tree_ids if key == b"tree" else parent_ids
+        ids.append(value.decode("ascii"))
+    if len(tree_ids) != 1:
         raise snapshot_error(code, message, field)
     return tree_ids[0], parent_ids
 
@@ -899,6 +971,11 @@ def _verify_git_snapshot_commit(
         canonical_commit = resolve_git_commit(repo, revision)
     except CompletionEvidenceError as exc:
         raise snapshot_error(exc.code, exc.message, "completion_revision") from exc
+    if len(canonical_commit) != len(expected_base_revision):
+        raise snapshot_error("review_target_mismatch", "completion commit ID has the wrong width", "completion_revision")
+    if (len(revision) == len(canonical_commit) and FULL_GIT_OBJECT_ID.fullmatch(revision)
+            and revision != canonical_commit):
+        raise GitSnapshotMismatch("review_target_mismatch", "completion commit identity changed", "completion_revision")
     commit_payload = run_git_bytes(
         repo,
         ["cat-file", "commit", canonical_commit],
@@ -906,9 +983,11 @@ def _verify_git_snapshot_commit(
         field="completion_revision",
         message="completion commit could not be inspected",
     )
-    tree_id, parent_ids = parse_commit_tree_and_parents(commit_payload)
+    tree_id, parent_ids = parse_commit_tree_and_parents(
+        commit_payload, object_id_length=len(canonical_commit),
+    )
     if len(parent_ids) != 1 or parent_ids[0] != expected_base_revision:
-        raise snapshot_error(
+        raise GitSnapshotMismatch(
             "review_target_mismatch",
             "completion commit must have exactly the reviewed base as its parent",
             "completion_revision",
@@ -944,7 +1023,7 @@ def _verify_git_snapshot_commit(
     )
     fingerprint = "sha256:" + digest.hexdigest()
     if fingerprint != expected_fingerprint:
-        raise snapshot_error(
+        raise GitSnapshotMismatch(
             "review_target_mismatch",
             "completion commit tree does not match the reviewed Git snapshot",
             "completion_revision",

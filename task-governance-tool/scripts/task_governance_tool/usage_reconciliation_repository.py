@@ -194,10 +194,10 @@ class UsageReconciliationRepository(UsageWorkOrderRepository):
 
     def reconcile_core_page(self, core_reader):
         from .usage_reconciliation_core import sync_page
-        from .usage_reconciliation_basis import admit_identity
-        with self.connection(write=True) as connection, core_reader() as core:
+        from .usage_reconciliation_basis import admit_identity, page_writer
+        with page_writer(self, core_reader) as (connection, page):
             admit_identity(self, connection)
-            result = sync_page(self, core, connection)
+            result = sync_page(self, page, connection)
             self.check_budget()
             return result
 
@@ -235,12 +235,28 @@ class UsageReconciliationRepository(UsageWorkOrderRepository):
         return totals(connection)
 
     def _reset_reconciliation(self, connection):
-        """Discard only derived work; original numbers/evidence remain immutable."""
+        """Clear a finite page of obsolete derived data, keeping the cursor absent."""
         if not connection.in_transaction:
             raise UsageError("usage_schema_invalid")
+        from time import monotonic
+        stop = min(monotonic() + 0.250, self.deadline - 0.050)
+        connection.execute("DELETE FROM usage_reconcile_core_cursor")
+        remaining = 4096
         for statement in self.schema_statements:
             if statement.startswith("CREATE TABLE usage_reconcile_"):
                 table = statement.split()[2].split("(", 1)[0]
-                if table not in {"usage_reconcile_state", "usage_reconcile_changes", "usage_reconcile_identity",
-                                  "usage_reconcile_evidence_revision", "usage_reconcile_snapshot_lineage"}:
-                    connection.execute("DELETE FROM " + table)
+                if table in {"usage_reconcile_state", "usage_reconcile_changes", "usage_reconcile_identity",
+                             "usage_reconcile_evidence_revision", "usage_reconcile_snapshot_lineage",
+                             "usage_reconcile_core_cursor"}:
+                    continue
+                while remaining:
+                    size = min(remaining, 128)
+                    count = connection.execute(
+                        f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT ?)", (size,)
+                    ).rowcount
+                    remaining -= count
+                    if not remaining or (count and monotonic() >= stop):
+                        return False
+                    if count < size:
+                        break
+        return True

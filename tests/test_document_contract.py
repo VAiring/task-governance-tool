@@ -54,6 +54,7 @@ EXPECTED_CANONICAL_DOCS = (
     "docs/backup-validation-reuse-plan.md",
     "docs/integrity-validation-plan.md",
     "docs/integrity-validation-inventory.md",
+    "docs/automatic-completion-redesign-plan.md",
     "docs/history/README.md",
 )
 EXPECTED_METRIC_DOCS = EXPECTED_CANONICAL_DOCS + (
@@ -64,6 +65,7 @@ FIXTURE_LINK_TARGETS = (
     "LICENSE",
     "requirements-dev.txt",
     "ruff.toml",
+    "docs/investigations/delegated-verification-redesign-2026-12-05/design.md",
     "docs/proposals/review-wait-notification.md",
     "docs/proposals/integrity-check-placement-proposal-v2.1.md",
     "docs/releases/v0.10.0.md",
@@ -80,6 +82,7 @@ FIXTURE_LINK_TARGETS = (
     "task-governance-tool/scripts/task_governance_tool/tasks.py",
     "task-governance-tool/scripts/task_governance_tool/verification_runner_service.py",
     "tests/evidence_reader_oracle.py",
+    "tests/test_delegated_verification_integration.py",
     "tests/test_m242_runner_service.py",
     "tests/test_python314_exception_reporting.py",
     "tests/test_task_validation.py",
@@ -261,9 +264,9 @@ class DocumentContractTests(unittest.TestCase):
         self.assertNotIn(secret, serialized)
         self.assertNotIn("Traceback", serialized)
 
-    def test_registry_v30_is_closed(self):
+    def test_registry_v31_is_closed(self):
         expected = {
-            "schema": "taskgov-document-authority-v30",
+            "schema": "taskgov-document-authority-v31",
             "mandatory_start": [
                 "AGENTS.md",
                 "docs/authority.md",
@@ -288,7 +291,22 @@ class DocumentContractTests(unittest.TestCase):
                 "docs/database-design.md",
             ],
             "mixed_execution": [],
-            "conditional": ["docs/state-layout-separation-plan.md", "docs/verification-declaration-plan.md", "docs/session-usage-plan.md", "docs/usage-continuation-plan.md", "docs/review-finalization-plan.md", "docs/usage-response-attribution-design.md", "docs/review-continuation-plan.md", "docs/review-answer-collection-design.md", "docs/operation-admission-plan.md", "docs/logger-design.md", "docs/async-backup-plan.md", "docs/backup-validation-reuse-plan.md", "docs/integrity-validation-plan.md"],
+            "conditional": [
+                "docs/state-layout-separation-plan.md",
+                "docs/verification-declaration-plan.md",
+                "docs/session-usage-plan.md",
+                "docs/usage-continuation-plan.md",
+                "docs/review-finalization-plan.md",
+                "docs/usage-response-attribution-design.md",
+                "docs/review-continuation-plan.md",
+                "docs/review-answer-collection-design.md",
+                "docs/operation-admission-plan.md",
+                "docs/logger-design.md",
+                "docs/async-backup-plan.md",
+                "docs/backup-validation-reuse-plan.md",
+                "docs/integrity-validation-plan.md",
+                "docs/automatic-completion-redesign-plan.md",
+            ],
             "history_index": "docs/history/README.md",
         }
         with self.fixture() as root:
@@ -360,6 +378,18 @@ class DocumentContractTests(unittest.TestCase):
             self.assertIn(
                 "document_unavailable", self.codes(contract.check_document_contract(root))
             )
+
+    def test_automatic_completion_redesign_stays_conditional_and_routed(self):
+        name = "automatic-completion-redesign-plan.md"
+        with self.fixture() as root:
+            registry = self.registry(root)
+            registry["conditional"].remove(f"docs/{name}")
+            registry["current"].append(f"docs/{name}")
+            self.write_registry(root, registry)
+            self.assertIn("authority_registry", self.codes(contract.check_document_contract(root)))
+        with self.fixture() as root:
+            self.replace(root, contract.AUTHORITY, f"]({name})", "](review-finalization-plan.md)")
+            self.assertIn("authority_route", self.codes(contract.check_document_contract(root)))
 
     def test_integrity_transition_keeps_conditional_owner_and_coverage(self):
         with self.fixture() as root:
@@ -508,6 +538,11 @@ class DocumentContractTests(unittest.TestCase):
         self.assertEqual(
             contract.ROUTE_SECTIONS,
             (
+                (
+                    contract.AUTHORITY,
+                    "## Conditional Automatic Completion Redesign Plan",
+                    ("automatic-completion-redesign-plan.md",),
+                ),
                 (
                     contract.AUTHORITY,
                     "## Conditional Integrity Validation Transition",
@@ -877,7 +912,7 @@ class DocumentContractTests(unittest.TestCase):
                 ),
                 (
                     "docs/specification.md",
-                    "### Current Schema-v37 Persistence Contract",
+                    "### Current Schema-v40 Persistence Contract",
                     ("database-specification.md#current-schema-v22-persistence-contract",),
                 ),
                 (
@@ -892,7 +927,7 @@ class DocumentContractTests(unittest.TestCase):
                 ),
                 (
                     contract.DESIGN,
-                    "## Current Schema-v37 Ownership, Reviewer Binding, And Task Notes Design",
+                    "## Current Schema-v40 Ownership, Reviewer Binding, And Task Notes Design",
                     ("database-design.md#session-ownership-migration", "database-design.md#conditional-reviewer-binding-migration", "database-design.md#combined-session-slot-migration", "database-design.md#task-event-note-body-migration", "database-design.md#current-schema-v22-reservation-cleanup-design"),
                 ),
                 (

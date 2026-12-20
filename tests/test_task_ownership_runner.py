@@ -13,6 +13,8 @@ from tests.test_m242_r3b_schema20_activation import _SCHEMA20_RUNTIME_PATCH_TARG
 from tests.test_m242_runner_service import RunnerServiceFixture, passing_process_result, row_counts
 from tests.m14_test_support import run_taskgov_internal
 from task_governance_tool import verification_runner_service as service
+from task_governance_tool.review_finalization_capture import binding_digest, capture_binding, expected_capture
+from task_governance_tool.reviews import ReviewEvidenceError
 from task_governance_tool.task_values import TaskValidationError
 
 
@@ -76,6 +78,31 @@ class TaskOwnershipRunnerTests(unittest.TestCase):
                                                            revision="sha256:" + "b" * 64, caller=X)
         self.assertEqual(old_owner.exception.code, "task_not_owned")
         self.assertEqual(row_counts(fixture.db)["verification_runner_attempts"], 1)
+
+    def test_integrated_target_mismatch_precedes_runner_restart_and_t1_writes(self):
+        fixture = self.fixture
+        prepared = fixture.prepared()
+        artifact = prepared.target.artifact
+        binding = capture_binding(fixture.target, prepared.authority.task, prepared.authority.ownership, X.require(),
+                                  kind=artifact.target_kind, generation=1, value=artifact.target_value,
+                                  base_revision=artifact.target_base_revision)
+        for change in ({"target_generation": 2}, {"target_value": "sha256:" + "0" * 64}):
+            with (self.subTest(change=change), expected_capture(binding_digest({**binding, **change})),
+                  mock.patch.object(service, "_prepare_runner", return_value=prepared),
+                  mock.patch.object(service, "zero_wait_runner_lock") as lock,
+                  mock.patch.object(service, "run_process_request") as process):
+                with self.assertRaises(ReviewEvidenceError) as rejected:
+                    service.set_review_target_with_optional_runner(fixture.target, fixture.task_id,
+                                                                  kind="git_snapshot", caller=X)
+                self.assertEqual(rejected.exception.code, "review_target_mismatch")
+                lock.assert_not_called()
+                # A replacement after preflight also fails inside the real native writer.
+                with self.assertRaises(ReviewEvidenceError) as locked:
+                    service._persist_launch_intent(fixture.target, prepared, X)
+                self.assertEqual(locked.exception.code, "review_target_mismatch")
+                self.assertEqual(fixture.authority().task["review_target_generation"], 0)
+                self.assertEqual(sum(row_counts(fixture.db).values()), 0)
+                process.assert_not_called()
 
 
 if __name__ == "__main__":

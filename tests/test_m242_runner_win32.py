@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -875,6 +876,38 @@ class RunnerWin32NativeTests(unittest.TestCase):
             )
             self.assertEqual((result.outcome, result.reason), ("pass", None))
             self.assert_process_zero(result)
+
+    def test_real_long_step_cwd_reads_relative_input_from_the_materialized_tree(self):
+        source = (
+            "from pathlib import Path\n"
+            "import sys\n"
+            "assert Path.cwd().samefile(Path(__file__).parent.parent / sys.argv[1])\n"
+            "assert Path('proof.txt').read_bytes() == b'fixed input'\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            target, scratch = self._write_request_layout(Path(temporary).resolve(), source)
+            request = self._request(executable=Path(sys.executable).resolve(), target=target, scratch=scratch)
+            parent_cwd = Path.cwd()
+            windows_directory = win32.verified_windows_directory()
+            for length in (257, 258, 259, 260):
+                with self.subTest(length=length):
+                    root_length = len(str(target).encode("utf-16-le")) // 2
+                    width, remainder = divmod(length - root_length - 3, 3)
+                    parts = ("a" * width, "b" * width, "d" * (width + remainder))
+                    relative = "/".join(parts)
+                    cwd = target.joinpath(*parts)
+                    self.assertEqual(len(str(cwd).encode("utf-16-le")) // 2, length)
+                    cwd.mkdir(parents=True)
+                    (cwd / "proof.txt").write_bytes(b"fixed input")
+                    step = replace(request.steps[0], cwd=relative, argv=(relative,))
+                    with patch.object(win32, "create_suspended_child", wraps=win32.create_suspended_child) as create:
+                        result = process.run_process_request(replace(request, steps=(step,)))
+                    self.assertEqual((result.outcome, result.reason, result.launch_state), ("pass", None, "launched"))
+                    self.assert_process_zero(result)
+                    create.assert_called_once()
+                    initial = cwd if length <= 258 else windows_directory
+                    self.assertEqual(create.call_args.kwargs["cwd"], initial)
+                    self.assertEqual(Path.cwd(), parent_cwd)
 
     def test_exact_amd64_abi_job_and_stdio_handles(self):
         self.assertEqual(

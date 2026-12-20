@@ -149,8 +149,10 @@ def _decode_record(payload):
 
 
 class ParentDispatchRepository(ReviewWaitRepository):
-    def _prepare_lock(self):
+    def _prepare_lock(self, *, new_only=False):
         if not _missing(self.lock_path):
+            if new_only:
+                raise RepositoryError("writer_busy")
             return
         root = self.path.parent
         temporary = None
@@ -165,6 +167,8 @@ class ParentDispatchRepository(ReviewWaitRepository):
                 # still validates that complete physical lock; never replace it.
                 if _missing(self.lock_path):
                     raise
+                if new_only:
+                    raise RepositoryError("writer_busy") from None
         except StatePathError:
             raise RepositoryError("state_unreadable") from None
         finally:
@@ -172,11 +176,12 @@ class ParentDispatchRepository(ReviewWaitRepository):
                 unlink_validated_file(temporary, root=root)
 
     @contextmanager
-    def serial(self):
+    def serial(self, *, create=True, new_only=False):
         """Nonblocking physical OS lease only; no database or send replay."""
         # Publish the complete byte atomically; direct O_EXCL creation would
         # expose an empty lock to another same-parent worker before os.write.
-        self._prepare_lock()
+        if create:
+            self._prepare_lock(new_only=new_only)
         with self._lease():
             yield
 
@@ -188,14 +193,16 @@ class RequestRepository(ReviewWaitRepository):
     _connection_timeout = 1
 
     @contextmanager
-    def serial(self, *, create=False):
+    def serial(self, *, create=False, new_only=False):
         """Create only on an explicit admitted wait, and never repair residue."""
         fresh = _missing(self.path)
+        if new_only and (not fresh or not self._initial_sidecars_absent()):
+            raise RepositoryError("state_unreadable")
         if fresh and (not create or not _missing(self.lock_path)):
             raise RepositoryError("state_unreadable")
-        with self._lease(create_lock=create) as lease:
+        with self._lease(create_lock=create, new_only=new_only) as lease:
             if _missing(self.path):
-                if not create or not fresh:
+                if not create or not fresh or new_only and not self._initial_sidecars_absent():
                     raise RepositoryError("state_unreadable")
                 descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR
                                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -205,13 +212,15 @@ class RequestRepository(ReviewWaitRepository):
                         connection.execute(statement)
                     connection.execute("PRAGMA user_version = 1")
                     connection.execute("INSERT INTO schema_history VALUES (1, 'review-wait-request-v1')")
+            elif new_only:
+                raise RepositoryError("state_unreadable")
             lease._database_identity = _identity(self._inspect())
             lease._check()
             yield lease
             lease._check()
 
     @staticmethod
-    def _load(connection, *, with_rounds=False):
+    def _load(connection, *, with_rounds=False, with_history=False):
         try:
             from . import request_continuation as continuation
             version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -224,6 +233,8 @@ class RequestRepository(ReviewWaitRepository):
             rounds = continuation.load_rounds(connection) if version == 2 else ()
             rows = connection.execute("SELECT sequence, payload FROM attempts ORDER BY sequence DESC LIMIT 1").fetchall()
             if not rows:
+                if with_history:
+                    return (), rounds
                 return (0, None, rounds) if with_rounds else (0, None)
             sequence, payload = rows[0]
             if sequence != count or not 1 <= sequence <= 64 or type(payload) is not str or len(payload) > 16384:
@@ -231,15 +242,17 @@ class RequestRepository(ReviewWaitRepository):
             record = _decode_record(payload)
             if version == 1 and record.continuation_id is not None:
                 raise ValueError
-            if version == 2:
+            if version == 2 or with_history:
                 history = connection.execute("SELECT sequence,payload FROM attempts ORDER BY sequence").fetchall()
                 if [row[0] for row in history] != list(range(1, count + 1)):
                     raise ValueError
                 known = {row.continuation_id: row for row in rounds}
                 selected = {}
+                attempts = []
                 for index, raw in history:
                     # The last attempt was already decoded in this snapshot.
                     prior = record if index == sequence else _decode_record(raw)
+                    attempts.append(prior)
                     if index < count and prior.phase != "closed":
                         raise ValueError
                     if prior.continuation_id is not None:
@@ -254,6 +267,8 @@ class RequestRepository(ReviewWaitRepository):
                             or earlier[1].reviewers != prior.reviewers or earlier[1].parent_turn == prior.parent_turn):
                             raise ValueError
                         selected[prior.continuation_id] = (index, prior)
+                if with_history:
+                    return tuple(attempts), rounds
             return (sequence, record, rounds) if with_rounds else (sequence, record)
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             raise RepositoryError("state_unreadable") from None
@@ -275,6 +290,11 @@ class RequestRepository(ReviewWaitRepository):
         """
         with self._connection(observation=True) as connection:
             return self._load(connection, with_rounds=True)
+
+    def read_round_history(self):
+        """Read the immutable attempts and round identities in one observation."""
+        with self._connection(observation=True) as connection:
+            return self._load(connection, with_history=True)
 
     def append(self, lease, record):
         lease._check()

@@ -82,6 +82,10 @@ class ReleaseManifestVerificationError(RuntimeError):
         super().__init__("packaged core identity could not be verified")
 
 
+class ReleaseCoreMismatch(ReleaseManifestVerificationError):
+    """The observed core differs from the required release."""
+
+
 @dataclass(frozen=True)
 class PackageSelfStatus:
     package_name: str
@@ -353,6 +357,8 @@ def _revalidate_directories(
 
 def _scan_core_entries(
     skill_root: Path,
+    *,
+    namespace: list[str] | None = None,
 ) -> tuple[list[str], set[str], tuple[tuple[Path, os.stat_result], ...]]:
     root_observation = _observe_directory(skill_root)
     stack: list[tuple[Path, str, os.stat_result]] = [
@@ -395,6 +401,8 @@ def _scan_core_entries(
                 if not relative_directory
                 else f"{relative_directory}/{entry.name}"
             )
+            if namespace is not None:
+                namespace.append(relative_path)
             path = directory / entry.name
             if _is_excluded_entry(
                 entry,
@@ -474,10 +482,31 @@ def _unknown_status(
     )
 
 
+def _verify_core_contents(
+    root: Path, expected: dict[str, str], *, remaining_total_bytes: int,
+) -> int:
+    actual_files, non_regular_paths, observations = _scan_core_entries(root)
+    _revalidate_directories(observations)
+    if non_regular_paths or set(actual_files) != set(expected):
+        raise ReleaseCoreMismatch()
+    total = 0
+    for path, expected_digest in sorted(expected.items()):
+        digest, byte_count = _hash_core_file(
+            root / Path(*path.split("/")), remaining_total_bytes=remaining_total_bytes - total,
+        )
+        total += byte_count
+        if digest != expected_digest:
+            raise ReleaseCoreMismatch()
+    _revalidate_directories(observations)
+    _observe_directory(root)
+    return total
+
+
 def verify_release_manifest_core(
     skill_root: str | os.PathLike[str],
     *,
     expected_package_version: str,
+    expected_identity: dict[str, Any] | None = None,
 ) -> ReleaseManifest:
     """Verify the complete manifest-owned package core or fail sanitarily.
 
@@ -501,28 +530,11 @@ def verify_release_manifest_core(
             manifest.manifest_version != MANIFEST_VERSION
             or manifest.package_name != PACKAGE_NAME
             or manifest.package_version != expected_package_version
+            or expected_identity is not None and manifest.canonical_value() != expected_identity
         ):
-            raise _ManifestInvalid("release manifest identity does not match")
+            raise ReleaseCoreMismatch()
 
-        actual_files, non_regular_paths, directory_observations = (
-            _scan_core_entries(root)
-        )
-        _revalidate_directories(directory_observations)
-        expected_paths = set(manifest.core_files)
-        if non_regular_paths or set(actual_files) != expected_paths:
-            raise _ManifestInvalid("release core inventory does not match")
-
-        total_hashed_bytes = 0
-        for relative_path in sorted(expected_paths):
-            digest, byte_count = _hash_core_file(
-                root / Path(*relative_path.split("/")),
-                remaining_total_bytes=MAX_TOTAL_CORE_BYTES - total_hashed_bytes,
-            )
-            total_hashed_bytes += byte_count
-            if digest != manifest.core_files[relative_path]:
-                raise _ManifestInvalid("release core digest does not match")
-        _revalidate_directories(directory_observations)
-        _observe_directory(root)
+        _verify_core_contents(root, manifest.core_files, remaining_total_bytes=MAX_TOTAL_CORE_BYTES)
         return ReleaseManifest(
             manifest_version=manifest.manifest_version,
             package_name=manifest.package_name,

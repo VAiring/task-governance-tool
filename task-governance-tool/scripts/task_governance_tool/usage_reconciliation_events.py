@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 
-from .usage_attribution_repository import resolve_operations
+from .usage_attribution_repository import resolve_operation_batches
 from .usage_evidence import encode, digest
 from .usage_reconciliation_relations import read_selected_relations
 from .usage_response_binding import qualify_responses
@@ -62,14 +62,14 @@ def _old_value(row):
     return value
 
 
-def reconcile_task(repository, core, connection, task_id, transitions):
+def reconcile_task(repository, core_reader, connection, task_id, transitions):
     """The owning phase supplies admitted (core append ordinal, Transition) pairs.
 
     Resolve pending event/manifest joins even when a core projection is equal.
     This function handles operations; the parallel participation phase owns the
     exact review/wait-anchor joins. Neither can acknowledge the other's work.
     """
-    if not core.in_transaction or not connection.in_transaction:
+    if not connection.in_transaction:
         raise UsageError("usage_schema_invalid")
     repository.check_budget()
     relations = read_selected_relations(connection, task_ids={task_id})
@@ -81,7 +81,7 @@ def reconcile_task(repository, core, connection, task_id, transitions):
     operations = tuple(OperationObservation(item.thread_id, item.turn_id, item.project_id, item.task_id,
                                             item.event_id, item.generation, item.status)
                        for _, _, item in relations.current if item.event_id is not None)
-    resolved = resolve_operations(core, old_operations + operations, check_budget=repository.check_budget)
+    resolved = resolve_operation_batches(core_reader, old_operations + operations, check_budget=repository.check_budget)
     response_keys = sorted({(item.provider, item.response_id) for _, _, item in relations.current if item.response_id is not None})
     numerical = {(row["provider"], row["response_id"]): (row["thread_id"], row["turn_id"]) for row in connection.execute(
         "SELECT response.provider,response.response_id,response.thread_id,response.turn_id FROM usage_responses response "

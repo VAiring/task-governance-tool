@@ -16,6 +16,7 @@ from tests.evidence_test_support import index_entries, reference_json_bytes
 from tests.test_review_answer_pure_values import metadata_fixture
 from tests.test_review_answer_pure_provenance import context
 from task_governance_tool import review_answer_values as values, review_answer_provenance as producer
+from task_governance_tool.storage import SCHEMA_VERSION
 from tests.review_answer_fixture_support import review_fixture
 from tests.review_continuation_evidence_oracle import validate_graph
 import json
@@ -101,7 +102,7 @@ class CollectedReaderTests(unittest.TestCase):
             with self.subTest(format=format_version, maximum=maximum), self.assertRaises(reader.EvidenceConsumerError):
                 reader._validate_bundle_payload(payload, entry=native, project_id=payload["project_id"],
                     bundle_format_version=format_version, maximum_source_schema_version=maximum)
-        for source, version in ((31, 2), (38, 3)):
+        for source, version in ((31, 2), (SCHEMA_VERSION + 1, 3)):
             changed = copy.deepcopy(index)
             changed["format_version"] = version
             changed["payload"]["source_schema_version"] = source

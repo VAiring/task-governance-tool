@@ -50,6 +50,7 @@ except ModuleNotFoundError:  # noqa: E402
     )
 
 from task_governance_tool import setup as setup_service
+from tests.setup_expectations import empty_project_preview, unattempted_setup_effects
 from task_governance_tool import backup as backup_service
 from task_governance_tool import project_scope as project_scope_service
 from task_governance_tool import setup_state_separation as separation_service
@@ -67,10 +68,10 @@ from task_governance_tool.storage import (
 
 
 def _switch_physical_fixture_schema(install, before: int, after: int) -> None:
-    """Pin only this copied fixture runtime between historical20 and current34."""
+    """Pin this copied fixture runtime to a tested historical or current schema."""
 
-    if (before, after) not in {(37, 20), (20, 37)}:
-        raise AssertionError("fixture schema switch must stay within historical20/current34")
+    if (before, after) not in {(40, 20), (20, 40), (40, 37), (37, 40), (40, 39), (39, 40)}:
+        raise AssertionError("unsupported fixture schema switch")
     storage_path = (
         install.skill_root
         / "scripts"
@@ -90,6 +91,7 @@ def _switch_physical_fixture_schema(install, before: int, after: int) -> None:
 
 
 SETUP_DATA_KEYS = {
+    "task_folders",
     "optional_features",
     "usage",
     "usage_hooks",
@@ -121,18 +123,6 @@ EMPTY_RELOCATION = {
     "confirmation_token": None,
     "expires_at": None,
 }
-NO_USAGE_ATTEMPT = {"status": "not_attempted", "schema_to": 10,
-                    "planned_writes": [], "completed_writes": [], "error": None}
-NO_HOOK_ATTEMPT = {"status": "not_attempted", "planned_writes": [],
-                   "completed_writes": [], "trust": "unknown", "next_action": None, "error": None}
-FEATURE_NAMES = ["usage_collection", "verification_runner", "effort_advisory", "viewer_reload", "review_wait",
-                 "review_answer_collection", "review_answer_correction"]
-NO_FEATURE_ATTEMPT = {"features": {name: {"requested": None, "selection": "undecided",
-    "selection_source": "none", "effective": "unknown", "status": "not_attempted", "error": None}
-    for name in FEATURE_NAMES}, "offer": [], "viewer_default_interval_seconds": 30}
-ABSENT_FEATURES = {"features": {name: {**row, "effective": "off", "status": "observed"}
-    for name, row in NO_FEATURE_ATTEMPT["features"].items()},
-    "offer": FEATURE_NAMES, "viewer_default_interval_seconds": 30}
 LEGACY_SOURCE_RELOCATION = {
     "required": False,
     "source_layout": "legacy_projects_v1",
@@ -206,13 +196,11 @@ class SetupCommandTests(unittest.TestCase):
                 preview_data,
                 {
                     "status": "setup_preview",
-                    "usage": {**NO_USAGE_ATTEMPT, "status": "pending_core_setup"},
-                    "usage_hooks": {**NO_HOOK_ATTEMPT, "status": "not_requested"},
-                    "optional_features": ABSENT_FEATURES,
+                    **empty_project_preview(root_status="missing", hook_writes=["verification_entry_hook_prepare"]),
                     "planned_writes": LAYOUT_WRITES,
                     "completed_writes": [],
                     "schema_from": None,
-                    "schema_to": 37,
+                    "schema_to": 40,
                     "maintenance_enabled": False,
                     "backup_interval_minutes": 30,
                     "backup_generations": 3,
@@ -239,7 +227,7 @@ class SetupCommandTests(unittest.TestCase):
             self.assertEqual(completed_data["planned_writes"], LAYOUT_WRITES)
             self.assertEqual(completed_data["completed_writes"], LAYOUT_WRITES)
             self.assertEqual(completed_data["schema_from"], None)
-            self.assertEqual(completed_data["schema_to"], 37)
+            self.assertEqual(completed_data["schema_to"], 40)
             self.assertTrue(completed_data["maintenance_enabled"])
             self.assertEqual(completed_data["backup_interval_minutes"], 30)
             self.assertEqual(completed_data["backup_generations"], 3)
@@ -297,7 +285,7 @@ class SetupCommandTests(unittest.TestCase):
             viewer_module = install.skill_root / "scripts/task_governance_tool/viewer_maintenance.py"
             current_viewer = viewer_module.read_bytes()
             restore_viewer = pin_pre_incremental_viewer(install.skill_root)
-            _switch_physical_fixture_schema(install, 37, 20)
+            _switch_physical_fixture_schema(install, 40, 20)
             initialized = install.run("setup", "--json")
             self.assertEqual(initialized.returncode, 0, initialized.stderr)
             self.assertEqual(json_payload(initialized)["data"]["viewer_status"], "published")
@@ -385,7 +373,7 @@ class SetupCommandTests(unittest.TestCase):
                     self.assertTrue(rows, table)
                     history[table] = (columns, rows)
             restore_viewer()
-            _switch_physical_fixture_schema(install, 20, 37)
+            _switch_physical_fixture_schema(install, 20, 40)
             self.assertEqual(viewer_module.read_bytes(), current_viewer)
             manifest = json.loads((install.skill_root / "release-manifest.json").read_bytes())
             for relative in ("scripts/task_governance_tool/viewer_maintenance.py",
@@ -398,7 +386,7 @@ class SetupCommandTests(unittest.TestCase):
             self.assertEqual(preview.returncode, 0, preview.stderr)
             preview_data = self.assert_setup_shape(json_payload(preview))
             self.assertEqual(preview_data["schema_from"], 17)
-            self.assertEqual(preview_data["schema_to"], 37)
+            self.assertEqual(preview_data["schema_to"], 40)
             self.assertEqual(
                 preview_data["planned_writes"],
                 MIGRATION_WRITES,
@@ -411,7 +399,7 @@ class SetupCommandTests(unittest.TestCase):
             self.assertEqual(migrated.returncode, 0, migrated.stderr)
             migrated_data = self.assert_setup_shape(json_payload(migrated))
             self.assertEqual(migrated_data["schema_from"], 17)
-            self.assertEqual(migrated_data["schema_to"], 37)
+            self.assertEqual(migrated_data["schema_to"], 40)
             self.assertEqual(
                 migrated_data["completed_writes"],
                 MIGRATION_WRITES,
@@ -428,7 +416,7 @@ class SetupCommandTests(unittest.TestCase):
                 ).fetchone(), ("done",))
             self.assertTrue(install.viewer_path.is_file())
             self.assertEqual(json.loads(install.target.resolved_evidence_index.read_bytes())[
-                "payload"]["source_schema_version"], 37)
+                "payload"]["source_schema_version"], 40)
 
     def test_policy_validation_change_and_equal_replay_are_bounded(self):
         invalid_cases = (
@@ -455,16 +443,14 @@ class SetupCommandTests(unittest.TestCase):
                         "planned_writes": [],
                         "completed_writes": [],
                         "schema_from": None,
-                        "schema_to": 37,
+                        "schema_to": 40,
                         "maintenance_enabled": None,
                         "backup_interval_minutes": None,
                         "backup_generations": None,
                         "evidence_status": None,
                         "viewer_status": None,
                         "relocation": EMPTY_RELOCATION,
-                        "usage": NO_USAGE_ATTEMPT,
-                        "usage_hooks": NO_HOOK_ATTEMPT,
-                        "optional_features": NO_FEATURE_ATTEMPT,
+                        **unattempted_setup_effects(),
                     },
                 )
                 self.assertFalse((install.skill_root / "state").exists())
@@ -517,6 +503,20 @@ class SetupCommandTests(unittest.TestCase):
                 equal_data["relocation"],
                 changed_data["relocation"],
             )
+
+            work = install.project_root / "task-work"
+            for options in (("--backup-interval-minutes", "45", "--backup-generations", "5"), ()):
+                with self.subTest(options=options):
+                    work.rmdir()  # Empty directory in this disposable install.
+                    replay = install.run("setup", *options, "--json")
+                    self.assertEqual(replay.returncode, 0, replay.stderr)
+                    data = self.assert_setup_shape(json_payload(replay))
+                    self.assertEqual(data["status"], "already_setup")
+                    self.assertEqual(data["planned_writes"], [])
+                    self.assertEqual(data["completed_writes"], [])
+                    self.assertEqual((data["backup_interval_minutes"], data["backup_generations"]), (45, 5))
+                    self.assertEqual(data["task_folders"]["root_status"], "created")
+                    self.assertTrue(work.is_dir())
 
     def test_setup_repairs_only_the_missing_canonical_viewer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -765,11 +765,9 @@ class SetupCommandTests(unittest.TestCase):
                 self.assertEqual(result.error_code, error_code)
                 self.assertEqual(result.data, {
                     "status": None, "planned_writes": LAYOUT_WRITES,
-                    "usage": NO_USAGE_ATTEMPT,
-                    "usage_hooks": NO_HOOK_ATTEMPT,
-                    "optional_features": NO_FEATURE_ATTEMPT,
+                    **unattempted_setup_effects(),
                     "completed_writes": [], "schema_from": schema_from,
-                    "schema_to": 37, "maintenance_enabled": False,
+                    "schema_to": 40, "maintenance_enabled": False,
                     "backup_interval_minutes": 30, "backup_generations": 3,
                     "evidence_status": "not_present", "viewer_status": "not_present",
                     "relocation": (EMPTY_RELOCATION if starting_state == "fresh"
@@ -854,16 +852,14 @@ class SetupCommandTests(unittest.TestCase):
                         "planned_writes": [],
                         "completed_writes": [],
                         "schema_from": None,
-                        "schema_to": 37,
+                        "schema_to": 40,
                         "maintenance_enabled": None,
                         "backup_interval_minutes": None,
                         "backup_generations": None,
                         "evidence_status": None,
                         "viewer_status": None,
                         "relocation": EMPTY_RELOCATION,
-                        "usage": NO_USAGE_ATTEMPT,
-                        "usage_hooks": NO_HOOK_ATTEMPT,
-                        "optional_features": NO_FEATURE_ATTEMPT,
+                        **unattempted_setup_effects(),
                     },
                 )
                 self.assertEqual(file_snapshot(install.project_root), before)
@@ -1129,7 +1125,7 @@ class SetupCommandTests(unittest.TestCase):
             self.assertEqual(migrated.returncode, 0, migrated.stderr)
             data = self.assert_setup_shape(json_payload(migrated))
             self.assertEqual(data["schema_from"], 9)
-            self.assertEqual(data["schema_to"], 37)
+            self.assertEqual(data["schema_to"], 40)
             self.assertEqual(
                 data["planned_writes"],
                 LAYOUT_WRITES,
@@ -1161,7 +1157,7 @@ class SetupCommandTests(unittest.TestCase):
             with closing(sqlite3.connect(install.db_path)) as connection:
                 self.assertEqual(
                     connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],
-                    37,
+                    40,
                 )
                 row = connection.execute(
                     """
@@ -1173,9 +1169,15 @@ class SetupCommandTests(unittest.TestCase):
                 self.assertIsNotNone(row[0])
                 self.assertEqual(tuple(row[1:]), (30, 2, 2))
             after_non_state = file_snapshot(install.project_root, exclude_state=True)
-            self.assertEqual(set(after_non_state) - set(before_non_state), set())
+            # The default verification entry prepares its hook, independently of usage.
+            self.assertEqual(set(after_non_state) - set(before_non_state), {".codex/hooks.json"})
+            hooks = json.loads((install.project_root / ".codex/hooks.json").read_bytes())
+            self.assertEqual(set(hooks["hooks"]), {"PostToolUse"})
+            self.assertEqual(data["task_folders"]["status"], "ready")
+            self.assertTrue((install.project_root / "task-work").is_dir())
             self.assertEqual(data["usage_hooks"]["status"], "not_requested")
-            self.assertEqual(after_non_state, before_non_state)
+            self.assertEqual({k: v for k, v in after_non_state.items() if k != ".codex/hooks.json"},
+                             before_non_state)
 
     def test_configured_v10_setup_seeds_generation_without_reconfiguring_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1194,7 +1196,7 @@ class SetupCommandTests(unittest.TestCase):
             data = self.assert_setup_shape(json_payload(migrated))
             expected_writes = LAYOUT_WRITES
             self.assertEqual(data["schema_from"], 10)
-            self.assertEqual(data["schema_to"], 37)
+            self.assertEqual(data["schema_to"], 40)
             self.assertEqual(data["planned_writes"], expected_writes)
             self.assertEqual(data["completed_writes"], expected_writes)
             self.assertTrue(install.legacy_db_path.is_file())
@@ -1266,7 +1268,7 @@ class SetupCommandTests(unittest.TestCase):
                 self.assertEqual(migrated.returncode, 0, migrated.stderr)
                 data = self.assert_setup_shape(json_payload(migrated))
                 self.assertEqual(data["schema_from"], 12)
-                self.assertEqual(data["schema_to"], 37)
+                self.assertEqual(data["schema_to"], 40)
                 self.assertEqual(
                     data["planned_writes"],
                     LAYOUT_WRITES,
@@ -1293,7 +1295,7 @@ class SetupCommandTests(unittest.TestCase):
                         connection.execute(
                             "SELECT MAX(version) FROM schema_migrations"
                         ).fetchone()[0],
-                        37,
+                        40,
                     )
                     self.assertIsNotNone(
                         connection.execute(

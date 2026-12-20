@@ -35,6 +35,7 @@ from tools.test_lanes import (  # noqa: E402
     CI_PLATFORM_SMOKE_INVOCATION,
     CI_PUSH_BRANCHES,
     CI_PYTHON_VERSIONS,
+    CI_R3_PLATFORM_INVOCATION,
     RELEASE_CANDIDATE_EVENT,
     TestLaneError,
     validate_ci_policy,
@@ -290,9 +291,11 @@ def _parse_ci_triggers(
     if bodies.get("pull_request"):
         return None
     dispatch_body = bodies.get("workflow_dispatch", [])
-    if len(dispatch_body) != 13 or dispatch_body[0] != "    inputs:":
+    inputs = ("platform_only", "compare_shards", "serial_diagnostic", "r3_only")
+    if len(dispatch_body) != 1 + 4 * len(inputs) or dispatch_body[0] != "    inputs:":
         return None
-    for index, name in ((1, "platform_only"), (5, "compare_shards"), (9, "serial_diagnostic")):
+    for offset, name in enumerate(inputs):
+        index = 1 + 4 * offset
         if (dispatch_body[index] != f"      {name}:"
                 or not dispatch_body[index + 1].startswith("        description: ")
                 or dispatch_body[index + 2:index + 4] != ["        type: boolean", "        default: false"]):
@@ -1016,17 +1019,15 @@ def _workflow_checks(
     jobs_valid = (
         jobs is not None
         and tuple(jobs)
-        == ("policy", "test", "platform-smoke", "release-candidate", "windows-shards", "shard-coverage")
+        == ("policy", "test", "platform-smoke", "release-candidate", "windows-shards", "shard-coverage", "r3-platform")
     )
     policy_block = jobs.get("policy", "") if jobs is not None else ""
     test_block = jobs.get("test", "") if jobs is not None else ""
-    platform_block = jobs.get("platform-smoke", "") if jobs is not None else ""
     candidate_block = (
         jobs.get("release-candidate", "") if jobs is not None else ""
     )
     policy_steps = _parse_named_steps(policy_block)
     test_steps = _parse_named_steps(test_block)
-    platform_steps = _parse_named_steps(platform_block)
 
     expected_checkout = (
         "        uses: actions/checkout@v6",
@@ -1068,21 +1069,12 @@ def _workflow_checks(
             "    name: Windows tests (${{ matrix.lane }}, "
             "Python ${{ matrix.python-version }})"
         ),
-        "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && inputs.serial_diagnostic) }}",
+        "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && !inputs.r3_only && inputs.serial_diagnostic) }}",
         "    needs: policy",
         "    runs-on: windows-latest",
         "    strategy:",
         "      fail-fast: false",
         "      matrix: ${{ fromJSON(needs.policy.outputs.matrix) }}",
-    )
-    expected_platform_preamble = (
-        "    name: Platform checks (${{ matrix.os }}, Python 3.12)",
-        "    needs: policy",
-        "    runs-on: ${{ matrix.os }}",
-        "    strategy:",
-        "      fail-fast: false",
-        "      matrix:",
-        "        os: [ubuntu-24.04, macos-15]",
     )
     policy_valid = (
         jobs_valid
@@ -1117,17 +1109,40 @@ def _workflow_checks(
         and test_steps.get("Run test lane")
         == (f"        run: {CI_LANE_INVOCATION}",)
     )
-    platform_valid = (
-        jobs_valid
-        and platform_steps is not None
-        and tuple(platform_steps)
-        == ("Checkout", "Set up Python", "Run platform checks")
-        and _job_preamble(platform_block) == expected_platform_preamble
-        and platform_steps.get("Checkout") == expected_checkout
-        and platform_steps.get("Set up Python") == expected_policy_python
-        and platform_steps.get("Run platform checks")
-        == (f"        run: {CI_PLATFORM_SMOKE_INVOCATION}",)
-        and run_commands.count(CI_PLATFORM_SMOKE_INVOCATION) == 1
+
+    def valid_platform(
+        job: str, title: str, step: str, condition: str, invocation: str
+    ) -> bool:
+        if not jobs_valid or jobs is None:
+            return False
+        expected = (
+            "    name: " + title + " (${{ matrix.os }}, Python 3.12)",
+            "    if: ${{ " + condition + " }}",
+            "    needs: policy",
+            "    runs-on: ${{ matrix.os }}",
+            "    strategy:",
+            "      fail-fast: false",
+            "      matrix:",
+            "        os: [ubuntu-24.04, macos-15]",
+            "    steps:",
+            "      - name: Checkout",
+            *expected_checkout,
+            "      - name: Set up Python",
+            *expected_policy_python,
+            "      - name: " + step,
+            "        run: " + invocation,
+        )
+        actual = tuple(line for line in jobs[job].splitlines() if line.strip())
+        return actual == expected and run_commands.count(invocation) == 1
+
+    platform_valid = valid_platform(
+        "platform-smoke", "Platform checks", "Run platform checks",
+        "github.event_name != 'workflow_dispatch' || inputs.platform_only || !inputs.r3_only",
+        CI_PLATFORM_SMOKE_INVOCATION,
+    ) and valid_platform(
+        "r3-platform", "R3 checks", "Run R3 checks",
+        "github.event_name == 'workflow_dispatch' && !inputs.platform_only && inputs.r3_only",
+        CI_R3_PLATFORM_INVOCATION,
     )
     if (
         not policy_valid
@@ -1149,7 +1164,7 @@ def _workflow_checks(
         (
             "    if: ${{ always() && github.event_name == "
             f"'{RELEASE_CANDIDATE_EVENT}' "
-            "&& !inputs.platform_only && !inputs.compare_shards && !inputs.serial_diagnostic "
+            "&& !inputs.platform_only && !inputs.r3_only && !inputs.compare_shards && !inputs.serial_diagnostic "
             "}}"
         ),
         "    needs:",
@@ -1235,7 +1250,7 @@ def _valid_shard_job(job, block, checkout, setup_python):
     if job == "windows-shards":
         preamble = (
             "    name: Windows shard ${{ matrix.shard }} (Python ${{ matrix.python-version }})",
-            "    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.serial_diagnostic }}",
+            "    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.r3_only && !inputs.serial_diagnostic }}",
             "    needs: policy", *matrix, "        shard: [1, 2, 3]",
         )
         steps["Run ordered shard"] = ("        run: " + entry + " --shard ${{ matrix.shard }} " + version_args,)

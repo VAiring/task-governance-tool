@@ -9,7 +9,7 @@ published v0.10.0 artifact and its exact commit, tag, Release, archive,
 checksum, and Release body remain unchanged. This record also does not
 authorize installing or overwriting a Skill in any project.
 
-The current v0.13.0 candidate uses schema-v37 Evidence storage with the unchanged
+The current v0.13.0 candidate uses schema-v40 Evidence storage with the unchanged
 schema-v21 Runner gate protocol while preserving the published v0.10.0 identity and the fixed v0.13.0
 package boundary described below. Explicit `task edit --runner-plan-action`
 supports `replace`, `rebind`, `detach`, and `disable`; the first absent-Plan
@@ -39,7 +39,9 @@ and resume. Task outputs include ownership IDs and per-caller flags; unknown ide
 cannot acquire or complete work. This adds no normal-loop command.
 Schema v25 adds automatic actual-reviewer binding through existing read/save and
 submission, including direct reviewers without acquiring Task ownership. Its
-separate numerical schema 10 adds selected reconciliation with transaction-bound change tracking, retaining indexed attempt ordering, source locators, resumable history validation/publication and response-boundary attribution, incremental collection and deferred prefix
+separate numerical schema 11 adds integer dictionary references to the selected
+reconciliation introduced by schema 10, retaining transaction-bound change tracking,
+indexed attempt ordering, source locators, resumable history validation/publication and response-boundary attribution, incremental collection and deferred prefix
 audits, inclusive-turn attribution, the supervisor's
 all-ended decision turn, and immutable cycle-linked snapshots. Explicit Task audit
 adds a non-gating `usage` summary; normal show/context do not acquire it, and done
@@ -80,8 +82,8 @@ total LLM token or elapsed-time savings.
 | Item | Value |
 |---|---|
 | Package version | `0.13.0` |
-| SQLite schema | v37 |
-| Viewer snapshot | v4, accepting source schemas v5-v37 (v5 through v37) |
+| SQLite schema | v40 |
+| Viewer snapshot | v4, accepting source schemas v5-v40 (v5 through v40) |
 | Public command leaves | 24 |
 | Supported runtime | Python 3.12 or newer on Windows, Linux, and macOS (ordinary functions) |
 | Verified platform | Windows x86-64; Ubuntu 24.04 x86-64; macOS 15 Apple Silicon |
@@ -207,9 +209,8 @@ This preservation guarantee is limited to those four named paths. Release
 artifacts remain free of all `config/` content; that artifact exclusion does
 not extend byte preservation to unrecognized configuration files.
 
-For a Git-managed target project, the required taskgov ignore treatment is
-limited to generated project state, retained old state and the canonical Runner Plan. These narrow
-target-local rules are recommended:
+For a Git-managed target project, use these narrow target-local rules for
+generated project state, retained old state and the canonical Runner Plan:
 
 ```gitignore
 /.taskgov/
@@ -226,6 +227,12 @@ preservation and Git ignore are independent: taskgov adds no ignore requirement
 for `config/viewer.json`, `config/effort-advisory.json`, or
 `config/setup-features.json`. Non-Git governed
 directories are valid and do not require an ignore file.
+
+To prepare [Task work folders](setup-state-specification.md#task-work-folders)
+under Git, also exclude `/task-work/` or use an equivalent enclosing rule.
+Keep that directory and its contents untracked. Setup leaves Git configuration
+and ignore rules unchanged. Back up working materials separately and preserve
+them during upgrades.
 
 From the target-project root, preview setup before the explicit write:
 
@@ -251,6 +258,87 @@ python scripts/taskgov.py --repo <target-project> setup --json
 Omitting `--repo` selects the current directory and never re-roots it to an
 enclosing Git worktree. The target directory must exist, but it need not be a
 Git repository.
+
+### Managed Package Publication
+
+For an existing physical installation with activated `.taskgov/current/`
+state and a service that already supports the Runner launch guard, publish an
+approved update from a separately unpacked, verified release package:
+
+```powershell
+python -I -S -B <unpacked-release>/task-governance-tool/scripts/publish_deployment.py --repo <target-project>
+```
+
+Use `python3` on Linux/macOS. The command uses only that release's verified core
+and the one physical installation derived from the approved project. It leaves
+local configuration, adapters, retained package state, and the project
+database in place. It performs no Setup, migration, host trust change, or
+reconnection. Continue with the existing release Setup and service
+reconnection procedure.
+
+Each publisher verifies and copies the approved release into its own private
+workspace before acquiring the project transition lock. A publication becomes
+pending when that prepared directory reaches the fixed pending path. Under the
+lock, the publisher confirms the canonical
+project binding, installed core and free destinations, then replaces the core and
+verifies the installed result. It detaches the completed publication from the
+pending path under the lock and cleans its own workspace after releasing it.
+Concurrent publishers have separate workspaces and cannot remove each other's
+prepared or detached material. The delegated Runner uses that lock for its final
+comparison through native process creation. If publication wins, the old
+service cannot create a process. If creation wins, publication cannot change
+its compared package until native creation returns. A busy command reports
+`database_busy` without publishing. Retry it after the current holder releases
+the lock. An interrupted publication leaves a local pending marker that blocks
+delegated creation. Re-run the same command from the same release to resume or
+confirm the installed core. Preserve the pending material if it cannot be
+validated. An already-current release requires no replacement.
+Before opening a fresh publication, the command checks all incoming core file
+paths and their directory ancestors against the installed manifest's files
+and their ancestors after verifying both cores. An occupied unmanaged
+destination or an incoming file that would displace a retained directory
+reports `deployment_destination_occupied`. A failed core verification, such
+as an unlisted ordinary file, reports `deployment_unavailable`. Both preserve
+the existing entry and installed release. If publication resumes before moving
+any old core root, it restores the old manifest when needed and verifies the
+retained incoming core again before repeating the destination check under the
+same lock. The existing pending publication remains available
+for retry after an obstruction is resolved.
+If old or new roots have already moved, recovery verifies the retained manifest
+against its recorded identity and checks the retained core
+and all parts of the approved incoming core at their current physical locations
+before moving anything else. It rechecks remaining publication and local-data
+destinations and the combined post-publication entry count. Unknown entries in
+the retained publication workspace prevent automatic cleanup. A corrupt or obstructed publication retains its marker,
+the verified material still present, and any unrecognized entries.
+
+Publication carries forward unmanaged physical entries under the replaced
+core roots, including directories named with a `.pyc` suffix. Directory
+contents move with the directory. The publisher isolates an ordinary
+timestamp cache only when its complete bytes reproduce the current Python
+interpreter's standard unoptimized timestamp output from a verified Python
+source in the old manifest. The standard Python compiler reproduces the cache in
+the publisher's private workspace using the old canonical path and timestamp.
+Cache ownership is established from the old manifest and reproduced bytes.
+Other cache formats and unrecognized contents are preserved with the other
+local entries. Retired bytecode is part of transaction
+cleanup after the installed core is verified. Cleanup preserves file
+attributes shared by hard links. Entries the operating system declines to
+remove remain inside the ignored deployment workspace. Publication restores
+necessary parents before exposing the new manifest and resumes interrupted
+moves from the same publication. Release verification checks the exact managed
+core inventory and content. The separate preservation check determines which
+physical entries can be retained, where they can be restored without replacing
+another entry, and whether the resulting inventory fits. The combined core and retained entries must
+fit the package inventory limit. A case-only rename counts once when both names
+resolve to the same physical path. Publication checks the limit before moving the installed core and
+reports `deployment_unavailable` if the resulting inventory is too large.
+
+This guarantee covers this managed publication command for the same project.
+First installation, replacing a service without the launch guard, legacy state
+separation, paired rollback, source-tree updates, and direct file copies require
+quiescence of the affected service before changing its core. Follow the
+existing offline procedure for state separation and paired rollback.
 
 ## Setup And Upgrade Contract
 
@@ -287,10 +375,27 @@ prerequisite to reporting the limitation and ordinary turn end. Follow the
 no automatic restart, configuration/trust change or additional normal-loop
 diagnostic is authorized.
 
-Setup reports `schema_to=37` and `evidence_status` as `not_present`, `current`,
+Setup reports `schema_to=40` and `evidence_status` as `not_present`, `current`,
 `published`, or `repair_required`. Its ordered write vocabulary includes
 `evidence_projection_publish` after maintenance/binding and before
 `viewer_publish`; read-only preview plans it without writing.
+
+Check `task_folders` separately, including on upgrades. Explicit Setup can
+create the project's `task-work/` root and missing Task directories even
+when core state is current. If preparation is incomplete, retain the core
+result, address the reported cause and rerun Setup to fill the gaps.
+
+After [registration](task-operation-specification.md#registration-work-folders),
+check the same report for the newly registered Tasks. Use Setup to repair
+gaps without registering the Tasks again. Use the path from the selected
+Task's context for working materials. A displayed path alone does not
+confirm that the folder exists or grant permission to write.
+
+If using [ordinary Task preapproval](task-operation-specification.md#optional-ordinary-task-preapproval),
+review the new package's proposal before enabling it. Single and batch
+registration now include creating missing folders for those Tasks under an
+existing eligible work root. Existing hook pins do not authorize the new
+package. Installation does not update them or grant host trust.
 
 The current candidate uses governed-root `.taskgov/current/` state. Upgrading
 from package-local `state/` requires the explicit offline
@@ -371,9 +476,10 @@ second configuration file is created. Explicit setup options may select
 python .agents/skills/task-governance-tool/scripts/taskgov.py setup --backup-interval-minutes 60 --backup-generations 5 --json
 ```
 
-Omitted options preserve already configured values. A policy-only replay with
-omitted or equal values performs no write. Once enabled, maintenance has no
-public disable surface.
+Omitted options and values equal to the stored policy leave that policy
+unchanged. Explicit Setup can still create missing Task work folders when
+the core status is `already_setup`. Once enabled, maintenance has no public
+disable surface.
 
 Before migration, setup creates one validated managed backup while holding the
 shared fail-fast artifact lock. Migration from supported older schemas is
@@ -426,7 +532,7 @@ A failed migration backup prevents the migration.
 The immutable v0.10.0 release acceptance rehearsed the transition from the
 exact legacy v0.1.0/schema-v2 baseline to v0.10.0/schema v16. The current
 v0.13.0 candidate must separately rehearse that isolated baseline through
-schema v37, including schema-v17 Receipt/completion preservation, subject and
+schema v40, including schema-v17 Receipt/completion preservation, subject and
 provenance migration, capture-v0/fresh retargeting, 500/1,000 capacity,
 preserved Bundle-v1 and native Bundle-v2 projection recovery, backup recovery,
 and no-partial-write behavior before it can become a release.
@@ -445,7 +551,7 @@ continue to prove that release artifacts contain no `config/` content.
 
 Rollback restores one matched pre-migration package, database, and managed
 artifact set as a single compatibility point, then proves that the legacy
-package can read that restored state. Running old code against schema v37,
+package can read that restored state. Running old code against schema v40,
 reverse-migrating in place, mixing generations, or treating a Git checkout
 alone as rollback is unsupported. After cutover, a defect is handled by a
 forward fix and new candidate/version, not a force update, history rewrite,
@@ -533,7 +639,7 @@ published last, SQLite remains canonical, and JSON is never imported. Failure
 preserves the committed mutation and last-good index with one fixed warning.
 
 The Viewer is a self-contained, read-only `file://` projection under the
-ignored project state. Snapshot v4 accepts source schemas v5-v37 and includes
+ignored project state. Snapshot v4 accepts source schemas v5-v40 and includes
 the same bounded newest-first completion history as `task show --audit`; sources v5-v14
 receive an empty, legacy-incomplete history and sources v15-v22 use stored
 cycles. It omits internal event links,
@@ -707,7 +813,9 @@ provenance.
 ## Safety And Privacy
 
 After setup, ordinary Task operations record the requested changes in canonical
-project state. Explicit `task edit --runner-plan-action` may also write the
+project state. Registration may additionally prepare the new Tasks' work
+directories under the [fixed work root](setup-state-specification.md#task-work-folders).
+Explicit `task edit --runner-plan-action` may also write the
 canonical ignored Runner Plan for Task entry authoring. Explicit Setup
 optional-feature selection may separately save/apply its closed local choices
 and feature configs, including Runner
@@ -794,7 +902,7 @@ The current CI policy parallelizes all three base-lane jobs on pushes to
 and push `release` selections defer only the two closed wall-clock qualifier
 identities; their deterministic functional and capacity coverage remains.
 A release candidate requires an exact-ref manual `workflow_dispatch` with
-`platform_only`, `compare_shards` and `serial_diagnostic` omitted or false.
+`platform_only`, `r3_only`, `compare_shards` and `serial_diagnostic` omitted or false.
 Each Python version runs three Windows shards, including both timing qualifiers.
 Its coverage job checks actual outcomes and ordered IDs against that version's
 discovery. The `Full release-candidate gate` requires all six shards, both
@@ -807,8 +915,9 @@ or historical gate never satisfies a future candidate.
 
 The separate platform job checks CLI startup, common processing, and
 applicable artifact operations on Ubuntu 24.04 x86-64 and macOS 15 Apple Silicon
-with Python 3.12. Both hosts additionally run selected existing physical-install,
-ordinary Task completion, Evidence, Viewer, Backup, and recovery integration tests.
+with Python 3.12. Both hosts additionally run selected integration tests for
+physical installation, Task folder parent substitution, ordinary Task
+completion, Evidence, Viewer, Backup, and recovery.
 The asynchronous-backup runtime and real-process lifecycle suites are included.
 Both hosts additionally select the public Runner-to-completion/Evidence tests
 and existing Runner cleanup/pending/stale gate cases. Every test selected for
@@ -817,13 +926,16 @@ Legitimate OS-inapplicable skips remain allowed in the exhaustive Windows suite.
 An explicit manual `platform_only=true` runs only policy and platform checks; it skips the
 Windows full matrix and candidate gate and is not release qualification or a
 change to the published platform or Runner support boundary.
+Manual `r3_only=true` runs policy and only the isolated Runner and related
+CI checks on the same two hosts. Its jobs cannot supply the regular
+platform results required for a release.
 
 To reproduce discovery-order interactions between shards, select
 `serial_diagnostic=true`. Each Windows version executes the original `all`
 suite in one process. To compare elapsed and runner time, also run the same
 commit with `compare_shards=true` alone. Both diagnostic modes skip the
-candidate gate. Platform-only takes precedence over serial diagnosis and
-serial diagnosis over shard comparison.
+candidate gate. Platform-only takes precedence over the focused Runner
+checks, followed by serial diagnosis and then shard comparison.
 
 Candidate validation checks this CI policy and wiring locally only. It does not invoke
 `workflow_dispatch`, contact GitHub, or satisfy a later externally authorized
@@ -876,7 +988,7 @@ Schema v31 adds the explicit-Setup
 and identifies new Bundles as source 31 with the same formats and digest domains.
 Schema v32 added the non-unique combined-session lookup index. Schema v33 added
 own-review history and reverse-reference indexes. The current core schema is
-v37. Newly sealed Bundles record source 37 and retain Bundle format 4, index
+v40. Newly sealed Bundles record source 40 and retain Bundle format 4, index
 format 3, and the existing digest domains.
 The [storage contract](database-specification.md#collected-answer-persistence)
 preserves v0/v1 provenance and all older original/sidecar readers. Dedicated
@@ -884,11 +996,12 @@ answer collection remains separately opted in; host trust, observed initial
 binding/completeness and unavailable correction/follow-up capabilities retain
 their activation boundaries. No candidate note certifies unverified host support.
 Explicit setup advances
-the independent numerical store to schema 10 for selected reconciliation, indexed attempt ordering, retained source locators, resumable history validation/publication, response-boundary attribution, incremental collection and
+the independent numerical store to schema 11 for integer-key reconciliation,
+indexed attempt ordering, retained source locators, resumable history validation/publication, response-boundary attribution, incremental collection and
 deferred prefix audits, inclusive-turn and review-wait
 decision attribution and immutable usage publication. Lifecycle hooks require separate local approval
 and host trust; no setup side effect enables them.
-Viewer snapshot v4 accepts source schemas v5-v37 while exposing no
+Viewer snapshot v4 accepts source schemas v5-v40 while exposing no
 Evidence UI. That schema activation adds no Analyzer, network/model invocation,
 command leaf, or Skill trigger. The separate read-only `task context` leaf now
 combines ordinary selection and full detail without changing those gates.

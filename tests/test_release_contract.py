@@ -569,7 +569,7 @@ class ReleaseContractCheckerTests(unittest.TestCase):
         def relocate_candidate_condition(text: str) -> str:
             candidate = (
                 "    if: ${{ always() && github.event_name == "
-                "'workflow_dispatch' && !inputs.platform_only && !inputs.compare_shards && !inputs.serial_diagnostic }}\n"
+                "'workflow_dispatch' && !inputs.platform_only && !inputs.r3_only && !inputs.compare_shards && !inputs.serial_diagnostic }}\n"
             )
             changed = text.replace(
                 candidate,
@@ -614,7 +614,7 @@ class ReleaseContractCheckerTests(unittest.TestCase):
             (
                 "test_job_restricted_to_dispatch",
                 lambda text: text.replace(
-                    "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && inputs.serial_diagnostic) }}\n",
+                    "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && !inputs.r3_only && inputs.serial_diagnostic) }}\n",
                     "    if: github.event_name == 'workflow_dispatch'\n",
                     1,
                 ),
@@ -716,6 +716,38 @@ class ReleaseContractCheckerTests(unittest.TestCase):
 
             self.assertIn("required_file_missing", issue_codes(result))
 
+    def test_r3_dispatch_isolated(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        issues = []
+        _workflow_checks(workflow, issues)
+        self.assertEqual(issues, [])
+        for section, before, after, code in (
+            ("r3_only", "type: boolean", "type: string", "ci_event_policy_invalid"),
+            ("r3_only", "default: false", "default: true", "ci_event_policy_invalid"),
+            ("test", " && !inputs.r3_only", "", "ci_test_policy_wiring_invalid"),
+            ("platform-smoke", "inputs.platform_only || ", "", "ci_platform_invalid"),
+            ("platform-smoke", " || !inputs.r3_only", "", "ci_platform_invalid"),
+            ("release-candidate", " && !inputs.r3_only", "", "ci_candidate_gate_invalid"),
+            ("windows-shards", " && !inputs.r3_only", "", "ci_shard_wiring_invalid"),
+            ("r3-platform", "github.event_name == 'workflow_dispatch' && ", "", "ci_platform_invalid"),
+            ("r3-platform", "!inputs.platform_only && ", "", "ci_platform_invalid"),
+            ("r3-platform", " && inputs.r3_only", "", "ci_platform_invalid"),
+            ("r3-platform", "needs: policy", "needs: test", "ci_platform_invalid"),
+            ("r3-platform", "ubuntu-24.04, ", "", "ci_platform_invalid"),
+            ("r3-platform", ", macos-15", "", "ci_platform_invalid"),
+            ("r3-platform", 'python-version: "3.12"', 'python-version: "3.14"', "ci_platform_invalid"),
+            ("r3-platform", "persist-credentials: false", "persist-credentials: true", "ci_platform_invalid"),
+            ("r3-platform", "--r3-platform", "--platform-smoke", "ci_platform_invalid"),
+        ):
+            with self.subTest(section=section, before=before):
+                indent = 6 if section == "r3_only" else 2
+                prefix, marker, rest = workflow.partition(f"\n{' ' * indent}{section}:\n")
+                self.assertTrue(marker)
+                self.assertIn(before, rest)
+                issues = []
+                _workflow_checks(prefix + marker + rest.replace(before, after, 1), issues)
+                self.assertIn(code, {issue.code for issue in issues}, issues)
+
     def test_ci_platform_description_wording_can_change(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         original = (
@@ -813,7 +845,7 @@ class ReleaseContractCheckerTests(unittest.TestCase):
             ),
             (
                 "windows_only_for_initial_mode",
-                "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && inputs.serial_diagnostic) }}",
+                "    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && !inputs.r3_only && inputs.serial_diagnostic) }}",
                 "    if: ${{ inputs.platform_only == true }}",
                 "ci_test_policy_wiring_invalid",
             ),

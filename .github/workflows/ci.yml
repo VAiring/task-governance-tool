@@ -19,6 +19,10 @@ on:
         description: Run both ordered Windows suites for diagnosis (not a release candidate)
         type: boolean
         default: false
+      r3_only:
+        description: Run only R3 checks on Linux and macOS unless platform_only is selected
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -119,7 +123,7 @@ jobs:
 
   test:
     name: Windows tests (${{ matrix.lane }}, Python ${{ matrix.python-version }})
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && inputs.serial_diagnostic) }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.platform_only && !inputs.r3_only && inputs.serial_diagnostic) }}
     needs: policy
     runs-on: windows-latest
     strategy:
@@ -143,6 +147,7 @@ jobs:
 
   platform-smoke:
     name: Platform checks (${{ matrix.os }}, Python 3.12)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform_only || !inputs.r3_only }}
     needs: policy
     runs-on: ${{ matrix.os }}
     strategy:
@@ -167,7 +172,7 @@ jobs:
 
   release-candidate:
     name: Full release-candidate gate
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.compare_shards && !inputs.serial_diagnostic }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.r3_only && !inputs.compare_shards && !inputs.serial_diagnostic }}
     needs:
       - policy
       - windows-shards
@@ -217,7 +222,7 @@ jobs:
 
   windows-shards:
     name: Windows shard ${{ matrix.shard }} (Python ${{ matrix.python-version }})
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.serial_diagnostic }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.platform_only && !inputs.r3_only && !inputs.serial_diagnostic }}
     needs: policy
     runs-on: windows-latest
     strategy:
@@ -278,3 +283,28 @@ jobs:
 
       - name: Verify actual IDs against standard discovery
         run: python -B -m tools.windows_ci_shards --verify --python "${{ matrix.python-version }}" --results ci-results
+
+  r3-platform:
+    name: R3 checks (${{ matrix.os }}, Python 3.12)
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.platform_only && inputs.r3_only }}
+    needs: policy
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run R3 checks
+        run: python tools/test_lanes.py --repo . --r3-platform

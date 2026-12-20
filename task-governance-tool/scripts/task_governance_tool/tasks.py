@@ -10,6 +10,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,7 @@ class EditTaskResult:
     changed_fields: list[str]
     event: dict[str, Any] | None
     contract_write: dict[str, Any] | None = None
+    procedure_changed: bool = False
 
 
 TaskEditBasisPrecommitValidator = Callable[
@@ -242,6 +244,7 @@ class CompletionPlan:
     basis: CompletionBasis = field(repr=False)
     resolution: CompletionResolution
     finalization_basis: FinalizationBasis | None = field(default=None, repr=False)
+    before_native_write: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 def validate_task_input(
@@ -646,6 +649,19 @@ class _PreparedTaskAdd:
     normalized: dict[str, Any]
     contract_input: dict[str, Any]
     effort_preflight: Any
+    approved_procedure: Any = None
+
+
+def _registration_approver(connection: sqlite3.Connection, project: ProjectIdentity, runner_candidate: bool) -> Callable:
+    """Bind procedure validation to a single Task registration or batch."""
+    repo = Path(project.canonical_repo)
+    if runner_candidate:
+        from .runner_procedure_edit import registration_approver
+
+        return registration_approver(connection, repo)
+    from .verification_procedure import approve_verification_procedure
+
+    return partial(approve_verification_procedure, repo=repo)
 
 
 def _prepare_task_add(
@@ -653,12 +669,15 @@ def _prepare_task_add(
     project: ProjectIdentity,
     *,
     effort_profile: Any | None = None,
+    approve: Callable,
     **task_input: Any,
 ) -> _PreparedTaskAdd:
     from task_governance_tool.contracts import CONTRACT_ADD_STATUSES
     from task_governance_tool.contract_content import normalize_contract_input, split_contract_input
 
     task_input, contract_input = split_contract_input(task_input)
+    has_procedure = "verification_procedure" in task_input
+    raw_procedure = task_input.pop("verification_procedure", None)
     raw_status = task_input.get("status", "ready")
     if (
         contract_input
@@ -675,6 +694,11 @@ def _prepare_task_add(
     task_id = generate_id("tg_task")
     if contract_input:
         normalize_contract_input(contract_input, task_id=task_id, revision=1, initial=True)
+    approved_procedure = None
+    if has_procedure:
+        if not contract_input:
+            raise validation_error("invalid_argument", "a verification procedure requires a Task Contract", "verification_procedure")
+        approved_procedure = approve(raw_procedure, verification=normalized["verification"])
     from task_governance_tool.effort import prepare_task_transition
 
     effort_preflight = prepare_task_transition(
@@ -685,7 +709,7 @@ def _prepare_task_add(
         current_status=str(normalized["status"]),
         profile=effort_profile,
     )
-    return _PreparedTaskAdd(task_id, normalized, contract_input, effort_preflight)
+    return _PreparedTaskAdd(task_id, normalized, contract_input, effort_preflight, approved_procedure)
 
 
 def add_task(
@@ -693,11 +717,13 @@ def add_task(
     project: ProjectIdentity,
     *,
     effort_profile: Any | None = None,
+    runner_candidate: bool = False,
     database_target: DatabaseTarget | None = None,
     caller: CallerIdentity = CallerIdentity(None),
     **task_input: Any,
 ) -> AddTaskResult:
-    prepared = _prepare_task_add(connection, project, effort_profile=effort_profile, **task_input)
+    approve = _registration_approver(connection, project, runner_candidate)
+    prepared = _prepare_task_add(connection, project, effort_profile=effort_profile, approve=approve, **task_input)
     return _add_prepared_task(connection, project, prepared, effort_profile=effort_profile,
                               database_target=database_target, caller=caller)
 
@@ -707,6 +733,7 @@ def add_tasks(
     project: ProjectIdentity,
     *,
     task_inputs: list[dict[str, Any]],
+    runner_candidate: bool = False,
     effort_profile: Any | None = None,
     database_target: DatabaseTarget | None = None,
     caller: CallerIdentity = CallerIdentity(None),
@@ -714,8 +741,9 @@ def add_tasks(
     if not 1 <= len(task_inputs) <= TASK_BATCH_LIMIT:
         raise validation_error("invalid_argument", "Task batch requires 1 through 64 inputs")
     ensure_git_preflight_outside_transaction(connection)
+    approve = _registration_approver(connection, project, runner_candidate)
     prepared = [
-        _prepare_task_add(connection, project, effort_profile=effort_profile, **values)
+        _prepare_task_add(connection, project, effort_profile=effort_profile, approve=approve, **values)
         for values in task_inputs
     ]
     begin_task_write(connection, database_target, operation_local=True)
@@ -879,12 +907,29 @@ def _add_prepared_task(
                 task_id=task_id,
                 created_at=now,
             )
+        if prepared.approved_procedure is not None:
+            from task_governance_tool.verification_procedure import ResolvedProcedure
+            from task_governance_tool.verification_procedure_repository import record_approved_procedure
+
+            if schema_version < 39:
+                raise validation_error("migration_required", "run setup before recording a verification procedure")
+            if isinstance(prepared.approved_procedure, ResolvedProcedure):
+                from . import runner_procedure_store
+
+                runner_procedure_store.update(connection, project.project_id, task_id,
+                                              expected=None, approved=prepared.approved_procedure)
+            else:
+                record_approved_procedure(
+                    connection, project_id=project.project_id, task_id=task_id,
+                    approved=prepared.approved_procedure,
+                )
         event = create_task_event(
             connection,
             project_id=project.project_id,
             task_id=task_id,
             event_type="task_added",
-            summary="Task registered",
+            summary=("Task registered with an approved verification procedure"
+                     if prepared.approved_procedure is not None else "Task registered"),
             created_at=now,
         )
         record_task_transition(
@@ -1689,6 +1734,11 @@ def read_task_write_state(connection, project_id, task_id, caller, *, reject_don
 
 def read_mutation_basis(connection: sqlite3.Connection, project_id: str, task_id: str):
     """Capture Task content and its owner generation in the same short snapshot."""
+    task, owner, _ = _read_edit_basis(connection, project_id, task_id, with_procedure=False)
+    return task, owner
+
+
+def _read_edit_basis(connection, project_id, task_id, *, with_procedure):
     owns_read = not connection.in_transaction
     try:
         if owns_read:
@@ -1696,9 +1746,16 @@ def read_mutation_basis(connection: sqlite3.Connection, project_id: str, task_id
         row = fetch_stored_task_row(connection,
             "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, task_id))
         if row is None:
-            return None, None
+            return None, None, None
         with _validated_task_facts(connection, [row], project_id=project_id) as facts:
-            return row_to_internal_task(row), facts.ownership(connection, project_id, task_id)
+            task = row_to_internal_task(row)
+            procedure = None
+            if with_procedure:
+                from .runner_procedure_store import read
+
+                facts.contract(connection, project_id, task)
+                procedure = read(connection, project_id, task_id)
+            return task, facts.ownership(connection, project_id, task_id), procedure
     finally:
         if owns_read and connection.in_transaction:
             connection.rollback()
@@ -2411,7 +2468,8 @@ def reopen_done_task(
         database_target=database_target,
         operation_local=operation_local,
     )
-    if locked_existing["status"] != "done":
+    if (locked_existing["status"] != "done"
+        or locked_existing["review_target_generation"] != existing["review_target_generation"]):
         raise TaskRepositoryError(
             "invalid_argument",
             "task changed concurrently; retry the reopen against current state",
@@ -2523,6 +2581,8 @@ def reopen_done_task(
         note=None,
     )
 
+    from .review_effect_scope import mark_retiring_target
+    mark_retiring_target(database_target, existing, reopened)
     with _task_write_savepoint(connection):
         if latest_cycle is None:
             latest_cycle = insert_completion_cycle_locked(
@@ -2593,6 +2653,7 @@ def _seal_native_completion_locked(
     proposed_done: dict[str, Any],
     recorded_at: str,
     runner_selection: VerificationRunnerGateSelection | None,
+    before_native_write: Callable[[], None] | None = None,
 ) -> str:
     """Seal current native evidence inside the caller's writer and savepoint.
 
@@ -2786,6 +2847,8 @@ def _seal_native_completion_locked(
         cycle=cycle,
         completion_reference=completion_reference_row,
     )
+    if before_native_write is not None:
+        before_native_write()
     persist_evidence_reference_locked(
         connection,
         reference=completion_reference_row,
@@ -2942,6 +3005,23 @@ def _seal_native_completion_locked(
     return completion_cycle_id
 
 
+def is_reopen_edit(edit_input: dict[str, Any]) -> bool:
+    """Identify the exact reopen input before validating the reason and owner."""
+    status = edit_input.get("status")
+    return (set(edit_input) == {"status", "reopen_reason"}
+            and isinstance(status, str) and status.strip() == "in_progress")
+
+
+_REVIEW_AUTHORITY_FIELDS = frozenset({"title", "description", "verification", "verification_not_required_reason", "review_tier"})
+
+
+def may_retire_review_target(edit_input: dict[str, Any]) -> bool:
+    from .contract_content import CONTRACT_INPUT_FIELDS
+    return (is_reopen_edit(edit_input) or "verification_procedure" in edit_input
+            or not _REVIEW_AUTHORITY_FIELDS.isdisjoint(edit_input)
+            or any(field in edit_input for field in CONTRACT_INPUT_FIELDS))
+
+
 def edit_task(
     connection: sqlite3.Connection,
     project: ProjectIdentity,
@@ -2955,6 +3035,9 @@ def edit_task(
     basis_precommit_validator: TaskEditBasisPrecommitValidator | None = None,
     caller: CallerIdentity = CallerIdentity(None),
     observed_ownership: task_ownership.OwnershipBasis | None = None,
+    before_completion_reservation: Callable[[], Any] | None = None,
+    runner_candidate: bool = False,
+    selection_action: str | None = None,
     **edit_input: Any,
 ) -> EditTaskResult:
     from task_governance_tool.effort import (
@@ -2963,7 +3046,11 @@ def edit_task(
     )
 
     normalized_task_id = validate_task_id(task_id)
-    existing, ownership_basis = read_mutation_basis(connection, project.project_id, normalized_task_id)
+    procedure_fields = {"verification_procedure", "verification", "verification_not_required_reason"}
+    with_procedure = runner_candidate and (selection_action is not None or not procedure_fields.isdisjoint(edit_input))
+    existing, ownership_basis, expected_procedure = _read_edit_basis(
+        connection, project.project_id, normalized_task_id, with_procedure=with_procedure,
+    )
     if existing is None:
         raise TaskRepositoryError("not_found", "task was not found")
     if observed_ownership is not None and observed_ownership != ownership_basis:
@@ -2975,13 +3062,7 @@ def edit_task(
         caller.require()
         raise validation_error("task_not_owned", "resume the task before changing it")
     if existing["status"] == "done":
-        raw_status = edit_input.get("status")
-        exact_reopen_candidate = (
-            set(edit_input) == {"status", "reopen_reason"}
-            and isinstance(raw_status, str)
-            and raw_status.strip() == "in_progress"
-        )
-        if exact_reopen_candidate:
+        if selection_action is None and is_reopen_edit(edit_input):
             reopen_input = validate_task_edit_input(**edit_input)
             effort_preflight = prepare_task_transition(
                 connection,
@@ -3006,10 +3087,25 @@ def edit_task(
             return reopened
         reject_done_task_write(existing)
 
+    procedure_change = None
+    procedure_changed = False
+    if with_procedure:
+        from .runner_procedure_edit import prepare
+
+        procedure_change = prepare(connection, Path(project.canonical_repo), existing,
+                                   edit_input, action=selection_action, expected=expected_procedure)
+    elif selection_action is not None:
+        raise validation_error("invalid_argument", "selection is unavailable")
+    has_procedure = "verification_procedure" in edit_input
+    raw_procedure = edit_input.pop("verification_procedure", None)
+
     from task_governance_tool.contracts import edit_contract
     from task_governance_tool.contract_content import split_contract_input
 
     edit_input, contract_input = split_contract_input(edit_input)
+    if has_procedure and ((contract_input and selection_action is None)
+                          or str(edit_input.get("status", "")).strip() in {"cancelled", "done", "paused"}):
+        raise validation_error("invalid_argument", "record the procedure on an eligible Task without changing its Contract", "verification_procedure")
     if completion_plan is not None:
         if contract_input or str(edit_input.get("status", "")).strip() != "done":
             raise TaskRepositoryError(
@@ -3059,6 +3155,14 @@ def edit_task(
             operation_local=operation_local,
         )
         with _task_write_savepoint(connection):
+            if runner_candidate and selection_action is None:
+                # A plain revision serializes on the locked Contract, including replays.
+                from .runner_procedure_edit import Change
+                from .runner_procedure_store import read
+
+                procedure_change = Change(read(connection, project.project_id, normalized_task_id))
+            elif procedure_change is not None:
+                reject_concurrent_edit_base_change(existing, locked_existing, completing=False)
             result = edit_contract(
                 connection,
                 project,
@@ -3066,10 +3170,20 @@ def edit_task(
                 caller_edit_input=edit_input,
                 contract_input=contract_input,
                 basis_precommit_validator=basis_precommit_validator,
+                database_target=database_target,
                 caller=caller,
                 ownership_basis=ownership_basis,
             )
+            if procedure_change is not None and (result.event is not None or selection_action is not None):
+                procedure_changed = procedure_change.apply(
+                    connection, locked_existing,
+                    dict(result.task, current_contract_revision=result.contract_write.revision),
+                )
             if result.event is not None:
+                if not runner_candidate and current_schema_version(connection) >= 39:
+                    from task_governance_tool.verification_procedure_repository import invalidate_approved_procedure
+
+                    invalidate_approved_procedure(connection, project.project_id, normalized_task_id)
                 record_task_transition(
                     connection,
                     project,
@@ -3085,9 +3199,11 @@ def edit_task(
                 changed_fields=result.changed_fields,
                 event=result.event,
                 contract_write=result.contract_write.to_dict(),
+                procedure_changed=procedure_changed,
             )
 
-    normalized = validate_task_edit_input(**edit_input)
+    normalized = ({} if (has_procedure or selection_action) and not edit_input
+                  else validate_task_edit_input(**edit_input))
     provided_fields = set(normalized)
     reopen_reason = normalized.pop("reopen_reason", None)
     review_tier_change_reason = normalized.pop("review_tier_change_reason", None)
@@ -3120,8 +3236,32 @@ def edit_task(
         updated[field] = value
     authority_changed = any(
         updated.get(field) != existing.get(field)
-        for field in ("title", "description", "verification", "verification_not_required_reason", "review_tier")
+        for field in _REVIEW_AUTHORITY_FIELDS
     )
+    verification_changed = updated["verification"] != existing["verification"]
+    approved_procedure = None
+    if procedure_change is not None:
+        authority_changed = authority_changed or procedure_change.changes_approval
+    elif has_procedure:
+        from task_governance_tool.reviews import read_review_target_authority_basis
+        from task_governance_tool.verification_procedure import approve_verification_procedure
+        from task_governance_tool.verification_procedure_repository import read_approved_procedure
+
+        if current_schema_version(connection) < 39:
+            raise validation_error("migration_required", "run setup before recording a verification procedure")
+        if int(existing["current_contract_revision"]) <= 0 or updated["status"] in {"cancelled", "done", "paused"}:
+            raise validation_error("invalid_argument", "a verification procedure requires an eligible Task Contract", "verification_procedure")
+        approved_procedure = approve_verification_procedure(
+            raw_procedure, repo=Path(project.canonical_repo), verification=updated["verification"],
+        )
+        if not authority_changed and int(existing["review_target_generation"]) > 0:
+            current = read_review_target_authority_basis(connection, project, normalized_task_id)
+            previous_procedure = read_approved_procedure(
+                connection, project_id=project.project_id, task_id=normalized_task_id,
+                contract_revision=existing["current_contract_revision"],
+                criterion_id=current.verification_criterion_id,
+            )
+            authority_changed = previous_procedure != approved_procedure
     authority_changed_after_target = (
         authority_changed and int(existing["review_target_generation"]) > 0
     )
@@ -3395,19 +3535,29 @@ def edit_task(
         current_status=str(updated["status"]),
         profile=effort_profile,
     )
+    completion_effect = before_completion_reservation() if completing and before_completion_reservation else None
     locked_existing = lock_and_reread_edit_owner(
         connection,
         project,
         normalized_task_id,
         database_target=database_target,
-        completing=status_was_provided and updated["status"] == "done",
+        completing=completing,
         operation_local=operation_local,
     )
     reject_concurrent_edit_base_change(
         existing,
         locked_existing,
-        completing=(status_was_provided and updated["status"] == "done"),
+        completing=completing,
     )
+    if procedure_change is not None:
+        from .contracts import read_current_contract
+
+        read_current_contract(
+            connection, project_id=project.project_id, task_id=normalized_task_id,
+            current_revision=locked_existing["current_contract_revision"], pointer_validated_in_snapshot=True,
+        )
+    if completion_effect is not None and (locked_existing["review_target_generation"] or locked_existing["review_target_kind"]):
+        completion_effect.mark(locked_existing["review_target_generation"])
     if completion_plan is not None:
         locked_basis = capture_completion_basis(
             connection,
@@ -3463,6 +3613,8 @@ def edit_task(
     if updated.get("verification_not_required_reason") != existing.get("verification_not_required_reason"):
         changed_fields.append("verification_not_required_reason")
     recorded_markers = []
+    if approved_procedure is not None or (procedure_change and procedure_change.changes_approval):
+        recorded_markers.append("approved verification procedure")
     if evidence_marker is not None:
         recorded_markers.append(evidence_marker)
     if verification_complete:
@@ -3472,6 +3624,15 @@ def edit_task(
     if basis_precommit_validator is not None:
         basis_precommit_validator(locked_existing, updated)
     if not changed_fields and add_note is None and not recorded_markers:
+        if procedure_change is not None and (has_procedure or selection_action):
+            if ownership_basis is not None:
+                task_ownership.require_mutation(connection, ownership_basis, caller)
+            with _task_write_savepoint(connection):
+                procedure_changed = procedure_change.apply(connection, locked_existing, updated)
+                return EditTaskResult(
+                    task=task_ownership.project_tasks(connection, [row_to_task(locked_existing)], caller)[0],
+                    changed_fields=[], event=None, procedure_changed=procedure_changed,
+                )
         if ownership_basis is not None and set(edit_input) == {"status"} and existing["status"] == updated["status"] == "review_pending":
             task_ownership.require_mutation(connection, ownership_basis, caller)
             return EditTaskResult(
@@ -3516,6 +3677,8 @@ def edit_task(
         affected_lanes.add(str(updated["lane"]))
     event: dict[str, Any] | None = None
     task: dict[str, Any] | None = None
+    from .review_effect_scope import mark_retiring_target
+    mark_retiring_target(database_target, locked_existing, updated)
     with _task_write_savepoint(connection):
         completion_cycle_id: str | None = None
         if ownership_basis is not None and completing:
@@ -3542,6 +3705,7 @@ def edit_task(
                     if completion_plan is not None
                     else compatibility_runner_selection
                 ),
+                before_native_write=completion_plan.before_native_write if completion_plan is not None else None,
             )
 
         if ownership_basis is not None:
@@ -3577,6 +3741,19 @@ def edit_task(
                 task_id=normalized_task_id,
                 created_at=now,
             )
+        if procedure_change is not None:
+            procedure_changed = procedure_change.apply(connection, locked_existing, updated)
+        elif approved_procedure is not None:
+            from task_governance_tool.verification_procedure_repository import record_approved_procedure
+
+            record_approved_procedure(
+                connection, project_id=project.project_id, task_id=normalized_task_id,
+                approved=approved_procedure,
+            )
+        elif verification_changed and current_schema_version(connection) >= 39:
+            from task_governance_tool.verification_procedure_repository import invalidate_approved_procedure
+
+            invalidate_approved_procedure(connection, project.project_id, normalized_task_id)
         invalid_task_id = first_out_of_order_advanced_task(
             connection,
             project_id=project.project_id,
@@ -3618,7 +3795,8 @@ def edit_task(
             occurred_at=now,
             preflight=effort_preflight,
         )
-    return EditTaskResult(task=task, changed_fields=changed_fields, event=event)
+    return EditTaskResult(task=task, changed_fields=changed_fields, event=event,
+                          procedure_changed=procedure_changed)
 
 
 def complete_task(

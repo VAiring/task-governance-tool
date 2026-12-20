@@ -58,13 +58,14 @@ def _terminal(turn) -> bool:
 
 class DirectProbe:
     def __init__(self, repository_path: Path, current_binding, host_factory, clock,
-                 *, cycle_seconds: float = 10, join_seconds: float = 40, diagnostic_scope=None):
+                 *, cycle_seconds: float = 10, join_seconds: float = 40, diagnostic_scope=None, effect_scope=None,
+                 effect_stopping=None):
         if (not callable(current_binding) or not callable(host_factory) or not callable(clock)
                 or type(cycle_seconds) not in (int, float) or not 0 < cycle_seconds <= 30
                 or type(join_seconds) not in (int, float) or not 0 < join_seconds <= 60):
             raise DirectError("invalid_configuration")
         self.wait = ReviewWaitRepository(repository_path)
-        self.repository = DirectRepository.for_wait(repository_path)
+        self.repository = DirectRepository.for_wait(repository_path, effect_scope=effect_scope, stopping=effect_stopping)
         self.current_binding, self.host_factory, self.clock = current_binding, host_factory, clock
         self._cycle, self._join = cycle_seconds, join_seconds
         self._stop = threading.Event()

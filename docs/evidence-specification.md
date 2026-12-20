@@ -172,7 +172,7 @@ and projection-generation advance. Schema v20 and the marker-zero schema-v21
 baseline instead insert one version-2 Bundle whose basis is
 `caller_attestation` with the qualifying Receipt for nonempty verification or
 `not_required` with no Receipt for trimmed-empty verification, and its Runner
-observation is null. Schema-v29 and later writers, including current schema v37, require an explicit Task
+observation is null. Schema-v29 and later writers, including current schema v40, require an explicit Task
 waiver reason for the not-required branch and additionally
 admits the exact qualifying schema-v21-protocol `runner_observation` branch, reusing its
 existing Runner Reference and criterion link as Bundle members. The sole partial
@@ -197,7 +197,7 @@ domain, bytes, and digest are unchanged.
 
 Evidence JSON is a deterministic one-way SQLite projection. Canonical sorted-key compact UTF-8 JSON uses integer-only JSON values where numeric, preserves valid Unicode without normalization, and ends each file with one LF. A schema-v20-through-v29 index uses envelope `format_version=2`, digest domain `taskgov-evidence-index-v2\0`, and adds exactly nullable `bundle_format_version` to each entry: null for `legacy_unknown`, 1 for a preserved v1 Bundle, 2 for a native v2 Bundle, and 3 for a validated continuation Bundle. Native entries reference `bundles/<completion-evidence-bundle-id>.json`; the projection may therefore reference preserved source-19/v1 and source-20/21/22/23/24/25/26/27/28/v2 Bundles alongside new source-29/v2 or v3 Bundles without rewriting existing payload bytes or digests. The index reports its actual database source schema. Pre-v19 entries are `legacy_unknown` with null Bundle/file fields.
 The index includes every cycle, is ordered by Task ID, ordinal, and cycle ID, and is capped at 100,000 entries and 64 MiB without truncation. Publication flushes immutable Bundle files and atomically replaces `index.json` last; SQLite remains canonical, unreferenced files are ignored, and JSON is never imported or used to repair the database.
-Contention or failure preserves the last-good index and committed Task result, leaves projection due, and adds only `evidence_projection_deferred` or `evidence_projection_failed`. Setup is the sole explicit repair; doctor only reports stored projection facts. Evidence JSON exposes no Evidence command, custom path, Viewer field/UI, browser launch, server, watcher, or network action and invokes neither Analyzer nor Runner. A current schema-v37 Runner-backed Bundle, like its schema-v29/v30/v31 predecessors, projects only the already-sanitized stored observation under the [shared Runner protocol](specification.md#schema-v21-persistence-compatibility-and-shared-runner-protocol); publication adds no normal-loop call.
+Contention or failure preserves the last-good index and committed Task result, leaves projection due, and adds only `evidence_projection_deferred` or `evidence_projection_failed`. Setup is the sole explicit repair; doctor only reports stored projection facts. Evidence JSON exposes no Evidence command, custom path, Viewer field/UI, browser launch, server, watcher, or network action and invokes neither Analyzer nor Runner. A current schema-v40 Runner-backed Bundle, like its schema-v29/v30/v31 predecessors, projects only the already-sanitized stored observation under the [shared Runner protocol](specification.md#schema-v21-persistence-compatibility-and-shared-runner-protocol); publication adds no normal-loop call.
 
 <a id="assurance-evidence-references-and-finding-snapshots"></a>
 
@@ -569,6 +569,17 @@ older provenance or changing Reference attribution. Actual model, Skill and meth
 values and free-text checks cannot fill these unknowns. Assurance remains an
 attestation; observation does not authenticate identity, review quality or truth.
 
+For a worker-launched initial review, all three host observation sources name
+`codex-app-server-worker-review` version two. The verified reviewer and first
+turn correspond to the slot's durable launch intent under the attempt selected
+by the published preparation. Registration verifies this relation before
+recording the Receipt. The answer and terminal
+observations identify that reviewer's response to the issued request. The
+original, Receipt and any retained capture preserve this source when read from
+a later continuation. The parent session identifies the Task owner, while
+the adapter identifies who launched the reviewer. Existing source labels,
+producer version and digest domains retain their meaning.
+
 A legacy reviewer's new collected continuation may derive future dedication
 from an explicit saved migration declaration rather than native initial-child
 proof. Its tracking observation still makes no historical dispatch claim.
@@ -582,7 +593,7 @@ provenance}`. Target contains the existing five fields; provenance excludes only
 its random ID and digest. Old v0 absence, v1 assertion bytes/domains, null
 not-required provenance, and already sealed Bundles retain their exact meaning.
 
-Source-30, source-31, source-32, source-33, source-34, source-35, source-36 and source-37 Bundles use integer format/version four and domain
+Source-30, source-31, source-32, source-33, source-34, source-35, source-36, source-37, source-38, source-39 and source-40 Bundles use integer format/version four and domain
 `taskgov-completion-evidence-bundle-v4\0`. They retain format-three root members,
 including mandatory `review_continuation_basis`, which is null without a
 continuation. A non-null value is graph version two: exactly graph-one fields
@@ -624,7 +635,7 @@ or invalidate an otherwise unchanged sealed Bundle. This native completeness
 check does not give the independent public Reader unavailable initial-source
 registration history.
 
-Source-30, source-31, source-32, source-33, source-34, source-35, source-36 and source-37 Evidence indexes use envelope format three and digest domain
+Source-30, source-31, source-32, source-33, source-34, source-35, source-36, source-37, source-38, source-39 and source-40 Evidence indexes use envelope format three and digest domain
 `taskgov-evidence-index-v3\0`; entry fields remain those of index two, with
 `bundle_format_version` additionally admitting four. Indexes may reference
 preserved Bundle versions one through three without rewriting them. Old index
@@ -649,6 +660,7 @@ Source 36 retains the same formats and domains after the
 [Viewer Finding lookup migration](database-specification.md#schema-v36-viewer-finding-lookup).
 Source 37 also retains those formats and domains after the
 [Evidence Reference lookup migration](database-specification.md#evidence-reference-source-lookup).
+Source 38 keeps the same Bundle and index formats. Its [commit subject reference](database-specification.md#integrated-subject-reference) stays in the private artifact manifest.
 
 ## Evidence Interpretation And Retired Analyzer Boundary
 
@@ -671,3 +683,39 @@ rules. It does not authenticate authors, prove source-code correctness, or
 establish freshness against SQLite. No runtime reader, report schema, renderer,
 citation-generation subsystem, or future Reporting adapter is retained. Any
 later non-test reader path requires a separate product decision.
+
+## Conditional Runner Provenance
+
+For [R3 and the integrated cutover](automatic-completion-redesign-plan.md#runner-redesign)
+bind the new Runner observation to its exact target and captured verification
+basis with a versioned reference to the resolved procedure digest, captured
+execution policy and manifest-bound Runner implementation. Preserve the
+launch state, outcome, reason and step accounting. The reference must remain
+verifiable after the current procedure changes. Exclude command bodies,
+arguments, output and private paths. No unrelated project Plan digest
+participates in new evidence.
+
+For the isolated candidate replace the five physical Plan fields in the
+Runner source projection with `procedure_version` (integer 3),
+`procedure_digest` (canonical approved steps), `binding_digest` (the
+captured Task selection) and `grant_revision` (the project choice at
+capture). Use the same four values in the resolution. Each digest has
+the existing labeled SHA-256 form. The revision is the Setup-issued
+32-character lowercase hexadecimal value. Reject a mixed projection,
+a legacy policy with these fields or a procedure policy without them.
+The two captured change identifiers establish what authorized the run.
+Apply the [current completion decision](review-completion-specification.md#conditional-verification-decision)
+separately when using the result.
+
+The [fixed Python executable](runner-execution-specification.md#run-limits-and-results)
+is transient. Store no interpreter identity for any outcome. Keep
+`runtime_digest` null in the resolution and in every projection that
+defines the field. Writers and readers reject a non-null value or omission
+of a required field. Null conveys no launch or success information.
+
+Preserve previous reference and Bundle bytes, domains, accounting scopes
+and readers. Distinguish new CPU policies from old identities. Reject
+unknown versions, missing binding data and cross-policy substitution.
+Require matching writer and independent-reader fixtures for old and new
+formats before activation. Existing Verification Receipt retention stays
+unchanged.

@@ -46,7 +46,10 @@ class _CollectedReader:
     def source(self, value, operation, version=1):
         value=self.obj(value,"adapter version operation")
         self.number(value["version"],version,version)
-        self.need(value["adapter"] == "codex-app-tools-review-answer" and value["operation"] == operation)
+        self.need(value["operation"] == operation)
+        self.need(value["adapter"] == "codex-app-tools-review-answer" or
+                  version == 2 and value["adapter"] == "codex-app-server-worker-review" and
+                  operation in ("reviewer_tracking", "answer_observation", "terminal_observation"))
 
     def assignment(self, value):
         value=self.obj(value,"kind review_profiles review_lenses requested_model requested_effort requested_skill context_relation")
@@ -141,6 +144,12 @@ class _CollectedReader:
         self.original(value["original"]);self.number(value["attempt"],0,1)
         self.need(value["terminal"]=="completed")
         self.source(value["answer_source"],"answer_observation",basis["version"]);self.source(value["terminal_source"],"terminal_observation",basis["version"])
+        adapter = binding["binding_source"]["adapter"]
+        self.need(value["answer_source"]["adapter"] == value["terminal_source"]["adapter"] == adapter)
+        if adapter == "codex-app-server-worker-review":
+            self.need(basis["route"] == "integrated" and window["kind"] == "initial")
+            self.pattern(window["dispatch_id"], r"tg_review_launch_[0-9a-f]{32}")
+            self.need(identity["turn_id"] == window["boundary_turn_id"])
         correction=value["correction_binding"]
         if tracking:
             self.need(value["attempt"]==0 and correction is None)
@@ -173,6 +182,7 @@ def validate_collected_provenance(value, project_id, task_id, target, receipt, a
     version=source["version"];c.number(version,1,2)
     if version==2:c.need(h["attempt"]==0)
     for field,operation in (("binding_source","reviewer_tracking" if version==2 else "dispatch_binding"),("answer_source","answer_observation"),("terminal_source","terminal_observation")):c.source(h[field],operation,version)
+    c.need(h["answer_source"]["adapter"] == h["terminal_source"]["adapter"] == source["adapter"])
     for field in ("model","skill","methods"):
         fact=c.obj(h[field],"state value source")
         c.need(fact==dict(state="unknown",value=None,source=None))
@@ -551,6 +561,8 @@ def validate_graph(payload, api):
             session=sessions.get((rid,))
             if session is None or session["session_id"]!=host["reviewer_session_id"] or session["binding_source"]!="handoff" or session["original_result_digest"]!=provenance["answer_attestation"]["original"]["digest"][7:]:bad()
             cid=judgments[(rid,)]["continuation_id"]
+            if host["binding_source"]["adapter"] == "codex-app-server-worker-review" and cid is not None:
+                bad()
             if cid is not None:
                 if host["preparation_id"]!=continuations[(cid,)]["preparation_id"]:bad()
                 if continuations[(cid,)]["state"]=="superseded" and rid not in consumed:bad()

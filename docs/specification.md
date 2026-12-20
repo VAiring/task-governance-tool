@@ -2,15 +2,15 @@
 
 Status: The immutable published product remains v0.10.0/schema v16/Viewer v4
 sources v5-v16/20 leaves; its identity is fixed in `docs/release-install.md`.
-The current unpublished candidate is v0.13.0 with SQLite schema v37, Viewer
-snapshot v4 accepting source schemas v5-v37, and 24 public command leaves.
+The current unpublished candidate is v0.13.0 with SQLite schema v40, Viewer
+snapshot v4 accepting source schemas v5-v40, and 24 public command leaves.
 Its supported behavior includes tool-owned Verification Receipt subjects,
 versioned Review provenance, immutable Evidence References and completion
 Bundles, deterministic Evidence JSON, and the explicitly opted-in trusted-local
 verification Runner with a closed manual fallback. Schema v20 remains a
 supported migration source and
 audit-only Runner lineage; only fresh gate-eligible evidence under the unchanged
-schema-v21 protocol retained by schema v37 may
+schema-v21 protocol retained by schema v40 may
 satisfy the Runner branch. Select-Split-Merge-Register is active only as
 Skill instruction-layer guidance. Completed execution narrative belongs only in
 indexed history, and
@@ -75,10 +75,15 @@ The tool is offline by default. It never creates or changes target-project
 source, branches, tags, PRs or Issues. The sole local Git write exception is
 the explicitly invoked [integrated finalization](review-completion-specification.md#integrated-review-finalization)
 of an already authorized fixed snapshot on its existing branch. Ordinary
-commands retain read-only Git subprocesses only for the exact
-[validation and review operations](review-completion-specification.md#git-snapshot-and-target-binding). Explicit setup may create the
-canonical ignored project-local state and generated Viewer; successful
-business mutations may perform the opted-in bounded post-commit maintenance
+commands retain read-only Git subprocesses for the exact
+[validation and review operations](review-completion-specification.md#git-snapshot-and-target-binding)
+and the [work folder checks](setup-state-specification.md#task-work-folders).
+Explicit setup may create the canonical ignored project-local state, the
+generated Viewer and [Task work folders](setup-state-specification.md#task-work-folders).
+After authorized [registration](task-operation-specification.md#registration-work-folders)
+commits, Taskgov may create only the newly registered Tasks' missing directories
+under the prepared work root.
+Successful business mutations may perform the opted-in bounded post-commit maintenance
 defined below, including one due asynchronous backup opportunity for the existing
 project MCP service. One explicit
 `task edit --runner-plan-action` invocation may
@@ -98,6 +103,22 @@ uses only its separately authorized same-parent notification operations.
 Its separately invoked [reviewer workspace](review-completion-specification.md#optional-reviewer-verification-workspace)
 may restore fixed Git source into an exclusive OS temporary directory and
 clean that owned copy; it never executes target code or grants execution trust.
+
+### Trusted-Local Filesystem Threat Model
+
+Taskgov must handle ordinary local races, mistakes, crashes and accidental
+path changes. Each operation retains its specific requirements for authorized
+locations, physical identity, link rejection, revalidation and write limits.
+
+Defense against deliberate time-of-check to time-of-use (TOCTOU) attacks is
+outside the product requirements. This includes a local process deliberately
+timing a change to redirect a checked path before use. This exclusion grants
+no additional permission to write or to ignore a detected change.
+
+When assessing a race, identify the operation, the competing action and the
+required result. A failure possible during ordinary concurrent use or a
+violation of an explicit safeguard remains in scope even if the same timing
+could be induced deliberately.
 
 ## Package, Runtime, And Generated State
 
@@ -156,9 +177,12 @@ content. The fixed generated targets are:
 <governed-project>/.taskgov/current/verification-runner/
 <governed-project>/.taskgov/diagnostics/sqlite/
 <governed-project>/.taskgov/diagnostics/logger/
+<governed-project>/.taskgov/package-deployment/
 ```
 
 The governed project's `.taskgov/` is the generated-state and Git-ignore boundary.
+Managed package updates keep their operational state in
+[`package-deployment/`](release-install.md#managed-package-publication).
 The separate numerical store is described in the
 [usage persistence contract](database-specification.md#numerical-usage-store).
 It is not a Task authority or completion gate. Optional
@@ -175,6 +199,11 @@ An effective enclosing rule is also valid. Broad `*.sqlite`, `*.sqlite3`, or
 state, export, and output paths do not exist in taskgov; the separate caller-owned
 review transport helper accepts only its explicitly bounded JSON paths. Path injection is an
 internal test/service seam only.
+
+The separate `task-work/` directory holds project-owned working materials.
+Its [shared checks](setup-state-specification.md#task-work-folders) protect
+the fixed location independently of the state preflight. The contents stay
+outside generated state, database backups and release artifacts.
 
 The physical package and its supported local `config/` files listed in the
 [installation contract](release-install.md#supported-installation) stay in
@@ -324,15 +353,15 @@ Current success-data projections are:
 
 | Command | Data keys |
 |---|---|
-| single `task.add` | `task`, `event`, `context_preparation`, plus `contract_write` only when Contract input was supplied |
-| `task.add --from-stdin` | `tasks`, one `context_preparation`; input-indexed Task/event results with optional `contract_write` |
+| single `task.add` | `task`, `event`, `task_folders`, `context_preparation`, plus `contract_write` only when Contract input was supplied |
+| `task.add --from-stdin` | `tasks`, one `task_folders` report and one `context_preparation` for the batch, with input-indexed Task/event results and optional `contract_write` |
 | `task.list` | `tasks`, `count`, `limit` |
 | default `task.next` | `tasks`, `count`, `limit`, `selection_rules` |
 | default `task.current` | `tasks`, `count`, `limit`, `statuses` |
 | `task.effort` enabled | `task_id`, `enabled`, `profile`, `measurements`, `thresholds`, `exceeded`, `basis`, `observation`, `coverage`, `attribution`, `unknown_reasons`, `warning_key`, `suggested_action` |
-| `task.show` | exactly `task`, `events`, `suggested_next_action`, `review_evidence`, `handoff_summary`, `contract`, `latest_checkpoint`, `effort_advisory_enabled`, `completion_history`, `verification_evidence` on normal success; explicit audit also includes `usage`; the existing empty failure projection is unchanged |
+| `task.show` | exactly `task`, `task_folder_path`, `events`, `suggested_next_action`, `review_evidence`, `handoff_summary`, `contract`, `latest_checkpoint`, `effort_advisory_enabled`, `completion_history`, `verification_evidence` on normal success. Explicit audit also includes `usage`. The existing empty failure projection is unchanged |
 | `task.context` | `selection`, `current`, `next`, `selected`; fixed composition of compact recall/selection and complete show data |
-| `task.edit` | `task`, `changed_fields`, `event`, plus `contract_write` only for Contract input, `runner_plan_update` only when a Runner Plan action was supplied, and `usage` on successful done acknowledgement |
+| `task.edit` | `task`, `changed_fields`, `event`, plus `task_folder_path` for an explicit `--status in_progress`, `contract_write` only for Contract input, `runner_plan_update` only when a Runner Plan action was supplied, and `usage` on successful done acknowledgement |
 | `task.complete` | `task`, `changed_fields`, `event`, `usage` on write success; failure/check projections are unchanged |
 | `handoff.record` | `handoff`, `local_record` |
 | `handoff.list` | `handoffs`, `count`, `total_matching`, `limit`, `states` |
@@ -358,6 +387,9 @@ must retain unchanged fields from their working context, not replace that
 context with the write acknowledgement or add a routine read. Registration retains
 all observations through full bodies or the exact same-response references in
 the [registration owner](task-operation-specification.md#structured-task-registration).
+The [work folder report and paths](task-operation-specification.md#registration-work-folders)
+are additive CLI fields. They contain only project-relative destinations
+and leave stored Task fields and evidence unchanged.
 Context retains its full same-response content through the exact candidate
 references in the [Task read owner](task-operation-specification.md#task-selection-and-read-commands);
 Packet projections retain their full content. Audit recovery and
@@ -483,7 +515,11 @@ Current detail is owned by the [Task operation specification](task-operation-spe
 
 <a id="current-schema-v36-verification-ledger-and-bundle-contract"></a>
 
-## Current Schema-v37 Verification, Ledger, And Bundle Contract
+<a id="current-schema-v37-verification-ledger-and-bundle-contract"></a>
+
+<a id="current-schema-v38-verification-ledger-and-bundle-contract"></a>
+
+## Current Schema-v40 Verification, Ledger, And Bundle Contract
 
 This section defines current post-publication product behavior. It does not
 rewrite the immutable v0.10.0 publication record or claim a later published
@@ -496,9 +532,10 @@ reservation cleanup and schema-v23 explicit verification declarations. It adds
 session ownership, exact execution/cycle links and reviewer bindings. Its
 [collected-answer contract](review-completion-specification.md#collected-review-answers)
 adds typed source/registration/capture relations and v2 provenance. Newly sealed
-completion Evidence uses [source-37 Bundle 4/index 3 and graph 2](evidence-specification.md#collected-answer-evidence),
-while retaining source-19/20/21/22/23/24/25/26/27/28/29/30/31/32/33/34/35/36 sealed history
-unchanged. Empty verification alone no longer authorizes a new completion;
+completion Evidence uses [source-40 Bundle 4/index 3 and graph 2](evidence-specification.md#collected-answer-evidence).
+Setup preserves the sealed bytes and source versions of existing source-19 through
+source-39 Bundles under the [migration preservation rules](database-specification.md#review-migration-preservation).
+Empty verification alone no longer authorizes a new completion;
 the [Task declaration](task-operation-specification.md#verification-declaration)
 must be specified or explicitly waived with a reason.
 Receipt readiness, completion linkage, Viewer compatibility, and synchronized
@@ -518,6 +555,7 @@ Schema 36 adds the [Viewer Finding lookup index](database-specification.md#schem
 so selected validation inspects actual domain values without a whole-DB audit.
 Schema 37 adds [Evidence Reference source lookup](database-specification.md#evidence-reference-source-lookup)
 so reverse ownership validation avoids enumerating unrelated Task identities.
+Schema 38 binds the [integrated commit subject reference](database-specification.md#integrated-subject-reference) to the captured Git manifest so a core database restore can identify a missing reservation.
 Current Viewer maintenance uses
 [incremental capture/publication](viewer-specification.md#conditional-incremental-projection);
 the full-capture reader remains for explicit inspection and older sources.
@@ -600,7 +638,11 @@ Current detail is owned by the [Database persistence and migration specification
 
 <a id="current-schema-v36-persistence-contract"></a>
 
-### Current Schema-v37 Persistence Contract
+<a id="current-schema-v37-persistence-contract"></a>
+
+<a id="current-schema-v38-persistence-contract"></a>
+
+### Current Schema-v40 Persistence Contract
 
 Current detail is owned by the [Database persistence and migration specification](database-specification.md#current-schema-v22-persistence-contract).
 
@@ -609,7 +651,7 @@ Current detail is owned by the [Database persistence and migration specification
 ### Schema-v21 Persistence Compatibility And Shared Runner Protocol
 
 The following retains the exact schema-v21 migration/storage contract and the
-structural Runner protocol inherited by current schema v37. Source-21 Bundle
+structural Runner protocol inherited by current schema v40. Source-21 Bundle
 and migration statements describe that supported predecessor, not the current
 setup target or a relabelling of retained evidence. The
 [current delta](database-specification.md#current-schema-v22-persistence-contract) owns
@@ -850,8 +892,11 @@ subprocess.
 Residual `SQLITE_BUSY`/`SQLITE_LOCKED` after the normal driver wait is exit 2
 `database_busy` with
 `task database is busy; run the command again later` for reads and writes. The
-tool adds no retryable flag, longer timeout, sleep, backoff, or generic retry;
-handoff record's one complete retry is the sole exception. A failed write
+tool adds no retryable flag or longer timeout. Handoff recording permits one
+complete retry. A live Runner holding a proven result may repeat its terminal
+save after native `SQLITE_BUSY` under the
+[Runner terminal transaction rules](runner-execution-specification.md#parent-service-and-audit-graph).
+These exceptions keep all other operations on the normal driver wait. A failed write
 transaction leaves no row/event/receipt/Git/target change. A Runner target-set command
 may nevertheless return an error after its atomic T1 or proved cleanup-only
 append has already committed; those completed transactions are not rolled
@@ -934,7 +979,7 @@ retains its sanitized caller label as explicit legacy data. Neither form stores 
 arguments, exit code, result body, stream, log, environment, exception,
 arbitrary coverage prose, or debug-retention variant.
 
-Current schema-v37 free-form limits not narrowed above are: title 200
+Current schema-v40 free-form limits not narrowed above are: title 200
 characters; description 4,000; stored/read/internal verification and its
 derivatives 1,000; explicit public Task add/edit verification 1,000;
 tags/reviewer/target/external revision/authority ref
@@ -1164,6 +1209,17 @@ dynamic dictionary keys and unknown objects are protected before buffering;
 exception messages, source lines, locals and cause chains are omitted.
 The exact bounds and simple call examples are in the
 [logger design](logger-design.md#argument-policy).
+
+Explicit integrated recovery can record `review.resume` under the same
+opt-in and privacy rules. It distinguishes parent command, reviewer,
+authority, Task, original material, registration and report processing.
+Only the validated Task ID, generation, derived call digest, closed stage,
+outcome, reason and elapsed milliseconds accompany common logger fields.
+Record the first entry to each stage per invocation and keep tracking
+the current stage for failures even on repeated checks.
+Unknown reasons are reduced to `unknown`. Capture the first failure before
+slow result projection when the logger can safely checkpoint. Missing
+diagnostics cannot establish the cause of an interruption.
 
 Numerical processing also records closed admission, recovery and collection
 outcomes through `usage.outcome` under the same enablement, admission, capacity

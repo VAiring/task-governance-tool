@@ -17,6 +17,12 @@ Those storage openers delegate to sqlite_connection, then connect_traced and
 its default observed cursor. Injected test connections and logging suppression
 retain their existing exceptions; an inventory entry does not enable logging.
 
+schema_integrated_subject borrows the same Setup writer. The manifest subject
+lookup uses its caller's admitted evidence connection. Delegation and worker
+review journals use the traced connection owned by ReviewWaitRepository.
+delegated_verification.execute calls the Git finalizer. sqlite_connection's
+read probe uses the query-only connection it just opened.
+
 The usage_reconciliation modules borrow the admitted numerical connection from
 UsageRepository and the operation-local read-only core connection supplied by
 usage_evidence_service/usage_locator_collection. Both retain the observed SQL
@@ -44,6 +50,18 @@ for runtime observation. It adds no native dispatch or unobserved connection.
 tasks and contracts borrow the existing writer. Their shared Task savepoint
 cleanup replaces duplicated SQL dispatch without bypassing the observed
 connection; the outer caller still owns commit/close.
+
+schema_verification_procedures uses Setup's observed migration connection for
+the schema-39 delta and preservation audit. verification_procedure_repository
+borrows the existing Task writer or delegated Runner's admitted read snapshot;
+it owns neither a new connection nor a direct native dispatch.
+
+The isolated automatic completion repository borrows the caller's observed
+business connection, as do completion history, prior notices and Runner
+records. Worker events use the traced review wait connection. review_resume
+calls the same Git finalizer as the original verification entry.
+Setup's Usage integer migration opens both its existing and temporary
+connections through sqlite_connection. The copy uses the separate backup API.
 """
 import ast
 import json
@@ -55,7 +73,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'task-governance-tool/scripts/task_governance_tool'
 API = {'execute', 'executemany', 'executescript', 'fetchone', 'fetchmany', 'fetchall'}
 # These are fixed-target Git finalizers, not database APIs (all occurrences).
-NON_SQL = {'review_handoff.py', 'review_wait_runtime/managed_direct.py'}
+NON_SQL = {'delegated_verification.py', 'review_handoff.py', 'review_resume.py',
+           'review_wait_runtime/managed_direct.py', 'verification_entry.py'}
 # File lifetime protection delegates native methods without owning SQL. The
 # observed subclass still owns enabled execution/fetch instrumentation.
 INFRASTRUCTURE = {'sqlite_file_access.py', 'sqlite_sql_trace.py', 'sqlite_transaction_trace.py'}

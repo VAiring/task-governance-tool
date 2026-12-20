@@ -12,9 +12,10 @@ import hashlib
 import os
 import secrets
 import stat
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from task_governance_tool.state_paths import (
     DirectoryIdentity,
@@ -51,6 +52,23 @@ INVALID_ARGUMENT_MESSAGE = "arguments are invalid"
 _SOURCE_STATES = frozenset({"absent_directory", "absent_file", "present"})
 _TEMP_PREFIX = ".taskgov-runner-plan-"
 _TEMP_SUFFIX = ".tmp"
+
+
+@contextmanager
+def runner_plan_mutation_lock(repo: Path, package_root: Path):
+    """Share the canonical project lock with Setup and Task authority edits."""
+    from task_governance_tool.state_resolver import canonical_state_paths
+    from task_governance_tool.state_transition import StateTransitionError, state_transition_lock
+
+    root = canonical_state_paths(package_root, repo=repo).state_root
+    try:
+        with state_transition_lock(root):
+            yield
+    except StateTransitionError as exc:
+        raise VerificationRunnerPlanError(
+            code="plan_update_busy" if exc.code == "database_busy" else "plan_update_failed",
+            message="Runner Plan publication could not acquire the project state lock",
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -487,14 +505,30 @@ def publish_verification_runner_plan(
     physical_package_root: Path,
     expected_source: RunnerPlanAuthoringSource,
     candidate_or_confirmation: bytes | RunnerPlanConfirmationOnly,
+    *,
+    publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> None:
     """Confirm one expected source or atomically publish one canonical candidate."""
+    _publish_configuration(repo, physical_package_root, expected_source, candidate_or_confirmation,
+                           validate_candidate=_validate_candidate, publication_guard=publication_guard)
+
+
+def _publish_configuration(
+    repo: Path,
+    physical_package_root: Path,
+    expected_source: RunnerPlanAuthoringSource,
+    candidate_or_confirmation: bytes | RunnerPlanConfirmationOnly,
+    *,
+    validate_candidate: Callable[[bytes], object],
+    publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+) -> None:
+    """Share physical publication while each format owns its closed validation."""
 
     _validate_expected_source(expected_source)
     _confirm_expected_source(repo, physical_package_root, expected_source)
     if type(candidate_or_confirmation) is RunnerPlanConfirmationOnly:
         return
-    _validate_candidate(candidate_or_confirmation)
+    validate_candidate(candidate_or_confirmation)
 
     config = physical_package_root / PLAN_RELATIVE_PATH.parent
     plan = physical_package_root / PLAN_RELATIVE_PATH
@@ -561,7 +595,9 @@ def publish_verification_runner_plan(
                 raise _update_failed()
 
         try:
-            os.replace(temporary.path, plan)
+            with publication_guard():
+                os.replace(temporary.path, plan)
+                temporary = None
         except OSError:
             if created is None:
                 _classify_operation_failure(
@@ -570,18 +606,11 @@ def publish_verification_runner_plan(
                     expected_source,
                 )
             raise _update_failed() from None
-        temporary = None
-    except VerificationRunnerPlanError:
-        if temporary is not None:
-            try:
-                unlink_validated_file(temporary, root=physical_package_root)
-            except StatePathError:
-                raise _update_failed() from None
-        raise
     except (OSError, StatePathError, RuntimeError, UnicodeError):
+        raise _update_failed() from None
+    finally:
         if temporary is not None:
             try:
                 unlink_validated_file(temporary, root=physical_package_root)
             except StatePathError:
                 raise _update_failed() from None
-        raise _update_failed() from None

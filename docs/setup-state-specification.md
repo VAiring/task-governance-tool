@@ -206,10 +206,11 @@ on the next changed mutation, independently of the interval's `due` value.
 
 ## Effective Git-Ignore Preflight
 
-For setup, preview, and doctor only, inspect the governed target and parents to
-the nearest existing/link-like `.git` marker. Inspection failure fails closed
-as `state_ignore_required`. No marker means physical non-Git and no subprocess.
-With a marker, invoke exactly one shell-free, sanitized, two-second-bounded
+For setup, preview, doctor, and
+[managed package publication](release-install.md#managed-package-publication),
+inspect the governed target and parents to the nearest existing or linklike
+`.git` marker. No marker means a physical non-Git target and no subprocess.
+With a marker, each check invokes one shell-free, sanitized, two-second-bounded
 equivalent of:
 
 ```text
@@ -218,11 +219,24 @@ git check-ignore --quiet --no-index -- <canonical-state-directory/>
 
 The one target-relative operand is `.taskgov/` for both an ordinary package
 and the self-host exception, with forward slashes and trailing slash.
-Exit 0 alone proves effective ignore. Exit 1, timeout, launch failure, or other
-result fails closed without output or write. Git decides parent rules,
-gitfiles, submodules, and negation; taskgov does not parse `.gitignore`, test
-trackedness, edit ignore files, cache, retry, or expose path/pattern/error
-detail. Later setup structural revalidation does not repeat this subprocess.
+Exit 0 alone proves effective ignore. Inspection failure, exit 1, timeout,
+launch failure, or another result fails closed without Git output. Setup,
+preview, and doctor report `state_ignore_required` and preserve existing
+state. Git owns ignore interpretation for parent rules, gitfiles, submodules,
+and negation. Each check uses one fresh invocation, and its caller reports a
+sanitized fixed code on failure. Later setup structural revalidation does not
+repeat the subprocess.
+
+This preflight covers generated state. [Task work folders](#task-work-folders)
+have their own Git checks after core Setup success or a committed
+[Task registration](task-operation-specification.md#registration-work-folders).
+
+Managed package publication checks before acquiring the transition lock and
+again under that lock before replacing or resuming the installed core.
+The first check precedes creation of any lock or publication artifact. Private
+incoming preparation follows that check and precedes locking. Failure at either
+check reports `deployment_scope_invalid` without a core or pending-publication
+change. Detached cleanup does not hold the transition lock.
 
 <a id="project-state-separation"></a>
 
@@ -442,7 +456,7 @@ write. Retry recomputes from the canonical state and the restore temporary is
 cleaned in either case; no later failure authorizes reselection or another
 canonical publication.
 
-The current classifier admits 500 for schema v17 and 1,000 for schema v18-v37,
+The current classifier admits 500 for schema v17 and 1,000 for schema v18-v40,
 rejecting the next character in each source schema. It does not generalize
 local rejection to another field
 or to structural, identity, lineage, metadata, or TOCTOU failure.
@@ -579,7 +593,7 @@ JSON has exactly sorted keys `binding_generation`, `expires_at`,
 `project_id`, `source_layout`, `source_schema_version`, and `v`. Version is 1;
 source layout is `fixed_current_v1` or `legacy_projects_v1`; hashes are 64
 lowercase hex; generation positive. Fixed-current sources support schemas
-v1-v37; legacy-project sources remain capped at v14. Newer source schemas are
+v1-v40; legacy-project sources remain capped at v14. Newer source schemas are
 rejected. Serialization uses
 sorted keys, `(",", ":")`, unpadded base64url. Expiry is exactly 900 seconds
 after issue, acceptance is `issued_at <= now < expires_at`, total token at most
@@ -613,7 +627,7 @@ Setup always includes `data.relocation` with exactly `required`,
 successful relocation preview. Fresh preview has null top-level ID and null
 identity/generation/token/expiry.
 
-Relocation failure has status null, required schema 37, empty warnings, one
+Relocation failure has status null, required schema 40, empty warnings, one
 error, null token/expiry, and no rejected value. A no-token mismatch preserves
 the read-only future `planned_writes`; invalid/expired/stale/used/not-required
 token rows have empty write arrays and mechanically observed bounded context.
@@ -738,18 +752,20 @@ retention applies only after the next successful backup publication.
 Setup output data is exactly `status`, `planned_writes`, `completed_writes`,
 `schema_from`, `schema_to`, `maintenance_enabled`,
 `backup_interval_minutes`, `backup_generations`, `evidence_status`,
-`viewer_status`, `relocation`, `usage`, `usage_hooks`, and `optional_features`.
-`schema_to` is always 37. `schema_from` is safely observed source
+`viewer_status`, `relocation`, `usage`, `usage_hooks`, `optional_features`, and
+[`task_folders`](#task-work-folders).
+`schema_to` is always 40. `schema_from` is safely observed source
 schema, selected recovery schema, or null. Policy values are effective
 requested/stored values, not persistence claims. `maintenance_enabled`,
 Evidence status, and Viewer status describe durable post-command state.
 
-`usage` independently contains `status`, `schema_to=10`, `planned_writes`,
+`usage` independently contains `status`, `schema_to=11`, `planned_writes`,
 `completed_writes` and `error`. Status is `not_attempted` after core failure,
 `pending_core_setup` when preview cannot yet admit the future core binding,
 `not_present` for an admitted missing-store preview, `initialized` after
-publication, `migration_required` for exact schema 1 through 9 in preview, `migrated`
-after the atomic schema-1-through-9-to-10 transaction, `current` after validation, or `unavailable`.
+publication, `migration_required` for exact schema 1 through 10 in preview, `migrated`
+after the [numerical conversion](database-specification.md#numerical-usage-store),
+`current` after validation, or `unavailable`.
 Write stages are `usage_initialize`, `usage_migrate` and `usage_recover`;
 completed writes are empty in preview. A hot-journal preview remains
 `unavailable` and plans only `usage_recover`, since schema cannot yet be read.
@@ -849,6 +865,54 @@ source stays open through replacement under the artifact lock. Private-stage
 copy and generation restore use the same initial-source release boundary while
 preserving their existing identity/recovery observations and publication rules.
 
+### Task Work Folders
+
+Explicit Setup prepares `task-work/` directly under the governed project and
+one directory per Task for project-owned working materials. This includes an
+empty project, upgrades and reapplication after a missing folder. Setup uses
+the validated Task inventory for all seven statuses, including done and
+cancelled, without a creation date or list limit. A Task ID matching
+`tg_task_[0-9a-f]{16}` in full is its directory name. For any other stored ID,
+use `id-` followed by the 64 lowercase hexadecimal digits of SHA-256 over the
+exact UTF-8 ID. The mapping survives title changes and reopening.
+Only Setup can prepare the shared root or fill gaps across the inventory.
+[Registration](task-operation-specification.md#registration-work-folders)
+uses the same mapping, physical and Git safeguards and report for its own
+committed IDs under an existing root.
+
+Under a Git ancestor, require effective exclusion of `task-work/` and no
+tracked entries in that area. A project-local `/task-work/` rule or equivalent
+enclosing rule can provide the exclusion. Setup changes no Git rules or
+tracked paths. A physical non-Git project needs no Git process. Reject links,
+reparse points, non-directories and nested Git roots at the destination.
+The [trusted-local filesystem threat model](specification.md#trusted-local-filesystem-threat-model)
+applies to both the shared root and each Task directory.
+Preview only inspects. Apply creates only missing directories, preserves
+existing contents and proceeds past individual Task conflicts. No permission
+to move, overwrite, remove, publish or share materials follows from Setup.
+Evidence, review originals and formal deliverables keep their existing locations.
+
+`task_folders` contains exactly `status`, `root` (`task-work`), `root_status`,
+`error` and `tasks`. Each Task row contains only `task_id`, project-relative
+`path` using `/`, and `status`. Both root and row statuses are `not_checked`,
+`missing` (preview or an absent registration root), `existing`, `created`,
+`conflict` or `failed`. If the shared
+root is unusable or changes during the batch, stop processing it, preserve
+completed rows and leave remaining children `not_checked`.
+The overall status is `not_attempted` after core
+failure, `preview` for a successful inspection, `ready` after successful
+application, or `incomplete` for a folder problem. The error is null or
+`git_ignore_required`, `git_tracked`, `git_unavailable`, `folder_conflict`,
+`folder_unavailable` or `inventory_unavailable`. A failed core or unavailable
+inventory yields no rows. Text summarizes the root and Task outcomes by
+count after core success.
+
+Folder preparation is independent of the core status, exit code and ordered
+write lists. Even `already_setup` can create missing folders. On an incomplete
+result, preserve successful work, report the affected entries and reason,
+and rerun explicit Setup after the cause is addressed. The next run checks
+the actual directories again. Inspection commands never create or repair them.
+
 ### Explicit Database Protection
 
 `backup protect` is a synchronous, explicit maintenance operation, independent
@@ -917,10 +981,12 @@ a separate explicitly authorized operation, not an option of this command.
 After core setup, the noninteractive CLI accepts any subset of
 `--usage-collection on|off`, `--verification-runner on|off`,
 `--effort-advisory on|off`, `--viewer-reload on|off`, `--review-wait on|off`,
-`--review-answer-collection on|off`, and `--review-answer-correction on|off`. These explicit choices
-authorize only their configuration and choice-record writes below. Omission
-preserves existing choices/configuration; it is not OFF and never enables an
-absent feature. Setup without choices offers unresolved items together. The
+`--review-answer-collection on|off`, `--review-answer-correction on|off`, and
+`--automatic-finalization on|off`. These explicit choices authorize their
+configuration and choice-record writes below. Omission preserves existing
+choices. Automatic finalization defaults to ON and prepares its local hook
+when its prerequisites are present. Other absent features stay undecided.
+Setup without choices offers unresolved items together. The
 LLM uses the user's answer once; deferral or missing answers do not block core
 setup or ordinary Tasks, and no normal-loop question or call is added.
 
@@ -928,7 +994,9 @@ The physical package's `config/setup-features.json` is strict UTF-8 JSON,
 at most 16,384 bytes, with exactly `schema_version=1` and `choices`, an object
 whose only optional keys are `usage_collection`, `verification_runner`,
 `effort_advisory`, `viewer_reload`, `review_wait`, `review_answer_collection`,
-`review_answer_correction`, each a Boolean. Missing keys are undecided.
+`review_answer_correction` and `automatic_finalization`, each a Boolean.
+Missing keys are undecided except automatic finalization, which defaults to ON
+for fresh Setup and updates. A saved OFF survives upgrades.
 Both ON and OFF persist; valid existing feature configs also count as resolved
 without copying or rewriting them merely to remember a choice. This local
 file is not core DB state, host trust, or Task authority; preserve it with the
@@ -936,9 +1004,9 @@ other supported settings under the [installation contract](release-install.md#su
 Exclude package `config/` from source/release artifacts.
 
 `optional_features` contains `features`, `offer`, and
-`viewer_default_interval_seconds=30`. `features` has those seven fixed names.
+`viewer_default_interval_seconds=30`. `features` has those eight fixed names.
 Each row contains exactly `requested` (Boolean or null), `selection`
-(`on|off|undecided|unknown`), `selection_source` (`saved|existing|none|unknown`),
+(`on|off|undecided|unknown`), `selection_source` (`saved|default|existing|none|unknown`),
 `effective` (`on|off|unknown`), `status`
 (`not_attempted|observed|preview|applied|unchanged|unavailable`), and `error`
 (null, `feature_choices_unavailable`, or `feature_configuration_unavailable`).
@@ -961,6 +1029,17 @@ means an existing enabled server declaration, not a connected or trusted host.
 A missing or disabled declaration reports `connection_required`; preparation of
 the local choice or hook never silently activates a server. This diagnostic is
 absent when the answer feature is not involved or core setup failed.
+
+After successful core Setup, `verification_entry_setup` describes the
+project-local PostToolUse definition, using the same planned/completed write
+shape and `trust=unknown`. Its only write identifier is
+`verification_entry_hook_prepare`. The connection can additionally be
+`tool_not_allowed`, which leaves an existing explicit allowlist or denylist
+intact and provides no launch authority. The hook sends only the event,
+session, turn and command IDs. Setup creates no MCP server configuration,
+changes no host trust, and enables neither Runner trust nor answer retention
+as part of this default. An OFF choice prevents the entry from admitting
+work even if the old definition remains installed and trusted.
 
 The application boundary is per feature, not a multi-file transaction. A
 failure may leave an applied config without a saved choice or a saved choice
@@ -1135,7 +1214,7 @@ Persisted complete records flow through the existing atomic cursor/observation
 writer and immutable usage publisher. Delayed endpoint records, completed Tasks
 and previous participants are retried at later events. Interrupted/concurrent
 work remains replayable; stale batches do not rerun a Task command. Missing or
-invalid sources preserve observed totals with gaps. Existing schema10 is required:
+invalid sources preserve observed totals with gaps. Existing schema 11 is required:
 events never initialize, migrate, semantically repair or rebind a database.
 Their already authorized numerical processing may perform the bounded
 [SQLite crash rollback](database-specification.md#numerical-usage-store) when
@@ -1182,6 +1261,10 @@ does not reset it. Operation-local core admission retains physical/schema/bindin
 checks. The numerical change consumer validates affected ownership, cycle and
 actual-reviewer relations, preserves pending progress and expands their old/new
 ranges under the [reconciliation contract](database-design.md#usage-reconciliation-tracking).
+Participant discovery and continuation release the Core reader between
+history batches and during numerical processing. Review registration and Task
+updates can commit during that work. Adoption rechecks the captured inputs,
+and a change leaves the affected page pending for the next opportunity.
 Each selected initial/effect phase in the reconciliation contract commits its
 first unit separately, then shares admission only within bounded 128-unit/250 ms
 pages, retaining a 50 ms margin against that same deadline. These cooperative
@@ -1190,8 +1273,14 @@ Final index replacement still requires fresh admitted reads and matching
 transaction-bound generations, with no pending reconciliation work. Prior
 classification alone cannot certify the fresh basis.
 
-An admitted Hook also leaves closed work intent for the already configured
-project MCP service. With that compatible service available, finite stable
+An admitted Hook leaves closed work intent for the already configured
+project MCP service. Parent `Stop` returns the neutral response as soon as
+that intake is durable and the state lock is released. It performs no inline
+locator registration, transcript collection, reconciliation or publication,
+and neither starts nor waits for the service. Accepted work remains pending
+across service downtime. Rejected intake and neutral exit prove no progress.
+SessionStart, SubagentStop and SessionEnd retain their bounded inline work.
+With that compatible service available, finite stable
 obtainable input and work units that can commit within a slice, known backlog
 continues after the Hook returns without another Hook, command or LLM turn.
 The service owns a separate project-scoped OS lease throughout execution;
@@ -1606,3 +1695,45 @@ only in the explicit manual `workflow_dispatch` release-candidate route, whose
 Python 3.12 and 3.14 `all` jobs each retain the unchanged standard-discovery
 suite. This is event-aware test selection, not a skip, retry, threshold change,
 or fourth lane.
+
+## Conditional Runner Choice
+
+At [redesign activation](automatic-completion-redesign-plan.md#activation)
+offer one project Runner choice for verification, review dispatch and
+waiting, answer collection, Git commit and completion. Recommend ON at
+initial Setup and explain all effects. Require explicit consent. Omission
+preserves the existing choice. No selection grants no automatic execution.
+Use `setup --runner on|off`. Repeating the same choice has one effect.
+ON and OFF together are incompatible in either order. Reject them before
+Setup with `invalid_option_combination`. Reject `--verification-runner`, `--review-wait`,
+`--review-answer-collection` and `--automatic-finalization` with guidance
+before mutation. A legacy request for verification alone cannot enable
+review or completion. Until activation only the isolated candidate accepts
+the new choice. Standard Setup keeps its [current options](#optional-feature-selection).
+
+Keep answer correction, usage, Viewer and effort independent. ON permits
+only operations also authorized for the Task and host. It grants no Git,
+installation, approval, trust or connection permissions. Report missing
+dependencies per operation. OFF prevents new managed work, preserves
+original-result reconciliation and cleanup, and leaves [manual selection](runner-execution-specification.md#selecting-a-new-verification)
+available. Neither the initial selection nor a later change dispatches work.
+
+In the candidate, keep the optional-feature rows in order for
+`usage_collection`, `runner`, `effort_advisory`, `viewer_reload` and
+`review_answer_correction`. Include `runner_guidance` with the initial
+Runner offer in JSON and text. The Runner row reports the saved project
+permission. Absence is undecided with automation off. Preview reports the
+current permission separately from proposed preparation. Preserve the
+existing `answer_collection_setup` and `verification_entry_setup` diagnostics
+for each observed choice, including disabled preparation. Prepare both
+only for ON. A missing server remains missing. Report any failed preparation
+as unavailable while keeping the observed grant and each completed write.
+Retain separate explicit consent for correction, effective only with Runner ON.
+
+On upgrade preserve explicit unanimous choices only where their effective
+permissions match exactly. A former default, hook presence, or a single
+true trust bit cannot establish consent. For mixed, missing or conflicting
+choices show both features that would be lost and authority that would be
+added. Require an explicit consolidated choice before switching the affected
+automation. Keep unknown or unreadable state unavailable. Preview writes
+nothing. Deferring the choice never converts a failure into an OFF decision.

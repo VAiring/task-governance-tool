@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +35,7 @@ try:
     from task_governance_tool.git_snapshot import (
         GitSnapshotEntry,
         GitSnapshotError,
+        GitSnapshotUnavailable,
         manifest_fingerprint,
         run_git_bytes,
         stream_index_fingerprint,
@@ -498,6 +499,7 @@ class GitObservationTests(unittest.TestCase):
             )
         self.assertTrue(stubborn_process.killed)
         self.assertEqual(cleanup_failed.exception.code, "bounded_cleanup")
+        self.assertIsInstance(cleanup_failed.exception.__cause__, GitSnapshotUnavailable)
 
         malformed_process = FakePopen(b"not-an-index-record\0")
         with patch(
@@ -506,6 +508,8 @@ class GitObservationTests(unittest.TestCase):
         ), self.assertRaises(GitSnapshotError) as malformed:
             stream_index_fingerprint(Path("unused"), OID_A)
         self.assertEqual(malformed.exception.code, "invalid_review_evidence")
+        self.assertNotIsInstance(malformed.exception, GitSnapshotUnavailable)
+        self.assertNotIsInstance(malformed.exception.__cause__, GitSnapshotUnavailable)
 
         overlong_record = (
             b"100644 "
@@ -578,6 +582,24 @@ class GitObservationTests(unittest.TestCase):
             streamed = stream_index_fingerprint(Path("unused"), base)
         self.assertEqual(streamed.entry_count, len(entries))
         self.assertEqual(streamed.fingerprint, manifest_fingerprint(base, list(entries)))
+
+    def test_incomplete_git_stream_observation_preserves_the_read_failure(self):
+        for stage in ("wait", "close", "read"):
+            process = FakePopen(b"")
+            if stage == "wait":
+                process.wait = Mock(side_effect=OSError("private detail"))
+            elif stage == "close":
+                process.stdout = Mock(wraps=process.stdout)
+                process.stdout.close.side_effect = OSError("private detail")
+            else:
+                process.stdout.read = Mock(side_effect=ValueError("stream closed"))
+            with (self.subTest(stage=stage), patch.object(subprocess, "Popen", return_value=process),
+                  self.assertRaises(GitSnapshotError) as raised):
+                run_git_bytes(Path("unused"), ["rev-parse", "HEAD"])
+            error = raised.exception
+            self.assertEqual(error.code, "invalid_review_evidence")
+            self.assertIsNone(error.exit_status)
+            self.assertIsInstance(error.__cause__, GitSnapshotUnavailable)
 
     def test_timeout_cleanup_closes_a_blocked_reader_within_fixed_grace(self):
         process = FakePopen(b"", timeout=True, stubborn=True)
@@ -657,17 +679,20 @@ class GitObservationTests(unittest.TestCase):
 
     def test_batched_object_validation_failures_are_sanitized_stale(self):
         checks = (
-            f"{OID_A} missing\n".encode("ascii"),
-            f"{OID_A} tree 1\n".encode("ascii"),
-            f"{OID_B} blob 1\n".encode("ascii"),
-            f"{OID_A} blob -1\n".encode("ascii"),
-            f"{OID_A} blob 01\n".encode("ascii"),
+            (f"{OID_A} missing\n", GitSnapshotUnavailable),
+            (f"{OID_A} blob 1", GitSnapshotUnavailable),
+            ("", GitSnapshotUnavailable),
+            (f"{OID_A} tree 1\n", GitSnapshotError),
+            (f"{OID_B} blob 1\n", GitSnapshotError),
+            (f"{OID_A} blob -1\n", GitSnapshotError),
+            (f"{OID_A} blob 01\n", GitSnapshotError),
+            (f"{OID_A} blob x\n", GitSnapshotError),
         )
-        for stdout in checks:
+        for stdout, cause in checks:
             completed = subprocess.CompletedProcess(
                 args=[],
                 returncode=0,
-                stdout=stdout,
+                stdout=stdout.encode("ascii"),
                 stderr=b"private Git detail",
             )
             with self.subTest(stdout=stdout), patch.object(
@@ -681,26 +706,44 @@ class GitObservationTests(unittest.TestCase):
                     (leaf("safe.txt", OID_A),),
                 )
             self.assertEqual(raised.exception.code, "artifact_manifest_stale")
+            self.assertIs(type(raised.exception.__cause__), cause)
             self.assertEqual(
                 str(raised.exception),
                 "Git material changed while capturing the artifact manifest",
             )
 
-        with patch.object(
-            artifact_manifest.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(["git"], 15),
-        ), self.assertRaises(ArtifactManifestError) as raised:
-            artifact_manifest._require_manifest_objects(
-                Path("unused"),
-                (),
-                (leaf("safe.txt", OID_A),),
+        for failure in (
+            subprocess.TimeoutExpired(["git"], 15),
+            OSError("private Git detail"),
+            subprocess.CompletedProcess([], 1, stdout=f"{OID_A} blob 1\n".encode("ascii")),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                artifact_manifest.subprocess, "run", side_effect=[failure],
+            ), self.assertRaises(ArtifactManifestError) as raised:
+                artifact_manifest._require_manifest_objects(
+                    Path("unused"),
+                    (),
+                    (leaf("safe.txt", OID_A),),
+                )
+            self.assertIsInstance(raised.exception.__cause__, GitSnapshotUnavailable)
+            self.assertEqual(raised.exception.code, "artifact_manifest_stale")
+            self.assertEqual(
+                str(raised.exception),
+                "Git material changed while capturing the artifact manifest",
             )
-        self.assertEqual(raised.exception.code, "artifact_manifest_stale")
-        self.assertEqual(
-            str(raised.exception),
-            "Git material changed while capturing the artifact manifest",
-        )
+
+    def test_bad_diff_records_retain_the_parser_cause_on_recheck(self):
+        header = f":000000 100644 {'0' * 40} {OID_A} A".encode()
+        valid = header + b"\0file\0"
+        for payload in (b"odd\0", b"bad\0file\0", valid * 2, valid.replace(b" A", b" D"),
+                        valid.replace(b"100644", b"100600"), valid[:-1]):
+            for commit in (False, True):
+                for repeated in (False, True):
+                    outer = ArtifactManifestError if repeated else GitSnapshotError
+                    with self.subTest(commit=commit, repeated=repeated, payload=payload), self.assertRaises(outer) as error:
+                        artifact_manifest._raw_diff_leaves(payload, "sha1", stale=repeated, commit=commit)
+                    cause = error.exception.__cause__ if repeated else error.exception
+                    self.assertIs(type(cause), GitSnapshotError)
 
     def test_staged_observation_is_head_tree_vs_index_and_read_only(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -508,6 +508,38 @@ class CoreReconciliationPageTests(unittest.TestCase):
         self.assertTrue(result["reset"])
         self.assertEqual(result["selected"], 3)
 
+    def test_large_reset_releases_reader_and_resumes_from_committed_deletions(self):
+        self.repository.reconcile_core_page(self.reader)
+        with self.repository.connection(write=True) as db:
+            db.execute("DELETE FROM usage_reconcile_core_cursor")
+            db.executemany("INSERT INTO usage_reconcile_task_work VALUES (?)",
+                           [(f"tg_task_{number:016x}",) for number in range(5000)])
+        reset = self.repository._reset_reconciliation
+        def concurrent_reset(connection):
+            self.dirty_core(self.tasks[0])
+            return reset(connection)
+        with mock.patch.object(self.repository, "_reset_reconciliation", concurrent_reset):
+            with self.assertRaisesRegex(UsageError, "usage_pending"):
+                self.repository.reconcile_core_page(self.reader)
+        with self.repository.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM usage_reconcile_task_work").fetchone()[0], 5000)
+        result = self.repository.reconcile_core_page(self.reader)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["selected"], 0)
+        with self.repository.connection() as db:
+            self.assertIsNone(core_inputs.cursor(db))
+            remaining = db.execute("SELECT count(*) FROM usage_reconcile_task_work").fetchone()[0]
+            self.assertGreater(remaining, 0)
+            self.assertLess(remaining, 5000)
+        self.repository = UsageReconciliationRepository(self.repository.path, *self.repository.basis)
+        for _ in range(50):
+            if self.repository.reconcile_core_page(self.reader)["complete"]:
+                break
+        else:
+            self.fail("finite reset and recapture did not converge")
+        with self.reader() as core:
+            self.assertEqual(self.cached(), core_inputs.read_task_inputs(core, self.project, set(self.tasks)))
+
 
 class TurnReconciliationTests(unittest.TestCase):
     def setUp(self):

@@ -8,6 +8,7 @@ import sys
 import unittest
 
 from tests import test_usage_evidence_install as support
+from tests.test_usage_lifecycle_install import finish_stop
 from tests.test_usage_attribution import THREAD, OTHER, turn
 from tests.test_usage_collection import event, usage
 from tests.test_usage_turn_adapter import tool_record
@@ -64,6 +65,7 @@ class UsageWaitInstallTests(unittest.TestCase):
             input=json.dumps({"hook_event_name": "Stop", "session_id": THREAD, "cwd": str(self.root)}).encode(),
             capture_output=True, env={**os.environ, "CODEX_HOME": str(self.host)}, timeout=30)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"{}\n", b""))
+        finish_stop(self.target, self.host)
 
     def test_helper_sender_lifecycle_late_completion_reopen_and_echo_exclusion(self):
         task, start, end, marker, _ = self.prepare()

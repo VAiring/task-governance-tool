@@ -178,7 +178,7 @@ class RegistrationContextTests(unittest.TestCase):
         with mock.patch.object(cli, "handle_task_context", wraps=cli.handle_task_context) as prepare:
             payload = self.batch()
         prepare.assert_called_once()
-        self.assertEqual(set(payload["data"]), {"tasks", "context_preparation"})
+        self.assertEqual(set(payload["data"]), {"tasks", "context_preparation", "task_folders"})
         for item in payload["data"]["tasks"]:
             self.assertNotIn("context_preparation", item)
         self.assert_context(payload)

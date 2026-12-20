@@ -1,5 +1,6 @@
 """Single-call waiting and automatic receipts, with isolated state/fake hosts."""
 
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import timedelta
 import copy
@@ -14,7 +15,7 @@ from unittest import mock
 
 from tests.test_review_wait_service import BINDING, CHILD, TURN, PARENT, OTHER, NOW
 from tests.test_review_wait_direct import DirectHost, ORIGINAL, NEW_TURN
-from tests.test_review_wait_host import read_result, write_config, config_values, AUTOMATION, RULE
+from tests.test_review_wait_host import adapter, dispatch_result, read_result, write_config, config_values, AUTOMATION, RULE
 from task_governance_tool.review_wait_runtime.project_server import ProjectConfig, ProjectReviewWaitSession
 from task_governance_tool.review_wait_runtime.review_wait_server import ReviewWaitSession
 from task_governance_tool.review_wait_runtime.review_wait_host import ChildTurn, HostAdapterError
@@ -27,6 +28,7 @@ TASK = "tg_task_1111111111111111"
 META = {"threadId": PARENT, "turnId": ORIGINAL, "private": "DO_NOT_SAVE_THIS"}
 TARGET = {"contract_revision": 1, "target_kind": "git_snapshot", "target_value": "sha256:" + "a" * 64,
           "target_base_revision": "b" * 40, "target_generation": 2}
+REPAIR_GUIDANCE = "原因と本来満たすべき条件"
 
 
 class ManagedHostTests(unittest.TestCase):
@@ -335,11 +337,94 @@ class ManagedHostTests(unittest.TestCase):
         self.assertEqual(json.loads(host._direct_prompt(OTHER).splitlines()[2])["delivery"]["receipt_scope"],
                          "notification_correlation_only")
 
+    def test_repair_guidance_uses_only_current_generation_change_requests(self):
+        historical = {"verdict": "changes_requested", "target_generation": TARGET["target_generation"] - 1}
+        for case, reviews, expected in (
+            ("one", {"counts": {"changes_requested_current_generation": 1}}, 1),
+            ("multiple", {"counts": {"changes_requested_current_generation": 2}}, 1),
+            ("completed", {"counts": {"changes_requested_current_generation": 0}}, 0),
+            ("unable", {"counts": {"unable_current_generation": 2, "changes_requested_current_generation": 0}}, 0),
+            ("previous_generation", {"counts": {"changes_requested_current_generation": 0}}, 0),
+            ("unavailable", None, 0),
+        ):
+            with self.subTest(case=case):
+                host = self.host()
+                report = {"task_id": TASK, "target": TARGET, "reviews": reviews,
+                          "status": "completed" if case == "completed" else "attention_required"}
+                if case == "previous_generation":
+                    report["reported_receipts"] = [historical]
+                host.set_finalization_result(OTHER, report)
+                prompt = host._direct_prompt(OTHER)
+                self.assertEqual(prompt.count(REPAIR_GUIDANCE), expected)
+                payload = json.loads(prompt.splitlines()[2])
+                self.assertEqual({k: v for k, v in payload.items() if k != "delivery"}, report)
+                with mock.patch.object(host, "_request", return_value={"content": [], "isError": False}) as send:
+                    self.assertEqual(host.send_direct_probe(OTHER), "accepted")
+                    send.assert_called_once()
+                with self.history(host, self.receipt(host)):
+                    self.assertEqual(host.observe_receipt(OTHER, ORIGINAL), NEW_TURN)
+
+    def test_unregistered_originals_respect_current_judgments_and_availability(self):
+        request = dict(reviewer=" a　", kind="independent", verdict="changes_requested")
+        original = dict(path="a.json", status="available", review=request)
+        unidentified = dict(status="available", review=dict(kind="independent", verdict="changes_requested"))
+        successor = dict(reviewer_key="a", judgment_state="effective", verdict="pass")
+        pending = {**successor, "judgment_state": "pending_reassessment"}
+        for case, originals, receipts, stage, continuation, expected in (
+            ("two requests", [original, {**original, "path": "b.json", "review": {**request, "reviewer": "b"}}],
+             [], "not_started", False, 1),
+            ("unavailable", [{"path": "a.json", "status": "unavailable"}], [], "not_started", False, 0),
+            ("unidentified original", [unidentified], [], "not_started", False, 0),
+            ("blank reviewer", [{**original, "review": {**request, "reviewer": "　 "}}], [], "not_started", False, 0),
+            ("long reviewer", [{**original, "review": {**request, "reviewer": "a" * 501}}], [], "not_started", False, 0),
+            ("unknown kind", [{**original, "review": {**request, "kind": " Independent "}}], [], "not_started", False, 0),
+            ("unknown verdict", [{**original, "review": {**request, "verdict": "requested"}}], [], "not_started", False, 0),
+            ("nontext verdict", [{**original, "review": {**request, "verdict": ["changes_requested"]}}], [], "not_started", False, 0),
+            ("incomplete sibling", [None, original], [], "not_started", False, 1),
+            ("unidentified judgment", [original], [{}], "not_started", False, 0),
+            ("unknown stages", [original], [], None, False, 0),
+            ("unable", [{**original, "review": {**request, "verdict": "unable_to_review"}}], [], "not_started", False, 0),
+            ("fallback", [{**original, "review": {**request, "kind": "self_review_fallback"}}], [], "not_started", False, 0),
+            ("superseded", [original], [successor], "succeeded", False, 0),
+            ("already judged", [original], [successor], "not_started", False, 0),
+            ("pending predecessor", [original], [pending], "not_started", False, 0),
+            ("new reassessment", [original], [pending], "not_started", True, 1),
+        ):
+            with self.subTest(case=case):
+                report = dict(task_id=TASK, target=TARGET, stages={"registration": stage} if stage else None,
+                              originals=originals, observed_registered_receipt_ids=[],
+                              reviews={"current_receipts": receipts, "counts": {"changes_requested_current_generation": 0}})
+                if continuation:
+                    report.update(continuation_id="tg_review_continuation_1111111111111111", continuation_sequence=1)
+                host = self.host()
+                host.set_finalization_result(OTHER, report)
+                self.assertEqual(host._direct_prompt(OTHER).count(REPAIR_GUIDANCE), expected)
+
+    def test_registered_finding_requires_its_effective_receipt_and_current_target(self):
+        receipt_id = "tg_review_receipt_" + "1" * 16
+        receipt = dict(review_receipt_id=receipt_id, judgment_state="effective")
+        finding = dict(review_receipt_id=receipt_id, status="open", severity="medium",
+                       target_generation=TARGET["target_generation"])
+        for change, judgment, expected in (
+                ({}, "effective", True), ({"status": "resolved"}, "effective", False),
+                ({"target_generation": TARGET["target_generation"] - 1}, "effective", False),
+                ({}, "pending_reassessment", False), ({"severity": "low"}, "effective", False)):
+            with self.subTest(change=change, judgment=judgment):
+                host = self.host()
+                report = dict(task_id=TASK, target=TARGET, reviews={
+                    "counts": {"changes_requested_current_generation": 0},
+                    "current_receipts": [{**receipt, "judgment_state": judgment}],
+                    "current_findings": [{**finding, **change}]})
+                host.set_finalization_result(OTHER, report)
+                self.assertEqual(REPAIR_GUIDANCE in host._direct_prompt(OTHER), expected)
+
     def test_only_actual_local_relay_limit_produces_explicit_delivery_failure(self):
         host = self.host()
         report = self.report("日" * 90000)
+        report["reviews"] = {"counts": {"changes_requested_current_generation": 1}}
         host.set_finalization_result(OTHER, report)
         prompt = host._direct_prompt(OTHER)
+        self.assertEqual(prompt.count(REPAIR_GUIDANCE), 1)
         payload = json.loads(prompt.splitlines()[2])
         self.assertEqual(payload["delivery"]["source_body"], "incomplete")
         self.assertEqual(payload["delivery"]["limitation"], "local_relay_frame_limit")
@@ -422,6 +507,18 @@ class ManagedHostTests(unittest.TestCase):
                                ([NEW_TURN], (NEW_TURN,))):
             with mock.patch.object(host, "_json_call", side_effect=self.pages(host, turns, matches)):
                 self.assertIsNone(host.observe_receipt(OTHER, pre_send))
+
+    def test_partial_intervening_items_cannot_prove_the_first_receipt(self):
+        host = self.host()
+        intervening = str(uuid4())
+        pages = self.pages(host, [NEW_TURN, intervening, ORIGINAL], (NEW_TURN, intervening))
+        turn = pages[1]["turns"][0]
+        turn["items"] = [{"type": "agentMessage", "text": "Unrelated latest item"}]
+        turn["nextItemCursor"] = "older-items-in-intervening-turn"
+        with mock.patch.object(host, "_json_call", side_effect=pages) as call:
+            with self.assertRaisesRegex(HostAdapterError, "invalid_host_response"):
+                host.observe_receipt(OTHER, ORIGINAL)
+            self.assertEqual(call.call_count, 2)
 
     def test_receipt_search_is_bounded_and_rejects_cycles(self):
         host = self.host()
@@ -656,6 +753,9 @@ class ManagedFlowTests(unittest.TestCase):
                 replace(self.bases.get(task, self.basis), task_id=task, wait_id=wait))
         session._enabled = lambda: self.enabled
         session._location = lambda **kwargs: self.paths
+        from task_governance_tool.review_wait_runtime.managed_wait import ManagedWait
+        session.managed = ManagedWait(session)
+        session._direct_effect = lambda *_args: nullcontext(lambda _record: None)
         # This fixture supplies its own live tracking source instead of a core
         # store. Production's reader is tested with issued collection sources.
         session._tracking_observer = lambda binding, reviewers: lambda: session._answer_tracking(binding, reviewers)
@@ -700,6 +800,73 @@ class ManagedFlowTests(unittest.TestCase):
         for path in self.paths.review_wait_root.glob("*.sqlite"):
             self.assertNotIn(b"DO_NOT_SAVE_THIS", path.read_bytes())
             self.assertNotIn(b"/root/actual_reviewer", path.read_bytes())
+
+    def test_prior_notice_observes_finished_direct_wait_before_request_close(self):
+        from task_governance_tool.review_wait_runtime.continuation_cleanup_repository import (
+            observe_closed_occurrence, read_bound_effects,
+        )
+
+        self.assertEqual(self.call()["status"], "waiting")
+        journal = RequestRepository(self.paths.review_wait_request_store(PARENT, TASK))
+        attempt = journal.read()
+        request = attempt[1]
+        self.assertEqual(request.phase, "started")
+        placement = self.basis.project_id, self.basis.project_path_hash, self.basis.project_binding_generation
+
+        def observe(record, expected):
+            return observe_closed_occurrence(self.paths, PARENT, TASK, record, expected_placement=expected)
+
+        def direct():
+            return read_bound_effects(self.paths, PARENT, TASK, request)[1]
+
+        self.assertEqual(observe(request, placement).state, "unknown")
+        self.child = ChildTurn(CHILD, TURN, "completed", "idle")
+        self.current_parent = ChildTurn(PARENT, ORIGINAL, "completed", "idle")
+        self.until(lambda: direct().worker_stopped_at is not None)
+        finished = direct()
+        self.assertEqual((finished.status, finished.timer_phase), ("accepted", "deleted"))
+        self.assertEqual(journal.read(), attempt)
+        observed = observe(request, placement)
+        self.assertEqual((observed.state, observed.worker_stop_identity), ("settled", finished.worker_stop_identity))
+        moved = (placement[0], "f" * 64, placement[2] + 1)
+        self.assertEqual(observe(request, moved).state, "unknown")
+        require_original = mock.Mock()
+        historical = observe_closed_occurrence(self.paths, PARENT, TASK, request, expected_placement=moved,
+                                               require_historical_binding=require_original)
+        self.assertEqual(historical, observed)
+        require_original.assert_called_once_with(read_bound_effects(self.paths, PARENT, TASK, request)[0])
+        require_original.reset_mock()
+        mismatched = observe_closed_occurrence(self.paths, PARENT, TASK, replace(request, basis_digest="f" * 64),
+                                               expected_placement=moved, require_historical_binding=require_original)
+        self.assertEqual(mismatched.state, "unknown")
+        require_original.assert_not_called()
+        self.assertEqual(observe(replace(request, phase="closing"), placement).state, "unknown")
+        self.assertEqual(journal.read(), attempt)
+        self.assertEqual(self.effects, ["create", "arm", "delete", "send"])
+
+    def test_wait_uses_dispatch_on_older_item_page_and_sends_once(self):
+        handle = "/root/actual_reviewer"
+        public = adapter(self.root, metadata=META, reviewer_ids=[handle])
+        page = dispatch_result((handle, CHILD))
+        page["thread"]["id"] = PARENT
+        turn = page["turns"][0]
+        tail = dict(threadId=PARENT, turnId=ORIGINAL, items=turn["items"], nextItemCursor=None)
+        turn.update(id=ORIGINAL, items=[{"type": "reasoning", "id": f"recent-{i}"} for i in range(32)],
+                    nextItemCursor="earlier-items")
+        head = copy.deepcopy(page)
+        head["turns"][0]["items"] = turn["items"][-1:]
+        def factory(**kwargs):
+            service = self.factory(**kwargs)
+            service.resolve_reviewer_ids = public.resolve_reviewer_ids
+            return service
+        self.session.managed_host_factory = factory
+        # The issued cursor points to the only start event in this parent turn.
+        with mock.patch.object(public, "_json_call", side_effect=[page, tail, page, tail, head]):
+            accepted = self.call(reviewer_ids=[handle])
+        self.assertTrue(accepted.get("parent_may_end"), accepted)
+        self.ended()
+        self.until(lambda: self.inspect().get("delivery", {}).get("acknowledged_turn") == NEW_TURN)
+        self.assertEqual(self.effects, ["create", "arm", "delete", "send"])
 
     def test_duplicate_request_returns_same_readiness_without_host_effect(self):
         self.assertTrue(self.call()["ok"])
@@ -926,6 +1093,7 @@ class ManagedFlowTests(unittest.TestCase):
                 return False  # This fixture has no registered judgments.
         observer = ObservationOnly()
         observer.journal = journal
+        observer._write_journal = journal.serial
         self.session._finalizer = lambda binding: observer
         return journal
 
@@ -1072,8 +1240,13 @@ class ManagedFlowTests(unittest.TestCase):
         self.assertEqual(journal.read().reviewer_observations, ((CHILD, TURN, "completed"),))
         self.assertIsNone(journal.read().reviewer_blocker)
 
-    def preparation_handoff(self, status):
+    def preparation_handoff(self, status, *, earlier_completion=False):
         journal = self.integrated_observer()
+        if earlier_completion:
+            self.child = ChildTurn(CHILD, OTHER, "completed", "idle")
+            self.assertEqual(self.call()["status"], "reviews_ended")
+            self.assertEqual(journal.read().reviewer_observations, ((CHILD, OTHER, "completed"),))
+            self.child = ChildTurn(CHILD, TURN, "inProgress", "active")
         factory = self.session.managed_host_factory
         reads = []
         def during_prepare(**kwargs):
@@ -1093,6 +1266,14 @@ class ManagedFlowTests(unittest.TestCase):
         self.assertFalse(self.call()["ok"])
         self.assertEqual(len(reads), 2)
         self.assertEqual(self.effects, ["create", "delete"])
+        if earlier_completion:
+            from task_governance_tool.review_finalization_repository import completed_mismatch_actors
+            saved = type(journal)(journal.path).read()
+            self.assertEqual(saved.reviewer_observations, ((CHILD, OTHER, "unknown"),))
+            self.assertEqual(saved.reviewer_blocker, "finalization_reviewer_mismatch")
+            self.assertFalse(completed_mismatch_actors(saved))
+            self.assertNotIn(b"private preparation read failure", journal.path.read_bytes())
+            return
         expected_status = "unknown" if status in {"unavailable", "changed"} else status
         self.assertEqual(journal.read().reviewer_observations, ((CHILD, TURN, expected_status),))
         self.assertEqual(journal.read().reviewer_blocker, None if status == "completed" else
@@ -1113,6 +1294,15 @@ class ManagedFlowTests(unittest.TestCase):
 
     def test_preparation_healthy_parent_handoff_does_not_invent_failure(self):
         self.preparation_handoff("completed")
+
+    def test_failed_reread_after_an_earlier_completed_turn(self):
+        self.preparation_handoff("failed", earlier_completion=True)
+
+    def test_interrupted_reread_after_an_earlier_completed_turn(self):
+        self.preparation_handoff("interrupted", earlier_completion=True)
+
+    def test_unavailable_reread_after_an_earlier_completed_turn(self):
+        self.preparation_handoff("unavailable", earlier_completion=True)
 
     def test_closed_manual_wait_accepts_new_reviewer_turn(self):
         self.assertTrue(self.call()["ok"])

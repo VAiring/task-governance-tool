@@ -16,6 +16,10 @@ EXIT_TOOL_ERROR = 2
 class TaskgovArgumentParser(argparse.ArgumentParser):
     _task_edit_parser = False
     _edit_diagnostics = False
+    _runner_option = None
+
+    def add_runner_choice(self, option, **kwargs):
+        self._runner_option = self.add_argument(option, action="append", **kwargs).dest
 
     def parse_known_args(self, args=None, namespace=None):
         # Bind diagnostics to the parser/parsed command, never to arbitrary
@@ -26,6 +30,10 @@ class TaskgovArgumentParser(argparse.ArgumentParser):
             getattr(parsed, "command", None) == "task"
             and getattr(parsed, "task_command", None) == "edit"
         )
+        if self._runner_option is not None:
+            values = getattr(parsed, self._runner_option, None)
+            if values:
+                setattr(parsed, self._runner_option, _runner_choice(self._runner_option, values))
         return parsed, remaining
 
     def error(self, message: str) -> None:
@@ -109,14 +117,36 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
+class _RetiredSetupSwitch(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        raise CommandLineError("invalid_argument",
+            "Separate automation switches have retired. Review setup --help and explicitly choose --runner on or --runner off.")
+
+
+def _runner_choice(name: str, values: list[str]) -> str:
+    """Check every occurrence before a single choice reaches a handler."""
+    conflict = "choose either --runner on or --runner off"
+    if name == "runner_plan_action":
+        from .verification_runner_plan_edit import INVALID_OPTION_COMBINATION_MESSAGE, RUNNER_PLAN_ACTIONS
+
+        if "disable" in values:
+            raise CommandLineError("invalid_argument", "use setup --runner off for the project")
+        if not RUNNER_PLAN_ACTIONS.issuperset(values):
+            raise CommandLineError("invalid_argument", "arguments are invalid")
+        conflict = INVALID_OPTION_COMBINATION_MESSAGE
+    if len(set(values)) != 1:
+        raise CommandLineError("invalid_option_combination", conflict)
+    return values[0]
+
+
+def build_parser(*, runner_candidate=False) -> argparse.ArgumentParser:
     parser = TaskgovArgumentParser(
         prog="taskgov",
         description="Local project task-state helper for Codex.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--records-only", action="store_true",
-                        help="restrict this invocation to ordinary Task records; never launch a Runner or change configuration")
+                        help="restrict to ordinary Task records including new Task folders on registration; never launch a Runner or change configuration")
     add_common_options(parser)
     parser.register(
         "action",
@@ -145,10 +175,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     add_common_options(setup_parser)
-    for feature in ("usage-collection", "verification-runner", "effort-advisory", "viewer-reload", "review-wait",
-                    "review-answer-collection", "review-answer-correction"):
-        setup_parser.add_argument("--" + feature, choices=("on", "off"), default=None,
-            help="explicitly save/apply this optional choice after core setup; omission preserves it")
+    from .setup_feature_config import FEATURES, CANDIDATE_FEATURES, LEGACY_RUNNER_FEATURES
+    if runner_candidate:
+        setup_parser.allow_abbrev = False
+        setup_parser.add_argument(*("--" + name.replace("_", "-") for name in LEGACY_RUNNER_FEATURES),
+            action=_RetiredSetupSwitch, nargs="?", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    for name in CANDIDATE_FEATURES if runner_candidate else FEATURES:
+        help_text = "explicitly save/apply this optional choice after core setup; omission preserves it"
+        if name == "runner":
+            help_text = ("recommend on for verification, review dispatch and waiting, answer collection, "
+                         "Git commit and Task completion. Requires explicit consent and separate "
+                         "Task and host authorization. Omission preserves the choice")
+        add_option = setup_parser.add_runner_choice if name == "runner" else setup_parser.add_argument
+        add_option("--" + name.replace("_", "-"), choices=("on", "off"), default=None, help=help_text)
     setup_parser.add_argument(
         "--backup-interval-minutes",
         type=int,
@@ -183,7 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     task_parser = subparsers.add_parser("task", help="task commands")
     task_subparsers = task_parser.add_subparsers(dest="task_command")
-    task_add_parser = task_subparsers.add_parser("add", help="register an explicit task")
+    task_add_parser = task_subparsers.add_parser(
+        "add", help="register explicit tasks and prepare their work folders",
+        description="Register tasks, then create only their missing folders under an existing, eligible task-work/. "
+                    "On folder failure, use setup to fill gaps without repeating registration.",
+    )
     add_common_options(task_add_parser)
     task_add_parser.add_argument("--from-stdin", action="store_true", default=False,
                                  help="register one atomic explicit Task set from UTF-8 JSON stdin")
@@ -284,13 +327,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
     )
+    contract_companions = (
+        "Only an explicitly authorized --runner-plan-action may accompany a later Contract revision. "
+        "Keep metadata, status, review-tier and other edits separate."
+        if runner_candidate else
+        "Keep later Contract edits separate from metadata, status, review-tier and other edits."
+    )
     task_edit_parser = task_subparsers.add_parser(
         "edit", help="update task state or metadata",
         epilog=(
             "Contract edits: always supply --contract-scope and --contract-acceptance together. "
             "A later semantic change also requires --contract-authority-ref (existing explicit "
             "authority) and --contract-change-reason (why the accepted boundary changed). "
-            "Keep later Contract edits separate from metadata, status, review-tier and other edits. "
+            f"{contract_companions} "
             "Initial revision-zero activation instead requires an isolated --status in_progress "
             "transition from ready or blocked and no --contract-change-reason. "
             "Exact canonical content replay is write-free and does not require later authority/reason labels. "
@@ -350,10 +399,24 @@ def build_parser() -> argparse.ArgumentParser:
     task_edit_parser.add_argument("--contract-change-reason", default=argparse.SUPPRESS,
                                   help="reason for a later semantic change; distinct from its authority reference")
     task_edit_parser.add_argument(
+        "--verification-procedure-from-stdin", action="store_true",
+        help=("approve one inline/shared procedure without selecting it. "
+              "With replace, approve and select in one read." if runner_candidate else
+              "record one approved verification procedure without publishing a Runner Plan"),
+    )
+    add_action = task_edit_parser.add_runner_choice if runner_candidate else task_edit_parser.add_argument
+    add_action(
         "--runner-plan-action",
-        metavar="{replace,rebind,detach,disable}",
+        metavar="{replace,rebind,detach}" if runner_candidate else "{replace,rebind,detach,disable}",
         default=argparse.SUPPRESS,
-        help=(
+        help=("Use alone, with a later Contract revision or with a change to verification text. "
+              "Keep completion, reopen and evidence separate. "
+              "Use replace to approve and select one inline/shared procedure from stdin. "
+              "For rebind, pass the data.runner_procedure.rebind object from task show --json TASK_ID "
+              "on stdin to approve and select retained steps. For an authorized change, "
+              "keep version and retained. Set contract_revision and criterion_digest for the resulting Task. "
+              "Use detach to clear selection without input. "
+              "Only setup --runner changes project permission." if runner_candidate else
             "replace, rebind, or detach the selected Task's Runner Plan "
             "entry; disable sets global trusted_local=false while preserving "
             "entries; the first replace on an absent Plan opts the repository "

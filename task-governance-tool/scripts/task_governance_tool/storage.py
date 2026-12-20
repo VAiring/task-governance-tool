@@ -238,6 +238,7 @@ from task_governance_tool.sqlite_connection import (
     UNSUPPORTED_JOURNAL_MODE_MESSAGE,
     VERIFICATION_SPECIFIED_SQL_FUNCTION,
     StorageError,
+    abort_read_connection,
     configure_connection,
     connect,
     connect_existing,
@@ -278,7 +279,7 @@ from task_governance_tool.schema_verification_receipts import (
 )
 
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 40
 PRIVATE_SCHEMA20_MIGRATION_NAME = "verification_runner_shadow"
 PRIVATE_SCHEMA21_MIGRATION_NAME = "verification_runner_gate_basis"
 PRIVATE_SCHEMA22_VERSION = 22
@@ -679,6 +680,7 @@ class SetupStorageState:
     maintenance_enabled: bool
     backup_interval_minutes: int | None
     backup_generations: int | None
+    task_ids: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 
@@ -1225,6 +1227,9 @@ _MIGRATION_NAMES = (
     "runner_closure_lookup_indexes",
     "viewer_finding_lookup_index",
     "evidence_reference_source_index",
+    "integrated_subject_reference",
+    "approved_verification_procedures",
+    "collection_registration_task_indexes",
 )
 
 
@@ -1428,6 +1433,7 @@ _SCHEMA_TABLE_INTRODUCED_VERSION = {
     "review_findings": 5,
     "handoff_records": 7,
     "task_contract_revisions": 8,
+    "task_verification_procedures": 39,
     "task_effort_activity": 9,
     "task_effort_bases": 9,
     "project_maintenance": 10,
@@ -1527,9 +1533,12 @@ _SCHEMA_INDEX_INTRODUCED_VERSION = {
     "idx_viewer_cycles_task_ordinal": 36,
     "idx_evidence_references_source_identity": 37,
     "idx_evidence_references_task_kind": 37,
+    "idx_review_dispatch_entry_task": 40,
+    "idx_review_collection_source_task": 40,
 }
 
 _SCHEMA_TRIGGER_INTRODUCED_VERSION = {
+    "trg_artifact_manifests_migration_origin_insert": 38,
     "trg_task_events_note_body_owner_insert": 28,
     "trg_task_events_note_body_immutable": 28,
     "trg_task_events_note_body_no_delete": 28,
@@ -1615,6 +1624,7 @@ _SCHEMA_TRIGGER_INTRODUCED_VERSION = {
 }
 
 _SCHEMA_COLUMN_INTRODUCED_VERSION = {
+    "column:artifact_manifests.integrated_subject_reference": 38,
     "column:task_owner_transitions.policy_version": 26,
     "column:tasks.verification_not_required_reason": 23,
     "column:task_completion_cycles.verification_not_required_reason": 23,
@@ -5538,7 +5548,7 @@ def _owned_schema_sql_fingerprint(
     *,
     schema_version: int,
 ) -> str:
-    if schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+    if schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
         PRIVATE_SCHEMA20_VERSION,
         PRIVATE_SCHEMA21_VERSION,
         PRIVATE_SCHEMA22_VERSION,
@@ -5613,7 +5623,13 @@ class _Schema33OwnedValidation:
     """Complete owned validation, usable only inside one synchronous admission."""
 
     def __init__(self, connection: sqlite3.Connection) -> None:
-        if current_schema_version(connection) == 37:
+        if current_schema_version(connection) == 40:
+            from task_governance_tool.schema_collection_task_indexes import validate_owned_contract
+        elif current_schema_version(connection) == 39:
+            from task_governance_tool.schema_verification_procedures import validate_owned_contract
+        elif current_schema_version(connection) == 38:
+            from task_governance_tool.schema_integrated_subject import validate_owned_contract
+        elif current_schema_version(connection) == 37:
             from task_governance_tool.schema_evidence_reference_index import validate_owned_contract
         elif current_schema_version(connection) == 36:
             from task_governance_tool.schema_viewer_finding_index import validate_owned_contract
@@ -5648,8 +5664,14 @@ def _validate_completion_evidence_bundle_schema_contract(
     _owned_contract: _Schema33OwnedValidation | None = None,
 ) -> None:
     version = current_schema_version(connection)
-    if version in {33, 34, 35, 36, 37}:
-        if version == 37:
+    if version in {33, 34, 35, 36, 37, 38, 39, 40}:
+        if version == 40:
+            from task_governance_tool.schema_collection_task_indexes import validate_owned_contract
+        elif version == 39:
+            from task_governance_tool.schema_verification_procedures import validate_owned_contract
+        elif version == 38:
+            from task_governance_tool.schema_integrated_subject import validate_owned_contract
+        elif version == 37:
             from task_governance_tool.schema_evidence_reference_index import validate_owned_contract
         elif version == 36:
             from task_governance_tool.schema_viewer_finding_index import validate_owned_contract
@@ -5868,7 +5890,7 @@ def _verification_receipt_trigger_definitions(
     }
     definitions: dict[str, str] = {}
     statements = list(verification_receipt_schema_statements())
-    if schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION}:
+    if schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION}:
         statements = [
             (
                 _task_completion_cycle_verification_basis_v21_trigger_sql()
@@ -6628,14 +6650,14 @@ def _validate_cycle_verification_receipt(
     _validate_cycle_verification_receipt_projection(cycle, receipt)
 
 
-def _validate_continuation_cycle_receipts(connection: sqlite3.Connection, cycle: CompletionCycle) -> None:
+def _validate_continuation_cycle_receipts(connection: sqlite3.Connection, cycle: CompletionCycle) -> tuple[str, ...]:
     from .review_continuation_evidence import decode_graph_json
     from .review_continuation_evidence_repository import validate_frozen_against_core
     if current_schema_version(connection) < 29 or cycle.completion_evidence_bundle_id is None:
         raise completion_history_inconsistent()
     row = connection.execute("SELECT * FROM completion_evidence_bundles WHERE completion_evidence_bundle_id=?",
         (cycle.completion_evidence_bundle_id,)).fetchone()
-    if (row is None or (row["source_schema_version"],row["bundle_version"]) not in ((29,3),(30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4))
+    if (row is None or (row["source_schema_version"],row["bundle_version"]) not in ((29,3),(30,4),(31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4))
         or row["project_id"] != cycle.project_id or row["task_id"] != cycle.task_id
         or row["completion_cycle_id"] != cycle.completion_cycle_id):
         raise completion_history_inconsistent()
@@ -6670,20 +6692,20 @@ def _validate_continuation_cycle_receipts(connection: sqlite3.Connection, cycle:
         or cycle.gate_basis.qualifying_independent_passes != len(passes)
         or cycle.gate_basis.required_independent_passes != required):
         raise completion_history_inconsistent()
+    return tuple(passes)
 
 
 def _validate_cycle_receipts(
     connection: sqlite3.Connection,
     cycle: CompletionCycle,
-) -> None:
+) -> tuple[str, ...]:
     if cycle.verification_basis_version == 1:
         _validate_cycle_verification_receipt(connection, cycle)
     basis = cycle.gate_basis
     if basis.version == 0:
-        return
+        return ()
     if basis.version == 2:
-        _validate_continuation_cycle_receipts(connection, cycle)
-        return
+        return _validate_continuation_cycle_receipts(connection, cycle)
     target_parameters = (
         cycle.project_id,
         cycle.task_id,
@@ -6789,6 +6811,7 @@ def _validate_cycle_receipts(
         fallback_receipt_id=fallback_receipt_id,
         not_required_receipt_id=not_required_receipt_id,
     )
+    return tuple(str(row["review_receipt_id"]) for row in independent_rows)
 
 
 def _validate_cycle_receipt_projection(
@@ -8978,7 +9001,7 @@ def _match_current_done_completion_cycle_locked(
     if validate_structure:
         version = current_schema_version(connection)
         if (
-            version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 15, 16, 17, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
+            version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 15, 16, 17, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
             or missing_migration_versions(connection, version)
             or schema_objects_inconsistent_with_version(connection, version)
         ):
@@ -10328,10 +10351,22 @@ def _apply_post22_migrations(connection: sqlite3.Connection) -> list[int]:
         from task_governance_tool.schema_viewer_finding_index import migrate
         if migrate(connection):
             applied.append(36)
-    if SCHEMA_VERSION >= 37:
+    if SCHEMA_VERSION >= 37 and current_schema_version(connection) <= 37:
         from task_governance_tool.schema_evidence_reference_index import migrate
         if migrate(connection):
             applied.append(37)
+    if SCHEMA_VERSION >= 38 and current_schema_version(connection) <= 38:
+        from task_governance_tool.schema_integrated_subject import migrate
+        if migrate(connection):
+            applied.append(38)
+    if SCHEMA_VERSION >= 39 and current_schema_version(connection) <= 39:
+        from task_governance_tool.schema_verification_procedures import migrate
+        if migrate(connection):
+            applied.append(39)
+    if SCHEMA_VERSION >= 40:
+        from task_governance_tool.schema_collection_task_indexes import migrate
+        if migrate(connection):
+            applied.append(40)
     return applied
 
 
@@ -10363,7 +10398,7 @@ def apply_migrations(
             "migration_required",
             "database schema is inconsistent with its declared version",
         )
-    if version in {22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37} and SCHEMA_VERSION >= 23:
+    if version in {22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40} and SCHEMA_VERSION >= 23:
         return _apply_post22_migrations(connection), []
     if version == PRIVATE_SCHEMA22_VERSION:
         _migrate_schema22_connection(connection)
@@ -10690,13 +10725,16 @@ def _validate_evidence_ledger_schema_contract(
         )
         if match is None:
             raise AssertionError("evidence-ledger table inventory is incomplete")
+        if match.group(1) == "artifact_manifests" and current_schema_version(connection) >= 38:
+            from .schema_integrated_subject import SUBJECT_COLUMN
+            statement = statement.replace("created_at TEXT NOT NULL,", "created_at TEXT NOT NULL, " + SUBJECT_COLUMN + ",")
         expected_sql = _normalized_schema_sql(statement)
         if (
             match.group(1) == "evidence_references"
-            and current_schema_version(connection) in {PRIVATE_SCHEMA22_VERSION, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}
+            and current_schema_version(connection) in {PRIVATE_SCHEMA22_VERSION, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}
         ):
             expected_sql = dict(_SCHEMA22_EXPECTED_OBJECTS)["evidence_references"][2]
-            if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37}:
+            if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
                 expected_sql = expected_sql.replace("'trusted_caller',", "'trusted_caller', 'taskgov_answer_collector',")
         row = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -10952,7 +10990,13 @@ def _validate_evidence_ledger_schema_contract(
             if continuation_table:
                 # The exact schema-29 fingerprint owns the changed constraints;
                 # all old column/FK contracts are still checked below.
-                if current_schema_version(connection) == 37:
+                if current_schema_version(connection) == 40:
+                    from task_governance_tool.schema_collection_task_indexes import validate_owned_contract
+                elif current_schema_version(connection) == 39:
+                    from task_governance_tool.schema_verification_procedures import validate_owned_contract
+                elif current_schema_version(connection) == 38:
+                    from task_governance_tool.schema_integrated_subject import validate_owned_contract
+                elif current_schema_version(connection) == 37:
                     from task_governance_tool.schema_evidence_reference_index import validate_owned_contract
                 elif current_schema_version(connection) == 36:
                     from task_governance_tool.schema_viewer_finding_index import validate_owned_contract
@@ -10970,7 +11014,7 @@ def _validate_evidence_ledger_schema_contract(
                     from task_governance_tool.schema_review_answers import validate_owned_contract
                 else:
                     from task_governance_tool.schema_review_continuation import validate_owned_contract
-                if current_schema_version(connection) not in {33, 34, 35, 36, 37}:
+                if current_schema_version(connection) not in {33, 34, 35, 36, 37, 38, 39, 40}:
                     validate_owned_contract(connection)
                 elif _owned_contract is not None:
                     _owned_contract.require(connection)
@@ -11046,7 +11090,7 @@ def _validate_evidence_ledger_schema_contract(
                     "NONE",
                 )
             )
-        if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37} and table_name == "review_receipts" and column_name == "review_provenance_id":
+        if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40} and table_name == "review_receipts" and column_name == "review_provenance_id":
             expected_foreign_keys = []
         actual_foreign_keys = [
             signature
@@ -11112,7 +11156,7 @@ def _validate_evidence_ledger_schema_contract(
             )
         )
     }
-    if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37}:
+    if current_schema_version(connection) in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         name = "trg_review_receipts_provenance_basis_insert"
         expected_triggers[name] = expected_triggers[name].replace("NEW.review_provenance_basis_version = 1", "NEW.review_provenance_basis_version IN (1,2)")
     actual_triggers = {
@@ -11605,6 +11649,7 @@ class _ValidatedManifestRecord:
     binding: Any
     source: Any
     contract_revision: int
+    entries: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -11821,13 +11866,13 @@ def _completion_bundle_version_basis_valid(
             and cycle.verification_basis_kind is None
             and cycle.verification_runner_observation_id is None
         )
-    if (source_schema_version, bundle_version) not in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4)}:
+    if (source_schema_version, bundle_version) not in {(20, 2), (21, 2), (22, 2), (23, 2), (24, 2), (25, 2), (26, 2), (27, 2), (28, 2), (29, 2), (29, 3), (30,4), (31,4),(32,4),(33,4),(34,4),(35,4),(36,4),(37,4),(38,4),(39,4),(40,4)}:
         return False
     if verification_basis_kind != cycle.verification_basis_kind:
         return False
     if verification_basis_kind == "runner_observation":
         return (
-            source_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+            source_schema_version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
                 PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION,
             }
             and verification_receipt_id is None
@@ -12087,8 +12132,14 @@ def _validate_current_schema_contract(
         if missing_migration_versions(connection, version):
             raise _unreadable_project_state()
 
-        if version in {33, 34, 35, 36, 37}:
-            if version == 37:
+        if version in {33, 34, 35, 36, 37, 38, 39, 40}:
+            if version == 40:
+                from task_governance_tool.schema_collection_task_indexes import MIGRATION_NAME
+            elif version == 39:
+                from task_governance_tool.schema_verification_procedures import MIGRATION_NAME
+            elif version == 38:
+                from task_governance_tool.schema_integrated_subject import MIGRATION_NAME
+            elif version == 37:
                 from task_governance_tool.schema_evidence_reference_index import MIGRATION_NAME
             elif version == 36:
                 from task_governance_tool.schema_viewer_finding_index import MIGRATION_NAME
@@ -12249,14 +12300,14 @@ def _validate_current_schema_structure(
                 validate_all_rows(connection)
         if not operation_local and version == PRIVATE_SCHEMA20_VERSION:
             validate_current_schema20_admitted_rows(connection)
-        elif not operation_local and version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION}:
+        elif not operation_local and version in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, PRIVATE_SCHEMA21_VERSION, PRIVATE_SCHEMA22_VERSION}:
             runner_graph = validate_current_schema21_admitted_rows(connection)
-        if not operation_local and version in {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+        if not operation_local and version in {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
             from task_governance_tool.task_ownership import validate_storage_rows
             validate_storage_rows(connection)
         if not operation_local or review_task is not None:
             _validate_review_storage_rows(connection, version, review_task=review_task)
-        if not operation_local and version in {28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+        if not operation_local and version in {28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
             from task_governance_tool.schema_task_event_notes import validate_note_rows
             validate_note_rows(connection)
         return _CurrentSchemaAdmission(version, runner_graph)
@@ -12264,7 +12315,7 @@ def _validate_current_schema_structure(
 
 def _validate_review_storage_rows(connection, version, *, review_task=None) -> None:
     """Validate review relations in one admitted global or selected scope."""
-    if version in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+    if version in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         from task_governance_tool.review_session_repository import read_bindings
         if review_task is None:
             read_bindings(connection)
@@ -12282,7 +12333,7 @@ def _validate_review_storage_rows(connection, version, *, review_task=None) -> N
 
 def _validate_collected_review_storage_rows(connection, version, *, review_task=None) -> None:
     """Collected-source and judgment admission, separate from session bindings."""
-    if version in {30, 31, 32, 33, 34, 35, 36, 37}:
+    if version in {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         from task_governance_tool.review_answer_repository import validate_storage_rows
         from task_governance_tool.review_continuation_repository import validate_judgment_storage
         validate_storage_rows(connection, review_task=review_task)
@@ -12468,8 +12519,12 @@ def connect_initialized(
     managed_backup_source: bool = False,
     review_task_id: str | None = None,
     operation_local: bool = False,
+    no_wait: bool = False,
 ) -> sqlite3.Connection:
     """Open a current, project-matching database without taking a write lock."""
+    from .review_effect_scope import task_effect_is_held
+
+    no_wait = no_wait or task_effect_is_held()
     validate_operational_journal_state(target.db_path)
     if not target.db_path.exists():
         raise StorageError(
@@ -12477,7 +12532,8 @@ def connect_initialized(
             "project state is not set up; run setup first",
         )
     try:
-        connection = connect_existing(target.db_path)
+        connection = (connect_existing(target.db_path, timeout=0) if no_wait
+                      else connect_existing(target.db_path))
     except sqlite3.Error as exc:
         if not target.db_path.exists():
             raise StorageError(
@@ -12562,6 +12618,7 @@ def _connect_validated_readonly(
         raise operational_sqlite_error(
             exc,
             fallback_message="could not open database",
+            readonly=True,
         ) from exc
     try:
         if deadline is not None:
@@ -12572,16 +12629,12 @@ def _connect_validated_readonly(
         validator(connection, target)
         if deadline is not None and monotonic() >= deadline:
             raise StorageError("database_busy", "numerical collection budget exhausted")
-    except sqlite3.Error as exc:
-        connection.rollback()
-        connection.close()
-        raise operational_sqlite_error(
-            exc,
-            fallback_message="could not inspect database",
-        ) from exc
-    except Exception:
-        connection.rollback()
-        connection.close()
+    except Exception as exc:
+        abort_read_connection(connection, exc, rollback=True)
+        if isinstance(exc, sqlite3.Error):
+            raise operational_sqlite_error(
+                exc, fallback_message="could not inspect database", readonly=True,
+            ) from exc
         raise
     return connection
 
@@ -12679,18 +12732,16 @@ def _validate_snapshot_database_state(
                 raise
             raise _unreadable_project_state() from exc
 
-    if current_admitted:
-        # The complete Evidence Ledger above already validates Runner
-        # references, so the separate current-schema Runner pass is redundant.
-        _validate_collected_review_storage_rows(connection, version)
-    if version in {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+    # Validate collection structures introduced in v30 at their source version.
+    _validate_collected_review_storage_rows(connection, version)
+    if version in {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         from task_governance_tool.task_ownership import validate_storage_rows
         validate_storage_rows(connection)
-    if not current_admitted and version in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+    if not current_admitted and version in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         from task_governance_tool.review_session_repository import read_bindings
         read_bindings(connection)
 
-    if version in {28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+    if version in {28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         from task_governance_tool.schema_task_event_notes import validate_note_rows
         validate_note_rows(connection)
     required_tables = {
@@ -12786,7 +12837,7 @@ def validate_snapshot_database_for_viewer(
     """Validate a Viewer source and issue one current Evidence Task proof."""
 
     version, task_rows = _validate_snapshot_database_state(connection, target)
-    if version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}:
+    if version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}:
         return ViewerSnapshotDatabaseValidation(source_schema_version=version)
     if task_rows is None:
         raise _unreadable_project_state()
@@ -12861,7 +12912,7 @@ def _consume_validated_viewer_task_batch(
         or query_only != 1
         or type(data_version) is not int
         or data_version != issuance.data_version
-        or source_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
+        or source_schema_version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
         or issuance.source_schema_version != source_schema_version
         or type(project_id) is not str
         or not project_id
@@ -12920,6 +12971,21 @@ def count_tasks(connection: sqlite3.Connection, project_id: str) -> dict[str, in
     return counts
 
 
+def read_backup_preview_task_ids(
+    connection: sqlite3.Connection, project_id: str,
+) -> tuple[str, ...] | None:
+    """Project only IDs from the pinned, validated recovery snapshot."""
+    try:
+        return tuple(row[0] for row in connection.execute(
+            "SELECT task_id FROM tasks WHERE project_id = ? ORDER BY task_id",
+            (project_id,),
+        ))
+    except sqlite3.Error:
+        # An unavailable folder preview is neither an empty project nor a
+        # reason to change core recovery selection.
+        return None
+
+
 @_reuse_read_integrity
 def read_setup_state(
     connection: sqlite3.Connection,
@@ -12935,6 +13001,7 @@ def read_setup_state(
                 maintenance_enabled=False,
                 backup_interval_minutes=None,
                 backup_generations=None,
+                task_ids=(),
             )
         if version > SCHEMA_VERSION:
             raise StorageError(
@@ -12981,6 +13048,15 @@ def read_setup_state(
             validated_task_rows = _validate_schema22_storage_with_task_rows(connection)
         elif version == 23:
             from task_governance_tool.schema_verification_declaration import _validate_storage_with_task_rows
+            validated_task_rows = _validate_storage_with_task_rows(connection)
+        elif version == 40:
+            from task_governance_tool.schema_collection_task_indexes import _validate_storage_with_task_rows
+            validated_task_rows = _validate_storage_with_task_rows(connection)
+        elif version == 39:
+            from task_governance_tool.schema_verification_procedures import _validate_storage_with_task_rows
+            validated_task_rows = _validate_storage_with_task_rows(connection)
+        elif version == 38:
+            from task_governance_tool.schema_integrated_subject import _validate_storage_with_task_rows
             validated_task_rows = _validate_storage_with_task_rows(connection)
         elif version == 37:
             from task_governance_tool.schema_evidence_reference_index import _validate_storage_with_task_rows
@@ -13041,6 +13117,8 @@ def read_setup_state(
             )
         elif any(row["project_id"] != target.project.project_id for row in validated_task_rows):
             raise _unreadable_project_state()
+        else:
+            task_rows = validated_task_rows
         if version == SCHEMA_VERSION and validated_task_rows is None:
             try:
                 validate_completion_cycle_storage(connection)
@@ -13078,6 +13156,7 @@ def read_setup_state(
                 schema_version=version,
                 needs_initialize=False,
                 needs_migration=True,
+                task_ids=tuple(row["task_id"] for row in task_rows),
                 maintenance_enabled=bool(
                     maintenance is not None and maintenance.enabled
                 ),
@@ -13117,6 +13196,7 @@ def read_setup_state(
             schema_version=version,
             needs_initialize=False,
             needs_migration=False,
+            task_ids=tuple(row["task_id"] for row in task_rows),
             maintenance_enabled=maintenance.enabled,
             backup_interval_minutes=maintenance.backup_interval_minutes,
             backup_generations=maintenance.backup_generations,
@@ -13138,6 +13218,7 @@ def inspect_setup_state(target: DatabaseTarget) -> SetupStorageState:
             maintenance_enabled=False,
             backup_interval_minutes=None,
             backup_generations=None,
+            task_ids=(),
         )
     try:
         with closing(connect_readonly(target.db_path)) as connection:
@@ -13201,80 +13282,40 @@ def _is_exact_empty_completion_history_database(db_path: Path) -> bool:
         with closing(connect_readonly(db_path)) as connection:
             version = current_schema_version(connection)
             if (
-                version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 15, 16, 17, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
+                version not in {23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 15, 16, 17, 18, 19, 20, 21, PRIVATE_SCHEMA22_VERSION}
                 or missing_migration_versions(connection, version)
                 or schema_objects_inconsistent_with_version(connection, version)
             ):
                 return False
             _validate_completion_history_structure(connection)
+            if version == 40:
+                from .schema_collection_task_indexes import validate_owned_contract
+                validate_owned_contract(connection)
+            elif version == 39:
+                from .schema_verification_procedures import validate_owned_contract
+                validate_owned_contract(connection)
+            elif version == 38:
+                from .schema_integrated_subject import validate_owned_contract
+                validate_owned_contract(connection)
             object_counts = {
                 str(row["type"]): int(row["count"])
                 for row in connection.execute(
                     """
                     SELECT type, COUNT(*) AS count
                       FROM sqlite_master
-                     WHERE name NOT LIKE 'sqlite_%'
+                     WHERE name NOT GLOB 'sqlite_*'
                      GROUP BY type
                     """
                 ).fetchall()
             }
-            expected_object_counts = (
-                {"index": 64, "table": 52, "trigger": 107}
-                if version == 37 else
-                {"index": 62, "table": 52, "trigger": 107}
-                if version == 36 else
-                {"index": 60, "table": 52, "trigger": 107}
-                if version == 35 else
-                {"index": 52, "table": 52, "trigger": 107}
-                if version == 34 else
-                {"index": 51, "table": 50, "trigger": 101}
-                if version == 33 else
-                {"index": 48, "table": 50, "trigger": 101}
-                if version == 32 else
-                {"index": 47, "table": 50, "trigger": 101}
-                if version in {30, 31} else
-                {"index": 47, "table": 45, "trigger": 91}
-                if version == 29 else
-                {"index": 46, "table": 40, "trigger": 76}
-                if version == 28 else
-                {"index": 46, "table": 40, "trigger": 73}
-                if version in {26, 27} else
-                {"index": 46, "table": 40, "trigger": 70}
-                if version == 25 else
-                {"index": 45, "table": 39, "trigger": 67}
-                if version == 24 else
-                {
-                    "index": 42,
-                    "table": 35,
-                    "trigger": 60 if version == 23 else 59,
-                }
-                if version in {23, 20, 21, PRIVATE_SCHEMA22_VERSION}
-                else
-                {
-                    "index": 32,
-                    "table": 31,
-                    "trigger": 47,
-                }
-                if version == 19
-                else
-                {
-                    "index": 28,
-                    "table": 26,
-                    "trigger": 35,
-                }
-                if version == 18
-                else {
-                    "index": 23,
-                    "table": 18,
-                    "trigger": 16,
-                }
-                if version == 17
-                else {
-                    "index": 20,
-                    "table": 17,
-                    "trigger": 12,
-                }
-            )
+            expected_object_counts = {
+                kind: sum(introduced <= version for introduced in inventory.values())
+                for kind, inventory in (
+                    ("table", _SCHEMA_TABLE_INTRODUCED_VERSION),
+                    ("index", _SCHEMA_INDEX_INTRODUCED_VERSION),
+                    ("trigger", _SCHEMA_TRIGGER_INTRODUCED_VERSION),
+                )
+            }
             if object_counts != expected_object_counts:
                 return False
             if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
@@ -13288,7 +13329,7 @@ def _is_exact_empty_completion_history_database(db_path: Path) -> bool:
                     SELECT name
                       FROM sqlite_master
                      WHERE type = 'table'
-                       AND name NOT LIKE 'sqlite_%'
+                       AND name NOT GLOB 'sqlite_*'
                      ORDER BY name
                     """
                 ).fetchall()

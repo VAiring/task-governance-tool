@@ -221,6 +221,7 @@ other-owner inspection. Missing caller identity selects no owned work and adds
 start permission. It returns the selected Task's complete normal `task show` data, including
 Contract, latest checkpoint, current constraints/blockers, gates, and routing.
 It never starts a Task or changes state, evidence, or gate requirements.
+The selected detail includes the Task's [work folder path](#registration-work-folders).
 
 Success data is exactly `selection`, `current`, `next`, and `selected`.
 `selection` is `current`, `next`, or `none`; `current` is the existing compact
@@ -545,7 +546,8 @@ and read-only rejection retain the ordinary error envelope. No successful
 subset from this invocation survives a rollback; previously registered Tasks
 are never removed. Post-commit maintenance runs once for the whole mutation.
 
-After either single or batch registration commits and closes its writer, one
+After either single or batch registration commits and closes its writer,
+[work folder preparation](#registration-work-folders) runs once. Then one
 read-only context preparation uses ordinary operation-local state admission and the
 existing fixed `task context` composition. Success adds exactly one
 `data.context_preparation={status:"ready",context:<task.context data>,errors:[]}`,
@@ -590,6 +592,43 @@ further write and add only a remainder proven missing under current authority.
 Never blindly replay, delete successful Tasks, or rerun splitting. Existing
 partial-add recovery still applies to a sequence of separate single-add calls.
 
+<a id="registration-work-folders"></a>
+
+#### Registration Work Folders
+
+Authorized single and batch registration includes one bounded directory
+operation after commit. For exactly the IDs returned by this writer, in
+input order and regardless of initial status, create only missing directories
+under the existing project `task-work/` root. Apply the [Task work folder
+mapping and safeguards](setup-state-specification.md#task-work-folders)
+including physical identity, Git exclusion and tracking checks. Only explicit
+Setup may prepare the root or fill gaps for prior Tasks. A failed registration
+performs no folder work.
+
+Success includes one `data.task_folders` report in the Setup shape. Text shows
+each path and outcome and gives the reason and Setup remedy on failure.
+If the checked root is missing, report `incomplete`, root status `missing`,
+error `folder_unavailable` and all rows `not_checked`. If the project identity
+or folder service is unavailable, use the same result with root status
+`not_checked`. Preserve known partial outcomes. Folder and context preparation
+are independent. Neither changes the successful registration, exit status
+or the other result. Correct the cause and run explicit Setup for missing
+folders. Never register the same Tasks again to recover.
+
+Public `task show` (including audit) and an explicit successful
+`task edit --status in_progress` return the Task's project-relative
+`data.task_folder_path` and show it in text. Both ordinary and embedded
+`task context` report the selected Task's own path in its detail, even
+when it differs from every registered Task. Absent selection stays null.
+These projections derive the path from the validated ID without looking up
+or creating directories. They confer no write permission or proof of readiness.
+
+Use that Task's available folder for permitted working materials such as
+investigation notes, comparisons and temporary verification material.
+Keep formal outputs, evidence and review originals in their designated
+locations. No automatic filing, relocation, deletion, sharing or monitoring
+of existing materials is authorized.
+
 ### Verification Declaration
 
 Task verification has three structural states: `unspecified`, `required`, and
@@ -620,6 +659,29 @@ current target, generation, completion evidence and reviews by the existing
 verification-edit rule. Old evidence is retained as history. Prior blank Tasks
 remain unspecified, including after a prior done Task is explicitly reopened;
 their old completion history is not retroactively reclassified.
+
+#### Approved Verification Procedure
+
+A Task with a positive Contract revision and required verification may record
+the approved executable procedure in its existing registration or edit.
+`task add --from-stdin` accepts `verification_procedure` in the individual Task
+item. `task edit --verification-procedure-from-stdin` accepts the same bounded
+JSON value, alone or with a verification declaration. Existing rules for an
+explicit Runner Plan action and Contract-only revisions still apply.
+
+`{"kind":"inline","draft":...}` admits one closed Runner Plan Draft.
+`{"kind":"shared","path":"...","digest":"sha256:..."}` selects a bounded,
+regular committed JSON document from the governed repository's HEAD when the
+Task records the procedure. Its exact fields are `version: 1`, `criteria` (one
+through 64 unique verification criterion digests), and `draft`. Its bytes
+must match the explicitly supplied digest and its scope must include this
+Task's exact verification criterion. The resolved validated steps and scoped
+reference are retained with the Task's Contract revision and criterion.
+Authorizing the procedure records its declared scope; it implies no Runner
+trust, Plan publication, or execution. Changing or clearing verification or
+revising the Contract invalidates the old procedure. Changing the approved
+procedure after target capture requires a fresh target and evidence. A Task with legacy
+prose may continue to use manual verification until its procedure is confirmed.
 
 ### Task Contract
 
@@ -826,7 +888,8 @@ helper uses its sanitized failure envelope and nonzero exit. This option grants
 no host permission by itself and never weakens an ordinary validator.
 
 Admitted operations are existing read/selection/diagnosis, explicit Task
-registration (including its initial Contract, individual or structured stdin),
+registration (including its initial Contract and [new Task folders](#registration-work-folders),
+individual or structured stdin),
 ordinary state/reason/note updates, checkpoints, local Handoff recording and
 reads, target/Packet preparation without Runner execution, Verification/Review
 Receipt and Finding registration/resolution, and ordinary `task complete`.
@@ -1121,8 +1184,8 @@ no automatic stop, recurring check, stored classifier, Task model, or permission
 An explicit request to register or taskize work authorizes registration of
 each final group through `task add`; multiple finalized groups use its
 [structured input](#structured-task-registration) in one atomic registration.
-It authorizes no implementation,
-target-project mutation, Git or network operation, external delivery, or
+Beyond the [new Task folders](#registration-work-folders) it authorizes no
+implementation, target-project mutation, Git write, network operation, external delivery, or
 permission expansion. Each non-zero Contract copies only scope, acceptance,
 constraints, and authority reference that the governing sources or user
 instruction state explicitly. It never infers acceptance or permissions merely
@@ -1475,3 +1538,53 @@ verification privacy/capacity candidate-local exception. Valid revision-zero
 and latest-positive states remain byte-compatible. Intentional empty review
 target with positive generation and canonical stored-lane behavior are
 unchanged.
+
+## Conditional Procedure Approval
+
+The [redesign](automatic-completion-redesign-plan.md#procedure-reuse)
+separates approval of one procedure from selection of that procedure
+for Runner execution. Preserve existing Task ownership and exact criterion
+requirements for both inline and committed shared inputs. Shared input
+keeps its source digest and allowed criteria. A changed shared file cannot
+substitute different steps at execution. A declaration, approval or
+selection alone never starts a process.
+
+A change to the Contract revision, verification criterion or approved
+procedure revokes earlier execution authority and requires a fresh target
+and evidence after capture. This includes changing only the procedure.
+Apply the following rules in the same edit transaction.
+
+- With explicit authority to select an approved replacement, bind it to
+  the new basis. With explicit detach, clear the selection, including
+  any outstanding invalidation. Preserve any still valid approval.
+- Otherwise a previously selected Task remains invalidated until explicit
+  reselection or detach. Later edits, including a return to identical
+  steps, cannot clear that state. A previously unbound Task stays unbound.
+
+A semantic replay creates no authority. Both routes use the resulting
+[selection state](runner-execution-specification.md#selecting-a-new-verification)
+for fresh requests. No earlier request can use a later selection.
+
+Use the [candidate edit inputs](runner-plan-authoring-specification.md#conditional-runner-input).
+Keep the existing ownership and status rules. A completed Task must be
+reopened before any selection change, including detach. A cancelled Task
+allows selection-only detach. Keep initial Contract activation on an
+existing revision-zero Task isolated. It cannot include procedure approval
+or any selection action, including detach. A selection action can stand
+alone or accompany a later semantic Contract revision or an actual change
+to verification text.
+Completion, reopen and evidence markers cannot accompany selection.
+A criteria-only change with no action remains valid and invalidates any
+selection. A selection-only change leaves the captured target and its
+required evidence intact.
+
+A retained legacy procedure requires **explicit reapproval at next use**
+under the [new limits](runner-execution-specification.md#run-limits-and-results).
+Identify the exact retained content, Task and basis and disclose the
+resource change before approval. Reuse the saved steps without retyping
+them. Recheck provenance and scope. If the original basis is stale,
+require the existing explicit basis-change authorization as well.
+A missing, ambiguous or changed source cannot be approved by guesswork.
+Refusal or deferral keeps the stored content and prevents execution.
+A former Plan-only entry cannot grant an automatic approval. No legacy
+execution branch or recurring question for an unchanged approval is added.

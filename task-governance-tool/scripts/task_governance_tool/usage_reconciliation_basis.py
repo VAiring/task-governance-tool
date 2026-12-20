@@ -64,6 +64,14 @@ class _PageCore:
                     raise UsageError("usage_pending")
         return self.core
 
+    @contextmanager
+    def selected_read(self):
+        """Borrow the entry basis for a selected native lookup only."""
+        if self.expected_core is None:
+            raise UsageError("usage_schema_invalid")
+        yield self.read()
+        self.release(self.expected_core)
+
 
 @contextmanager
 def page_writer(repository, core_reader):
@@ -71,8 +79,14 @@ def page_writer(repository, core_reader):
     # AFTER the writer context commits or rolls back, including exceptional exit.
     with ExitStack() as readers, repository.connection(write=True) as connection:
         page = _PageCore(repository, connection, core_reader, readers)
-        yield connection, page
-        page.read()
+        try:
+            yield connection, page
+            page.read()
+        except BaseException:
+            # A failed page cannot adopt anything. Release Core before a
+            # potentially large numerical rollback.
+            readers.close()
+            raise
 
 
 def admit_identity(repository, connection):
@@ -81,7 +95,9 @@ def admit_identity(repository, connection):
     previous = _decode(row)
     reset = previous != identity or generation < row["observed_generation"]
     if reset:
-        repository._reset_reconciliation(connection)
+        # An absent frontier prevents display/adoption and routes both entry
+        # points through the same resumable clearing of derived rows.
+        connection.execute("DELETE FROM usage_reconcile_core_cursor")
     if reset or row["observed_generation"] != generation:
         connection.execute("INSERT INTO usage_reconcile_identity VALUES (1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
             "document=excluded.document,digest=excluded.digest,observed_generation=excluded.observed_generation",

@@ -12,11 +12,14 @@ import stat
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from task_governance_tool import _verification_runner_win32 as _win32
-from task_governance_tool.verification_runner import RUNNER_POLICY_DIGEST
+from task_governance_tool.verification_runner import (
+    RUNNER_CANDIDATE_POLICY_DIGEST, RUNNER_POLICY_DIGEST,
+)
 from task_governance_tool._verification_runner_win32 import (
     JobAccounting,
     JobLimits,
@@ -30,13 +33,22 @@ from task_governance_tool.verification_runner_process import (
     RunnerProcessResultV1,
     RunnerProcessStepResultV1,
     RunnerProcessStepV1,
+    RunnerProcessStepV2,
+    _ExecutionBudget,
+    _ProcessSequence,
+    _cpu_limit,
+    _current_deployment_launch_guard,
+    _denied_step,
     _fail,
+    _prelaunch_rejection,
     _result,
+    _run_legacy,
 )
 
 
 MAX_COMMAND_LINE_UTF16_UNITS = 24_576
 MAX_ENVIRONMENT_BLOCK_UTF16_UNITS = 24_576
+_LEGACY_CURRENT_DIRECTORY_BUFFER_UNITS = 260
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _ENVIRONMENT_KEYS = (
@@ -52,6 +64,7 @@ _ENVIRONMENT_KEYS = (
     "USERPROFILE",
     "WINDIR",
 )
+_ENVIRONMENT_KEYS_WITH_GIT = (*_ENVIRONMENT_KEYS[:3], "PATH", *_ENVIRONMENT_KEYS[3:])
 
 _NATIVE_REASON_MAP = {
     "sandbox_unavailable": "runtime_unavailable",
@@ -118,7 +131,7 @@ def _validate_clean_environment_shape(
     entries: object,
     scratch_root: Path,
 ) -> str:
-    if type(entries) is not tuple or len(entries) != 11:
+    if type(entries) is not tuple:
         _fail()
     if any(
         type(item) is not tuple
@@ -128,12 +141,9 @@ def _validate_clean_environment_shape(
         for item in entries
     ):
         _fail()
-    exact = entries
-    if tuple(key for key, _value in exact) != _ENVIRONMENT_KEYS:
+    if tuple(key for key, _value in entries) not in (_ENVIRONMENT_KEYS, _ENVIRONMENT_KEYS_WITH_GIT):
         _fail()
-    if len({key.casefold() for key, _value in exact}) != 11:
-        _fail()
-    values = dict(exact)
+    values = dict(entries)
     if any(
         not _valid_unicode(
             value,
@@ -172,7 +182,9 @@ def _validate_clean_environment_shape(
         )
     ):
         _fail()
-    block = "".join(f"{key}={value}\0" for key, value in exact) + "\0"
+    if "PATH" in values and not _valid_git_directory(Path(values["PATH"])):
+        _fail()
+    block = "".join(f"{key}={value}\0" for key, value in entries) + "\0"
     if (
         len(block.encode("utf-16-le", errors="strict")) // 2
         > MAX_ENVIRONMENT_BLOCK_UTF16_UNITS
@@ -206,8 +218,8 @@ def quote_windows_argument(argument: str) -> str:
     return "".join(quoted)
 
 
-def quote_windows_argv(argv: tuple[str, ...]) -> str:
-    if type(argv) is not tuple or not argv or len(argv) > 76:
+def quote_windows_argv(argv: tuple[str, ...], *, candidate: bool = False) -> str:
+    if type(argv) is not tuple or not argv or (not candidate and len(argv) > 76):
         _fail()
     command_line = " ".join(quote_windows_argument(argument) for argument in argv)
     if (
@@ -221,6 +233,8 @@ def quote_windows_argv(argv: tuple[str, ...]) -> str:
 def build_clean_environment(
     windows_directory: Path,
     scratch_root: Path,
+    *,
+    git_directory: Path | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Build the exact credential-clean tuple from parent-verified paths."""
 
@@ -253,18 +267,25 @@ def build_clean_environment(
         "USERPROFILE": str(scratch_root / "home"),
         "WINDIR": str(windows_directory),
     }
-    entries = tuple((key, values[key]) for key in _ENVIRONMENT_KEYS)
+    keys = _ENVIRONMENT_KEYS
+    if git_directory is not None:
+        values["PATH"] = str(git_directory)
+        keys = _ENVIRONMENT_KEYS_WITH_GIT
+    entries = tuple((key, values[key]) for key in keys)
     _validate_clean_environment_shape(entries, scratch_root)
     return entries
 
 
-def prepare_clean_environment(scratch_root: Path) -> tuple[tuple[str, str], ...]:
+def prepare_clean_environment(
+    scratch_root: Path, *, repo: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
     """Prepare Windows environment entries without exposing OS inputs upstream."""
 
     system_root = os.environ.get("SystemRoot")
     if not system_root:
         _fail()
-    return build_clean_environment(Path(system_root), scratch_root)
+    git_directory = _host_git_directory(repo, scratch_root.parent) if repo is not None else None
+    return build_clean_environment(Path(system_root), scratch_root, git_directory=git_directory)
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +372,38 @@ def _is_beneath(path: Path, root: Path) -> bool:
         return False
 
 
+def _valid_git_directory(path: Path) -> bool:
+    return _valid_absolute_path(path) and not (
+        path.drive.startswith("\\\\") or ";" in str(path) or '"' in str(path)
+    )
+
+
+def _host_git_directory(repo: Path, attempt_root: Path) -> Path | None:
+    """Select one physical host directory without including the target in lookup."""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry)
+        if (
+            not _valid_git_directory(directory)
+            or _is_beneath(directory, repo)
+            or _is_beneath(directory, attempt_root)
+        ):
+            continue
+        try:
+            local_drive = _win32.is_local_drive(directory.anchor)
+        except RunnerWin32Error:
+            # The required Windows environment check still classifies native
+            # setup failures through the existing process-result boundary.
+            return None
+        if not local_drive:
+            continue
+        try:
+            _observe_physical_path(directory / "git.exe", directory=False)
+        except RunnerProcessError:
+            continue
+        return directory
+    return None
+
+
 def _contained_path(
     root: Path,
     relative: str,
@@ -368,10 +421,11 @@ def _contained_path(
 
 @dataclass(frozen=True, slots=True)
 class _AdmittedStep:
-    step: RunnerProcessStepV1
+    step: RunnerProcessStepV1 | RunnerProcessStepV2
     raw_argv: tuple[str, ...]
     command_line: str
     cwd: Path
+    native_cwd: Path
     observations: tuple[_PathObservation, ...]
 
 
@@ -385,7 +439,8 @@ class _AdmittedRequest:
 
 def _prepare_step(
     request: RunnerProcessRequestV1,
-    step: RunnerProcessStepV1,
+    step: RunnerProcessStepV1 | RunnerProcessStepV2,
+    windows_directory: Path,
 ) -> _AdmittedStep:
     cwd, cwd_observation = _contained_path(
         request.materialized_root,
@@ -403,6 +458,9 @@ def _prepare_step(
         observations.append(entry_observation)
     else:
         resolved_entry = step.entrypoint
+    # Reserve space for the native directory's trailing separator and NUL.
+    cwd_units = len(str(cwd).encode("utf-16-le")) // 2
+    native_cwd = cwd if cwd_units + 2 <= _LEGACY_CURRENT_DIRECTORY_BUFFER_UNITS else windows_directory
     raw = (
         str(request.executable),
         "-I",
@@ -421,8 +479,9 @@ def _prepare_step(
     return _AdmittedStep(
         step,
         raw,
-        quote_windows_argv(raw),
+        quote_windows_argv(raw, candidate=type(step) is RunnerProcessStepV2),
         cwd,
+        native_cwd,
         tuple(observations),
     )
 
@@ -471,14 +530,23 @@ def _admit_request(request: RunnerProcessRequestV1) -> _AdmittedRequest:
         str(Path(values["SystemRoot"]))
     ):
         _fail("process_boundary_unproved")
+    windows_directory = Path(values["SystemRoot"])
     environment_paths = (
-        _observe_physical_path(Path(values["SystemRoot"]), directory=True),
+        _observe_physical_path(windows_directory, directory=True),
         _observe_physical_path(request.scratch_root / "tmp", directory=True),
         _observe_physical_path(request.scratch_root / "home", directory=True),
         _observe_physical_path(request.scratch_root / "local", directory=True),
         _observe_physical_path(request.scratch_root / "roaming", directory=True),
     )
-    steps = tuple(_prepare_step(request, step) for step in request.steps)
+    if "PATH" in values:
+        git_directory = Path(values["PATH"])
+        if (
+            _is_beneath(git_directory, request.materialized_root.parent)
+            or not _win32.is_local_drive(git_directory.anchor)
+        ):
+            _fail("process_boundary_unproved")
+        environment_paths += (_observe_physical_path(git_directory / "git.exe", directory=False),)
+    steps = tuple(_prepare_step(request, step, windows_directory) for step in request.steps)
     return _AdmittedRequest(
         request,
         environment_block,
@@ -570,6 +638,7 @@ def _flatten_accounting(
     reason: str | None,
     launch_state: str,
     accounting: JobAccounting | None,
+    runner_policy_digest: str = RUNNER_POLICY_DIGEST,
 ) -> RunnerProcessStepResultV1:
     if accounting is None:
         values = (None, None, None)
@@ -600,6 +669,7 @@ def _flatten_accounting(
         values[0],
         values[1],
         values[2],
+        runner_policy_digest,
     )
 
 
@@ -607,6 +677,7 @@ def _execute_step(
     *,
     admitted: _AdmittedStep,
     admitted_request: _AdmittedRequest,
+    budget: _ExecutionBudget | None = None,
 ) -> _StepExecution | _RequestOnlyCreateFailure:
     step = admitted.step
     job = None
@@ -620,6 +691,7 @@ def _execute_step(
     raw_output_discarded = True
     accounting: JobAccounting | None = None
     terminal: tuple[str, str | None, str] | None = None
+    forced: tuple[str, str] | None = None
     cleanup_error = False
     try:
         for observation in (
@@ -629,8 +701,8 @@ def _execute_step(
             _ensure_same_observation(observation)
         job = _win32.create_job(
             JobLimits(
-                step.timeout_seconds,
-                step.cpu_seconds,
+                step.timeout_seconds if budget is None else None,
+                _cpu_limit(step),
                 step.memory_mib,
                 step.process_limit,
             )
@@ -641,14 +713,31 @@ def _execute_step(
             *admitted.observations,
         ):
             _ensure_same_observation(observation)
-        create_started = True
+        launch_guard = _current_deployment_launch_guard()
+        if budget is None:
+            create_started = True
+        else:
+            if launch_guard is None:
+                _fail("process_boundary_unproved")
+            confirm = launch_guard
+
+            @contextmanager
+            def guarded_creation():
+                nonlocal create_started
+                with confirm():
+                    # Final confirmation can be interrupted before CreateProcessW.
+                    create_started = True
+                    yield
+
+            launch_guard = guarded_creation
         child = _win32.create_suspended_child(
             application=admitted_request.request.executable,
             command_line=admitted.command_line,
             environment_block=admitted_request.environment_block,
-            cwd=admitted.cwd,
+            cwd=admitted.native_cwd,
             job=job,
             stdio=pipes,
+            **({"launch_guard": launch_guard} if launch_guard is not None else {}),
         )
         launched = True
         process_zero = False
@@ -665,10 +754,16 @@ def _execute_step(
             step.output_byte_limit,
         )
         drain.start()
-        child.resume_once()
-        deadline = time.monotonic() + step.timeout_seconds
-        forced: tuple[str, str] | None = None
-        while True:
+        if budget is not None and admitted_request.request.cancel_signal.requested():
+            # Creation already succeeded. Retire the suspended child without
+            # running target code and preserve its launched status.
+            forced = ("cancelled", "cancelled")
+        else:
+            if budget is not None:
+                budget.begin()
+            child.resume_once()
+        deadline = time.monotonic() + step.timeout_seconds if budget is None else None
+        while forced is None:
             if drain.failed.is_set():
                 forced = ("process_error", "pipe_drain_failed")
                 break
@@ -678,16 +773,19 @@ def _execute_step(
             if admitted_request.request.cancel_signal.requested():
                 forced = ("cancelled", "cancelled")
                 break
-            if time.monotonic() >= deadline:
+            expired = budget.expired() if budget is not None else time.monotonic() >= deadline
+            if expired:
                 forced = ("timeout", "timeout")
                 break
             if child.wait(10):
                 observed = job.accounting()
                 if observed.active_processes == 0:
+                    if budget is not None and budget.finish():
+                        forced = ("timeout", "timeout")
                     break
                 # A signaled root handle returns immediately even while Job
                 # descendants remain. Preserve the 10 ms observation cadence.
-                remaining = deadline - time.monotonic()
+                remaining = budget.seconds_left() if budget is not None else deadline - time.monotonic()
                 if remaining <= 0.0:
                     forced = ("timeout", "timeout")
                     break
@@ -703,8 +801,9 @@ def _execute_step(
                 _fail("pipe_drain_failed")
             terminal = (forced[0], forced[1], "launched")
         else:
+            cleanup_deadline = time.monotonic() + 5.0
             accounting = job.wait_for_zero(
-                deadline=min(deadline, time.monotonic() + 5.0)
+                deadline=cleanup_deadline if budget is not None else min(deadline, cleanup_deadline)
             )
             process_zero = True
             if not drain.join(5.0) or drain.failed.is_set():
@@ -838,7 +937,12 @@ def _execute_step(
                 cleanup_error = True
     if not process_zero or not handles_closed or not raw_output_discarded:
         cleanup_error = True
-    if cleanup_error:
+    if budget is not None and forced is not None:
+        terminal = (forced[0], forced[1], "launched")
+    if cleanup_error and (
+        budget is None or terminal is None or terminal[0] == "pass" or not launched
+        or terminal[1] == "process_cleanup_failed"
+    ):
         terminal = (
             "cleanup_failed",
             "process_cleanup_failed",
@@ -861,6 +965,7 @@ def _execute_step(
         terminal[1],
         terminal[2],
         public_accounting,
+        admitted_request.request.runner_policy_digest,
     )
     return _StepExecution(
         result,
@@ -875,30 +980,24 @@ def run_process_request(
     request: RunnerProcessRequestV1,
 ) -> RunnerProcessResultV1:
     """Execute one fully admitted request and return only its closed result."""
+    return _run_legacy(request, iter_process_request(request))
 
-    if (
-        type(request) is RunnerProcessRequestV1
-        and request.runner_policy_digest != RUNNER_POLICY_DIGEST
-    ):
+
+def iter_process_request(request: RunnerProcessRequestV1) -> _ProcessSequence:
+    if request.runner_policy_digest not in {RUNNER_POLICY_DIGEST, RUNNER_CANDIDATE_POLICY_DIGEST}:
         _fail()
-    if type(request) is RunnerProcessRequestV1 and any(
-        step.memory_mib is None for step in request.steps
-    ):
+    if any(step.memory_mib is None for step in request.steps):
         # A supported common value can omit Windows-only settings. Reject the
         # whole request before admission or resources, not after an earlier step.
-        return _result(
-            request,
-            outcome="blocked_prelaunch",
-            reason="process_setup_failed",
-            launch_state="no_launch",
-            failed_step_ordinal=None,
-            duration_ms=0,
-            steps=(),
-            process_zero=True,
-            handles_closed=True,
-            raw_output_discarded=True,
-        )
-    admitted = _admit_request(request)
+        return _prelaunch_rejection(request, "process_setup_failed")
+    candidate = request.runner_policy_digest == RUNNER_CANDIDATE_POLICY_DIGEST
+    try:
+        admitted = _admit_request(request)
+    except RunnerProcessError as exc:
+        if not candidate:
+            raise
+        return _prelaunch_rejection(request, exc.code)
+    budget = _ExecutionBudget() if candidate else None
     started = time.monotonic()
     completed: list[RunnerProcessStepResultV1] = []
     launched_any = False
@@ -906,6 +1005,7 @@ def run_process_request(
     handles_closed = True
     raw_output_discarded = True
     for admitted_step in admitted.steps:
+        proceed = yield admitted_step.step.ordinal
         try:
             cancelled = request.cancel_signal.requested()
         except BaseException:
@@ -952,10 +1052,16 @@ def run_process_request(
                 handles_closed=True,
                 raw_output_discarded=True,
             )
-        execution = _execute_step(
-            admitted=admitted_step,
-            admitted_request=admitted,
-        )
+        if proceed is False:
+            execution = _StepExecution(
+                _denied_step(request, admitted_step.step.ordinal), None, True, True, True,
+            )
+        else:
+            execution = _execute_step(
+                admitted=admitted_step,
+                admitted_request=admitted,
+                budget=budget,
+            )
         if isinstance(execution, _RequestOnlyCreateFailure):
             process_zero = process_zero and execution.process_zero
             handles_closed = handles_closed and execution.handles_closed
@@ -1090,4 +1196,5 @@ __all__ = [
     "quote_windows_argument",
     "quote_windows_argv",
     "run_process_request",
+    "iter_process_request",
 ]

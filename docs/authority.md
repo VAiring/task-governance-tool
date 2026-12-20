@@ -222,6 +222,26 @@ Current database, Task, Review/completion, Evidence, Viewer and Setup/state
 contracts remain active until each reviewed implementation synchronizes them.
 This route does not execute protection, remove a checker or authorize live restore.
 
+## Conditional Automatic Completion Redesign Plan
+
+[Automatic completion redesign](automatic-completion-redesign-plan.md)
+owns seventeen units for the revised manual and automatic review paths.
+The four phases include fourteen sequential units. The Runner redesign
+reuses the procedure input Task for R1 and places R1–R4 after unit 02 and
+before shared admission. Unit 04 includes reviewer selection for supplements
+and reassessments. Three independent Tasks cover fixed Git review material,
+selection of Findings for resolution, and automatic archiving of dedicated
+reviewer chats after unit 06 and before unit 07.
+The plan owns responsibilities, restart conditions, order, dependencies,
+design decisions, acceptance and cutover. The Task work folder prerequisites
+and the repair for registered supplement history before R1 resumes remain
+outside the seventeen units. The other two earlier Tasks resume after
+operational cutover.
+Runner execution, Review/completion, database, Setup/state and the shared
+product and design owners retain their current runtime contracts. Saving
+this plan does not change live Tasks, authorize implementation, activate a
+schema or switch runtimes.
+
 ## Delegated Repository Operating Guides
 
 - [Artifact authoring](artifact-authoring.md)
@@ -280,11 +300,11 @@ enforced meaning.
 
 ```json
 {
-  "schema": "taskgov-document-authority-v30",
+  "schema": "taskgov-document-authority-v31",
   "mandatory_start": ["AGENTS.md", "docs/authority.md", "live_task_contract"],
   "current": ["docs/specification.md", "docs/design.md", "plan.md", "docs/viewer-specification.md", "docs/viewer-design.md", "docs/runner-plan-authoring-specification.md", "docs/runner-plan-authoring-design.md", "docs/task-operation-specification.md", "docs/task-operation-design.md", "docs/runner-execution-specification.md", "docs/runner-execution-design.md", "docs/evidence-specification.md", "docs/evidence-design.md", "docs/review-completion-specification.md", "docs/review-completion-design.md", "docs/setup-state-specification.md", "docs/setup-state-design.md", "docs/database-specification.md", "docs/database-design.md"],
   "mixed_execution": [],
-  "conditional": ["docs/state-layout-separation-plan.md", "docs/verification-declaration-plan.md", "docs/session-usage-plan.md", "docs/usage-continuation-plan.md", "docs/review-finalization-plan.md", "docs/usage-response-attribution-design.md", "docs/review-continuation-plan.md", "docs/review-answer-collection-design.md", "docs/operation-admission-plan.md", "docs/logger-design.md", "docs/async-backup-plan.md", "docs/backup-validation-reuse-plan.md", "docs/integrity-validation-plan.md"],
+  "conditional": ["docs/state-layout-separation-plan.md", "docs/verification-declaration-plan.md", "docs/session-usage-plan.md", "docs/usage-continuation-plan.md", "docs/review-finalization-plan.md", "docs/usage-response-attribution-design.md", "docs/review-continuation-plan.md", "docs/review-answer-collection-design.md", "docs/operation-admission-plan.md", "docs/logger-design.md", "docs/async-backup-plan.md", "docs/backup-validation-reuse-plan.md", "docs/integrity-validation-plan.md", "docs/automatic-completion-redesign-plan.md"],
   "history_index": "docs/history/README.md"
 }
 ```

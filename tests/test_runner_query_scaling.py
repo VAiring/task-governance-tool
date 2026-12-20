@@ -105,6 +105,20 @@ class RunnerQueryScalingTests(unittest.TestCase):
                   evidence_reference_id='reverse-only', source_id='o-own', source_kind='review_receipt')
         self.assertEqual(len(self.connection.execute(*self.queries[4]).fetchall()), 2)
 
+    def test_batch_reference_selection_keeps_wrong_sources_and_reverse_foreign_owner(self):
+        self.graph('second', 'own', 2)
+        keys = (self.key, ('project', 'own', 2))
+        observations = [{'verification_runner_observation_id': 'o-own'},
+                        {'verification_runner_observation_id': 'o-second'}]
+        self.connection.execute("UPDATE evidence_references SET source_id='wrong-source' WHERE target_generation=1")
+        self.connection.execute("UPDATE evidence_references SET project_id='foreign',task_id='foreign' "
+                                "WHERE source_id='o-second'")
+        rows = runner._runner_reference_rows(self.connection, self.key, observations, selected_generations=keys)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row['source_id'] for row in rows}, {'wrong-source', 'o-second'})
+        foreign = next(row for row in rows if row['source_id'] == 'o-second')
+        self.assertEqual((foreign['project_id'], foreign['task_id']), ('foreign', 'foreign'))
+
 
 if __name__ == '__main__':
     unittest.main()

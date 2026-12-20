@@ -63,6 +63,73 @@ class ReviewWaitServerTests(unittest.TestCase):
                          [tool["name"] for tool in tools])
         self.assertEqual({}, lines[-1]["result"])
 
+    def test_finalization_response_uses_actual_frame_and_keeps_ping_alive(self):
+        from task_governance_tool.review_wait_runtime.review_wait_server import _tool_result
+        for operation in ("view", "verification_entry"):
+            for kind, body in (("normal", "通常の全文"),
+                               ("inner", "結果" * MAX_MESSAGE_BYTES),
+                               ("outer", '\\"' * (MAX_MESSAGE_BYTES //
+                                                   (7 if operation == "view" else 24)))):
+                with self.subTest(operation=operation, kind=kind):
+                    report = {"ok": True, "status": "completed", "task_id": "task",
+                              "target": {"target_generation": 2},
+                              "stages": dict.fromkeys(("registration", "commit", "completion"), "succeeded"),
+                              "task_status": "done", "registered_receipt_ids": ["one", "two"],
+                              "recorded_work": body}
+                    result = {"ok": True, "status": "completed", "parent_may_end": False,
+                              "finalization": report}
+                    full = _tool_result(result, operation, {})
+                    inner = len(full["content"][0]["text"].encode("utf-8"))
+                    outer = len(json.dumps({"jsonrpc": "2.0", "id": 'id"\\', "result": full},
+                                           ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                    if kind == "outer":
+                        self.assertLess(inner, MAX_MESSAGE_BYTES)
+                        self.assertGreater(outer, MAX_MESSAGE_BYTES)
+                    service = Service()
+                    service.operations = {operation: {}}
+                    service.handle = mock.Mock(return_value=result)
+                    params = {"name": "review_wait_" + operation, "arguments": {}, "_meta": {}}
+                    code, lines, _ = self.run_server(HELLO + READY + request("tools/call", params, 'id"\\')
+                                                       + request("ping", request_id=3), service)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(lines[-1], {"jsonrpc": "2.0", "id": 3, "result": {}})
+                    response = lines[1]["result"]
+                    if kind == "normal":
+                        self.assertEqual(response, full)
+                    else:
+                        text = response["content"][0]["text"]
+                        projected = json.loads(text)
+                        if operation == "verification_entry":
+                            self.assertNotIn("stopReason", projected)
+                            projected = json.loads(projected["systemMessage"].removeprefix("Taskgov verification entry "))
+                        self.assertFalse(projected["parent_may_end"])
+                        kept = projected["finalization"]
+                        self.assertEqual(kept["stages"], report["stages"])
+                        self.assertEqual(kept["task_status"], "done")
+                        self.assertEqual(kept["registered_receipt_ids"], ["one", "two"])
+                        self.assertEqual(kept["delivery"]["source_body"], "incomplete")
+                        self.assertIn("finalization.recorded_work", kept["delivery"]["omitted_fields"])
+                        self.assertIn("--check", kept["delivery"]["next_action"])
+                        self.assertLessEqual(len(_encode(lines[1])), MAX_MESSAGE_BYTES)
+                    self.assertEqual(result["finalization"]["recorded_work"], body)
+                    service.handle.assert_called_once()
+
+    def test_invalid_or_unrepresentable_result_is_rejected_without_closing_connection(self):
+        for body in ("\ud800", float("nan"), "x" * MAX_MESSAGE_BYTES):
+            service = Service()
+            result = {"ok": True, "finalization": {"recorded_work": body}}
+            if isinstance(body, str) and body.startswith("x"):
+                # Even the bounded projection cannot carry oversized identity.
+                result["finalization"]["task_id"] = body
+            service.handle = mock.Mock(return_value=result)
+            params = {"name": "review_wait_view", "arguments": {}, "_meta": {}}
+            code, lines, _ = self.run_server(HELLO + READY + request("tools/call", params)
+                                           + request("ping", request_id=3), service)
+            self.assertEqual(code, 0)
+            self.assertIn("error", lines[1])
+            self.assertEqual(lines[-1]["result"], {})
+            service.handle.assert_called_once()
+
     def test_only_exact_tool_metadata_and_arguments_are_forwarded(self):
         metadata = {"threadId": "actual-parent", "opaque": {"token": "private-do-not-echo"}}
         params = {"name": "review_wait_arm", "arguments": {}, "_meta": metadata}

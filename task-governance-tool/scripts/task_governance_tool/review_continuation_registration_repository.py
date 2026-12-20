@@ -26,6 +26,11 @@ class ContinuedBatch:
     retained_receipt_ids: tuple[str, ...]
 
 
+def retained_head_receipt_ids(effective, selected, reused):
+    """Keep exactly the unselected heads outside this submission."""
+    return {row.receipt_id for row in effective.heads if row.session_id not in selected} - set(reused)
+
+
 def begin_locked(connection, *, project_id, task_id, identity, bindings,
                  retained_receipt_ids, caller, database_target=None, retained_originals=()):
     if type(identity) is not ContinuationIdentity or bindings is None:
@@ -96,7 +101,7 @@ WHERE receipt.project_id=? AND receipt.task_id=? AND receipt.target_generation=?
         if len(matches) > 1 or record.state == "registered" and not matches:
             raise _conflict()
         existing.append(matches[0] if matches else None)
-    expected_retained = {row.receipt_id for row in effective.heads if row.session_id not in selected} - set(existing)
+    expected_retained = retained_head_receipt_ids(effective, selected, existing)
     if (type(retained_receipt_ids) is not tuple or len(set(retained_receipt_ids)) != len(retained_receipt_ids)
         or set(retained_receipt_ids) != expected_retained):
         raise _conflict()
@@ -252,7 +257,7 @@ def _begin_collected_locked(connection, *, project_id, task_id, submission, call
         raise _conflict()
     if record is not None:
         heads = values.select_effective(history.judgments(connection,basis=record.basis),quality_basis=values.quality_identity(record.basis))
-        retained = {r.receipt_id for r in heads.heads if r.session_id not in selected} - set(existing)
+        retained = retained_head_receipt_ids(heads, selected, existing)
         if set(submission.retained_receipt_ids) != retained:
             raise _conflict()
     # Legacy retained arms keep their exact existing sidecar validation.

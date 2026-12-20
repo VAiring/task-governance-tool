@@ -8,6 +8,7 @@ these disposable reverse dependencies.
 
 from .usage_evidence import encode
 from .usage_values import UsageError
+from . import usage_range_membership
 
 
 MAX_CLOCK = 2**63 - 1
@@ -64,15 +65,15 @@ def coverage(connection, interval):
 def replace_range(connection, kind, origin, value):
     if not connection.in_transaction:
         raise UsageError("usage_schema_invalid")
-    connection.execute("DELETE FROM usage_reconcile_range_bins WHERE kind=? AND origin=?", (kind, origin))
+    usage_range_membership.delete_reason(connection, kind, origin)
     connection.execute("DELETE FROM usage_reconcile_exact_turns WHERE kind=? AND origin=?", (kind, origin))
     if value is None:
         return
     if value["exact"] is not None:
         connection.execute("INSERT INTO usage_reconcile_exact_turns VALUES (?,?,?,?)", (value["thread_id"], value["exact"], kind, origin))
     elif value["first"] is not None:
-        connection.executemany("INSERT INTO usage_reconcile_range_bins VALUES (?,?,?,?,?)",
-            [(value["thread_id"], level, prefix, kind, origin) for level, prefix in range_bins(value["first"], value["last"])])
+        usage_range_membership.insert_bins(connection, value["thread_id"], kind, origin,
+                                           range_bins(value["first"], value["last"]))
 
 
 def consumers(connection, thread, turn, clock):
@@ -83,9 +84,7 @@ def consumers(connection, thread, turn, clock):
         ancestors = [[level, clock >> level] for level in range(64)]
         # Keep the finite ancestor table outermost. Reordering this join can
         # scan every bin in the session despite the complete equality key.
-        found.update(tuple(row) for row in connection.execute("SELECT bins.kind,bins.origin FROM json_each(?) ancestor "
-            "CROSS JOIN usage_reconcile_range_bins bins ON bins.thread_id=? AND bins.level=json_extract(ancestor.value,'$[0]') "
-            "AND bins.prefix=json_extract(ancestor.value,'$[1]')", (encode(ancestors).decode(), thread)))
+        found.update(usage_range_membership.point_reasons(connection, thread, ancestors))
     return found
 
 

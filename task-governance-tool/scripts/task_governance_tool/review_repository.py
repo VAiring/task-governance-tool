@@ -492,6 +492,15 @@ def _validate_review_receipt_base_row(
         raise evidence_ledger_boundary_error(exc) from exc
 
 
+def review_receipt_matches_tier(review_tier, receipt_kind, verdict, user_approved):
+    """Check the tier rules for an already validated Receipt shape."""
+    if type(review_tier) is not int or review_tier not in {0, 1, 2}:
+        return False
+    if receipt_kind == "self_review_fallback":
+        return review_tier in {1, 2} and user_approved == int(review_tier == 2 and verdict == "pass")
+    return receipt_kind != "not_required" or review_tier == 0
+
+
 def _validate_native_review_receipt_tier(
     receipt: sqlite3.Row | dict[str, Any],
     *,
@@ -503,18 +512,7 @@ def _validate_native_review_receipt_tier(
     )
 
 
-    if type(review_tier) is not int or review_tier not in {0, 1, 2}:
-        raise evidence_ledger_inconsistent()
-    receipt_kind = receipt["receipt_kind"]
-    verdict = receipt["verdict"]
-    user_approved = receipt["user_approved"]
-    if receipt_kind == "self_review_fallback":
-        if (
-            review_tier not in {1, 2}
-            or user_approved != int(review_tier == 2 and verdict == "pass")
-        ):
-            raise evidence_ledger_inconsistent()
-    elif receipt_kind == "not_required" and review_tier != 0:
+    if not review_receipt_matches_tier(review_tier, receipt["receipt_kind"], receipt["verdict"], receipt["user_approved"]):
         raise evidence_ledger_inconsistent()
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -340,6 +341,103 @@ class RunnerLifecyclePureTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "junction proof is Windows-only")
 class RunnerLifecycleWindowsTests(unittest.TestCase):
+    def test_readonly_update_preserves_other_attributes_material_and_modified_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            file = exact.target / "readonly.bin"
+            file.write_bytes(b"preserve")
+            file.chmod(stat.S_IREAD)
+            path, identity = lifecycle.inspect_physical_file(file, root=paths.root)
+            before = file.stat()
+            lifecycle._clear_owned_windows_readonly(lifecycle._OwnedDeletionFile(path, identity), root=paths.root)
+            after = file.stat()
+            self.assertEqual(after.st_file_attributes, before.st_file_attributes & ~stat.FILE_ATTRIBUTE_READONLY)
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(file.read_bytes(), b"preserve")
+            # The attribute handle is closed before the normal deletion.
+            file.unlink()
+
+    def test_unlink_failure_after_attribute_update_remains_uncertain(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            file = exact.target / "readonly.bin"
+            file.write_bytes(b"preserve")
+            file.chmod(stat.S_IREAD)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                self.assertEqual(lifecycle.cleanup_attempt_tree(paths, ATTEMPT_ID).state, "uncertain")
+            self.assertEqual(file.read_bytes(), b"preserve")
+            self.assertFalse(file.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+
+    def test_readonly_owned_files_in_target_and_scratch_are_removed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            lifecycle.create_scratch_directories(paths, ATTEMPT_ID)
+            for parent in (exact.target, exact.scratch / "tmp"):
+                file = parent / "readonly.bin"
+                file.write_bytes(b"owned")
+                file.chmod(stat.S_IREAD)
+            result = lifecycle.cleanup_attempt_tree(paths, ATTEMPT_ID)
+            self.assertEqual(result.state, "absent")
+            self.assertFalse(exact.root.exists())
+
+    def test_readonly_hardlink_does_not_change_outside_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            outside = Path(temporary) / "outside.bin"
+            outside.write_bytes(b"preserve")
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            linked = exact.target / "linked.bin"
+            os.link(outside, linked)
+            outside.chmod(stat.S_IREAD)
+            try:
+                result = lifecycle.cleanup_attempt_tree(paths, ATTEMPT_ID)
+                self.assertEqual(result.state, "uncertain")
+                self.assertTrue(outside.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+                self.assertEqual(outside.read_bytes(), b"preserve")
+                self.assertTrue(linked.exists())
+            finally:
+                outside.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+    def test_readonly_attribute_failure_stays_uncertain(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            file = exact.target / "readonly.bin"
+            file.write_bytes(b"preserve")
+            file.chmod(stat.S_IREAD)
+            try:
+                with mock.patch.object(lifecycle, "_clear_owned_windows_readonly", side_effect=OSError):
+                    self.assertEqual(lifecycle.cleanup_attempt_tree(paths, ATTEMPT_ID).state, "uncertain")
+                self.assertEqual(file.read_bytes(), b"preserve")
+                self.assertTrue(file.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+            finally:
+                file.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+    def test_readonly_identity_mismatch_does_not_change_attributes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = _paths(temporary)
+            lifecycle.ensure_runner_layout(paths)
+            exact = lifecycle.create_attempt_directories(paths, ATTEMPT_ID)
+            file = exact.target / "readonly.bin"
+            file.write_bytes(b"preserve")
+            path, identity = lifecycle.inspect_physical_file(file, root=paths.root)
+            file.chmod(stat.S_IREAD)
+            wrong = lifecycle.FileIdentity(identity.device, identity.inode, identity.size + 1, identity.modified_ns)
+            try:
+                with self.assertRaises(lifecycle.VerificationRunnerLifecycleError):
+                    lifecycle._clear_owned_windows_readonly(lifecycle._OwnedDeletionFile(path, wrong), root=paths.root)
+                self.assertTrue(file.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+            finally:
+                file.chmod(stat.S_IWRITE | stat.S_IREAD)
+
     def test_reparse_inside_attempt_is_uncertain_and_outside_is_untouched(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

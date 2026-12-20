@@ -37,12 +37,12 @@ class ReconciliationInputFixture:
             transitions = core_transitions(core, self.repository.basis[0])
             ordinals = {row["transition_id"]: row["source_order"] for row in core.execute(
                 "SELECT rowid AS source_order,transition_id FROM task_owner_transitions")}
-            return {task: events.reconcile_task(self.repository, core, connection, task,
+            return {task: events.reconcile_task(self.repository, self.reader, connection, task,
                 [(ordinals[change.transition_id], change) for change in transitions if change.task_id == task]) for task in tasks}
 
     def stage(self, number):
-        with self.reader() as core, self.repository.connection(write=True) as connection:
-            return inputs.stage_input_turn(self.repository, core, connection, THREAD, turn(number))
+        with self.repository.connection(write=True) as connection:
+            return inputs.stage_input_turn(self.repository, self.reader, connection, THREAD, turn(number))
 
     def replay(self):
         results = []

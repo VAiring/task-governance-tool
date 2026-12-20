@@ -524,6 +524,7 @@ def add_review_results(
     continuation_identity=None,
     retained_receipt_ids: tuple[str, ...] = (),
     retained_originals: tuple = (),
+    worker_checked_sessions: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Append the whole batch; caller must commit or roll back on exception.
 
@@ -612,6 +613,14 @@ def add_review_results(
             identity=continuation_identity, bindings=session_bindings, retained_receipt_ids=retained_receipt_ids,
             retained_originals=retained_originals,
             caller=caller, database_target=database_target)
+        # Only native absence creates a new Receipt. Reconcile that decision
+        # with the actors observed before entering the core writer.
+        if worker_checked_sessions is not None and any(
+            receipt_id is None and bound.binding.session_id not in worker_checked_sessions
+            for bound, receipt_id in zip(session_bindings, continued_batch.existing_receipt_ids, strict=True)
+        ):
+            from .review_answer_transport import input_error
+            raise input_error("binding_mismatch", reason="identity")
     receipts = []
     for index, (entry, session_binding) in enumerate(zip(normalized["receipts"], bindings)):
         if continued_batch is not None and continued_batch.existing_receipt_ids[index] is not None:

@@ -79,7 +79,8 @@ class UsageReadPerformanceTests(unittest.TestCase):
         self.assertEqual(len(index["cycle_links"]), count)
         return tasks
 
-    def event(self, kind="Stop"):
+    # This fixture measures inline aggregation. Parent Stop now only enqueues.
+    def event(self, kind="SessionStart"):
         return lifecycle.collect_event({"hook_event_name": kind, "session_id": THREAD,
             "cwd": str(self.root), "transcript_path": str(self.path)},
             skill_root=self.install.skill_root, repo=self.root, environment={"CODEX_HOME": str(self.host)})
@@ -171,6 +172,10 @@ class UsageReadPerformanceTests(unittest.TestCase):
     def test_canonical_many_completed_tasks_no_append_single_append_and_display(self):
         tasks = self.fixture()
         before = self.target.db_path.read_bytes()
+        deferred, stop_work = self.measure(lambda: self.event("Stop"))
+        self.assertEqual(deferred, {"status": "pending", "diagnostics": [], "collected_sources": 0})
+        self.assertEqual(stop_work["counts"].get("publication", 0), 0)
+        self.assertEqual(stop_work["counts"]["components_aggregated"], 0)
         no_append, no_work = self.measure(self.event)
         self.assertIn("evidence_verification_deferred", no_append["diagnostics"])
         self.assertEqual(no_work["counts"].get("global_review_audits", 0), 0)

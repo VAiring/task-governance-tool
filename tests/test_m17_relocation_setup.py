@@ -31,6 +31,7 @@ except ModuleNotFoundError:
     )
 
 from task_governance_tool import setup as setup_service
+from tests.setup_expectations import empty_project_preview, unattempted_setup_effects
 from task_governance_tool import setup_state_separation as separation_service
 from task_governance_tool.relocation import (
     RelocationContext,
@@ -546,26 +547,7 @@ class M17RelocationSetupTests(unittest.TestCase):
                 preview.data,
                 {
                     "status": "relocation_preview",
-                    "usage": {"status": "pending_core_setup", "schema_to": 10,
-                              "planned_writes": [], "completed_writes": [], "error": None},
-                    "usage_hooks": {
-                        "status": "not_requested", "planned_writes": [], "completed_writes": [],
-                        "trust": "unknown", "next_action": None, "error": None,
-                    },
-                    "optional_features": {
-                        "features": {
-                            name: {"requested": None, "selection": "undecided",
-                                   "selection_source": "none", "effective": "off",
-                                   "status": "observed", "error": None}
-                            for name in ("usage_collection", "verification_runner",
-                                         "effort_advisory", "viewer_reload", "review_wait",
-                                         "review_answer_collection", "review_answer_correction")
-                        },
-                        "offer": ["usage_collection", "verification_runner",
-                                  "effort_advisory", "viewer_reload", "review_wait",
-                                  "review_answer_collection", "review_answer_correction"],
-                        "viewer_default_interval_seconds": 30,
-                    },
+                    **empty_project_preview(root_status="existing", hook_writes=[]),
                     "planned_writes": FIXED_WRITES,
                     "completed_writes": [],
                     "schema_from": SCHEMA_VERSION,
@@ -1332,22 +1314,7 @@ class M17RelocationSetupTests(unittest.TestCase):
                 "status": None,
                 "planned_writes": [],
                 "completed_writes": [],
-                "usage": {**preview.data["usage"], "status": "not_attempted"},
-                "usage_hooks": {
-                    "status": "not_attempted", "planned_writes": [], "completed_writes": [],
-                    "trust": "unknown", "next_action": None, "error": None,
-                },
-                "optional_features": {
-                    "features": {
-                        name: {"requested": None, "selection": "undecided",
-                               "selection_source": "none", "effective": "unknown",
-                               "status": "not_attempted", "error": None}
-                        for name in ("usage_collection", "verification_runner",
-                                     "effort_advisory", "viewer_reload", "review_wait",
-                                     "review_answer_collection", "review_answer_correction")
-                    },
-                    "offer": [], "viewer_default_interval_seconds": 30,
-                },
+                **unattempted_setup_effects(),
                 "relocation": {
                     **preview.data["relocation"],
                     "confirmation_token": None,

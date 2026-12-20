@@ -656,6 +656,8 @@ class M22VerificationSubjectTests(unittest.TestCase):
                         )
 
     def test_v17_receipt_migrates_to_legacy_subject_projection(self):
+        from task_governance_tool.delegated_runner_history import observe_original_runner, original_generations
+
         with tempfile.TemporaryDirectory() as temp:
             target, _done_task_id = initialize_v16_fixture(Path(temp))
             db = target.db_path
@@ -706,7 +708,11 @@ class M22VerificationSubjectTests(unittest.TestCase):
                     connection
                 )
                 storage_service.apply_migrations(connection)
-                self.assertEqual(current_schema_version(connection), 37)
+                self.assertEqual(current_schema_version(connection), 40)
+                key = ready["project_id"], task_id, 1
+                self.assertEqual(original_generations(connection, *key, 1), (1,))
+                old = observe_original_runner(connection, *key)
+                self.assertEqual((old.state, old.reason), ("absent", "no_native_capture"))
 
             shown = show_task(db, repo, task_id, json_output=True, audit=True)
             self.assertEqual(shown.returncode, 0, shown.stdout)
@@ -1163,7 +1169,7 @@ class M22VerificationSubjectTests(unittest.TestCase):
                     generated_at="2026-08-01T00:00:00Z",
                 ).snapshot
             self.assertEqual(valid["snapshot_version"], 4)
-            self.assertEqual(valid["source_schema_version"], 37)
+            self.assertEqual(valid["source_schema_version"], 40)
             projected = next(
                 item for item in valid["tasks"] if item["task_id"] == task_id
             )

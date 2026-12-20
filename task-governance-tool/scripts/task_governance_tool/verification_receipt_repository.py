@@ -262,6 +262,59 @@ def _validate_verification_receipt_row(
     }
 
 
+def has_generation_verification_receipt(connection, project_id, task_id, generation):
+    return connection.execute(
+        "SELECT 1 FROM verification_receipts WHERE project_id=? AND task_id=? AND target_generation=? LIMIT 1",
+        (project_id, task_id, generation),
+    ).fetchone() is not None
+
+
+def verification_capture_evidence_exists(connection, project_id, task_id, generation):
+    """Native Verification Receipts and their References require a target capture."""
+    return bool(connection.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM verification_receipts
+             WHERE project_id=:project_id AND task_id=:task_id AND target_generation=:generation
+               AND verification_subject_basis_version=1
+            UNION ALL
+            SELECT 1 FROM evidence_references
+             WHERE project_id=:project_id AND task_id=:task_id AND target_generation=:generation
+               AND source_kind='verification_receipt'
+        )
+        """,
+        {"project_id": project_id, "task_id": task_id, "generation": generation},
+    ).fetchone()[0])
+
+
+def matches_historical_verification_receipt(connection, manifest, verification, packet_receipt, packet_subject):
+    """Match one saved Packet Receipt to its native historical source and Reference."""
+    from .evidence_validation_repository import validate_selected_task_receipt_evidence
+    from .storage import _verification_expectation_digest
+
+    if packet_subject is None or any(packet_subject[key] != getattr(manifest.binding, key) for key in (
+            "authority_snapshot_id", "verification_criterion_id")):
+        return False
+    receipt_id = packet_receipt["verification_receipt_id"]
+    rows = connection.execute(
+        "SELECT * FROM verification_receipts WHERE verification_receipt_id IN (:id, CAST(:id AS BLOB)) LIMIT 2",
+        {"id": receipt_id},
+    ).fetchall()
+    if len(rows) != 1:
+        return False
+    receipt = _validate_verification_receipt_row(dict(rows[0]))
+    keys = ("project_id", "task_id", "target_kind", "target_value", "target_base_revision", "target_generation")
+    if (any(receipt[key] != manifest.row[key] for key in keys)
+            or receipt["contract_revision"] != manifest.contract_revision
+            or receipt["verification_expectation_digest"] != _verification_expectation_digest(verification)
+            or receipt["verification_subject_basis_version"] != 1
+            or any(receipt[key] != value for key, value in packet_receipt.items())):
+        return False
+    validate_selected_task_receipt_evidence(connection, project_id=receipt["project_id"], task_id=receipt["task_id"],
+        review_receipt_ids=set(), review_finding_ids=set(), verification_receipt_ids={receipt_id})
+    return True
+
+
 def read_verification_receipt_snapshot(
     connection: sqlite3.Connection,
     *,

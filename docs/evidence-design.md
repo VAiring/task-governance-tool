@@ -436,7 +436,7 @@ until a fully constructed replacement is published.
 
 ## Continuation Graph Validation
 
-Schema-30, schema-31, schema-32, schema-33, schema-34, schema-35, schema-36 and schema-37 sealing use Bundle 4 and index 3 under their versioned digest domains,
+Schema-30, schema-31, schema-32, schema-33, schema-34, schema-35, schema-36, schema-37 and schema-38 sealing use Bundle 4 and index 3 under their versioned digest domains,
 without changing a previously sealed format. Format 4 always carries nullable
 `review_continuation_basis`; continuation completions freeze graph 2, whose
 only added root field is `collected_captures`. Ordinary completion keeps null.
@@ -531,6 +531,13 @@ locally without importing the producing accounting predicate. Its regression
 cases distinguish preserved opaque-policy/full-metric Bundles from the exact
 POSIX policy's unmeasured auxiliary values, reject invalid combinations, and
 retain original source versions, bytes, and digests.
+
+The isolated reader checks the [procedure projection](evidence-specification.md#conditional-runner-provenance)
+against its own exact field and policy sets. Accept it only in the
+candidate schema-40, Bundle-four fixture. Keep the original Plan branch
+for older evidence and reject missing or substituted fields before using
+the result. The reader requires neither a live procedure nor a Python
+executable.
 
 The installable package contains no Analyzer or standalone Evidence-reader
 runtime. Analyzer-only path derivation is removed from `state_paths.py` and

@@ -22,6 +22,7 @@ from task_governance_tool.artifact_lock import (
 from task_governance_tool.no_replace import rename_no_replace
 from task_governance_tool.project_binding_repository import validate_identity_project_id
 from task_governance_tool.state_paths import (
+    PACKAGE_DEPLOYMENT_DIRECTORY_NAME,
     StatePathError,
     ValidatedFile,
     create_exclusive_durable_file,
@@ -230,7 +231,10 @@ def inspect_separation(
         inspect_physical_directory(state_root)
         names = set()
         for entry in state_root.iterdir():
-            if entry.name not in {"taskgov-state.lock", "current", ".state-separation", "diagnostics", "protection"}:
+            if entry.name not in {
+                "taskgov-state.lock", "current", ".state-separation", "diagnostics",
+                "protection", PACKAGE_DEPLOYMENT_DIRECTORY_NAME,
+            }:
                 raise SeparationError()
             names.add(entry.name)
             if entry.name == "taskgov-state.lock":

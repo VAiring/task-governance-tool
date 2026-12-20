@@ -18,6 +18,8 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from task_governance_tool import verification_runner_plan_edit as edit_module  # noqa: E402
 from task_governance_tool.session_identity import capture_caller_identity
+from task_governance_tool.review_effect_scope import task_effect_is_held
+from task_governance_tool.state_resolver import canonical_state_paths
 from task_governance_tool.reviews import (  # noqa: E402
     read_review_target_authority_basis,
 )
@@ -197,12 +199,14 @@ def runner_plan_edit_fixture():
         package.mkdir(parents=True)
         run_git(repo, "init", "--quiet")
         (repo / ".gitignore").write_text(
-            "/package/config/\n/package/state/\n",
+            "/package/config/\n/.taskgov/\n",
             encoding="utf-8",
         )
 
         observed = project_identity(repo)
-        db_path = package / "state" / "current" / "taskgov.sqlite"
+        paths = canonical_state_paths(package, repo=repo)
+        paths.fixed_root.mkdir(parents=True)
+        db_path = paths.database
         unbound = DatabaseTarget(
             project=observed,
             db_path=db_path,
@@ -544,13 +548,14 @@ class RunnerPlanEditTests(unittest.TestCase):
 
                 def capture(*args, **kwargs):
                     self.assertEqual(len(trackers), 1)
-                    self.assertFalse(trackers[0].closed)
-                    self.assertFalse(trackers[0].in_transaction)
+                    self.assertTrue(trackers[0].closed)
+                    self.assertFalse(task_effect_is_held())
                     return real_capture(*args, **kwargs)
 
                 def publish(*args, **kwargs):
-                    self.assertEqual(len(trackers), 1)
-                    self.assertTrue(trackers[0].closed)
+                    self.assertEqual(len(trackers), 2)
+                    self.assertTrue(all(tracked.closed for tracked in trackers))
+                    self.assertFalse(task_effect_is_held())
                     self.assertEqual(
                         fixture.task_row()["verification"],
                         FUTURE_VERIFICATION,

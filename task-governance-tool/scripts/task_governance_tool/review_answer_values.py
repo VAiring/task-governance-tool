@@ -18,6 +18,8 @@ def nullable(schema):
     return (schema,)
 
 SOURCE = dict(adapter=str, version=int, operation=str)
+PARENT_ADAPTER = "codex-app-tools-review-answer"
+WORKER_ADAPTER = "codex-app-server-worker-review"
 IDENTITY = dict(reviewer_session_id=str, turn_id=str, message_id=str)
 SKILL = dict(id=str, version=str)
 ASSIGNMENT = dict(kind=str, review_profiles=[str], review_lenses=[str], requested_model=nullable(str),
@@ -102,16 +104,33 @@ def session(value):
     require(is_session_id(value), "identity")
 
 def _source(value, operation=None):
-    require(value["adapter"] == "codex-app-tools-review-answer" and value["version"] in (1, 2))
+    require(value["version"] in (1, 2))
+    require(value["adapter"] == PARENT_ADAPTER or value["adapter"] == WORKER_ADAPTER and value["version"] == 2)
     operations = (("dispatch_binding", "answer_observation", "terminal_observation", "correction_binding")
                   if value["version"] == 1 else ("reviewer_tracking", "answer_observation", "terminal_observation"))
     require(value["operation"] in operations)
     require(operation is None or value["operation"] == operation)
 
-def validate_source(value, operation=None):
+def validate_source(value, operation=None, *, adapter=PARENT_ADAPTER):
     result = prepare(value, SOURCE)
     _source(result, operation)
+    if result["adapter"] != adapter:
+        fail("identity", "binding_mismatch")
     return result
+
+def tracking_turn_matches(binding, turn_id):
+    tracking = binding["tracking"]
+    if binding["binding_source"]["adapter"] == WORKER_ADAPTER:
+        return turn_id == tracking["boundary_turn_id"]
+    return tracking["boundary"] != "exclusive" or turn_id != tracking["boundary_turn_id"]
+
+def worker_terminal_failure(record):
+    binding = record["binding"]
+    if binding is not None and binding["binding_source"]["adapter"] == WORKER_ADAPTER:
+        attempt = record["attempts"][0]
+        if attempt["observation"] == "complete" and attempt["terminal"] == "completed":
+            return attempt["failure"]
+    return None
 
 def _basis(value):
     require(value["version"] in (1, 2) and value["protocol"] == "review-answer-v1" and value["attestation"] == "assigned-independent-review-v1")
@@ -155,6 +174,11 @@ def _assignment(value):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}", skill["version"], re.ASCII) is not None)
     require(value["context_relation"] is None or value["context_relation"] in CONTEXT_RELATIONS)
 
+def validate_assignment(value):
+    result = prepare(value, ASSIGNMENT)
+    _assignment(result)
+    return result
+
 def _binding(value, basis=None):
     digest(value["basis_digest"]); integer(value["slot"], 1, 8)
     key = value["reviewer_key"]
@@ -180,8 +204,13 @@ def _binding(value, basis=None):
             host_id(tracking["dispatch_id"])
         else:
             require(tracking["boundary"] == "exclusive" and tracking["dispatch_id"] is None)
+        if value["binding_source"]["adapter"] == WORKER_ADAPTER:
+            require(tracking["kind"] == "initial", "identity")
+            require(re.fullmatch(r"tg_review_launch_[0-9a-f]{32}", tracking["dispatch_id"]) is not None, "identity")
     _assignment(value["assignment"])
     if basis is not None:
+        if value["binding_source"]["adapter"] == WORKER_ADAPTER:
+            require(basis["route"] == "integrated", "identity")
         require((basis["version"] == 2) == (tracking is not None), "identity")
         if tracking is not None:
             require((basis["continuation"] is None) == (tracking["kind"] == "initial"), "identity")
@@ -249,13 +278,13 @@ def _metadata(value, raw=None, include_path=True, *, answer=None):
     require(identity["reviewer_session_id"] == binding["reviewer_session_id"], "identity")
     require(value["terminal"] == "completed")
     _source(value["answer_source"], "answer_observation"); _source(value["terminal_source"], "terminal_observation")
+    require(value["answer_source"]["adapter"] == value["terminal_source"]["adapter"] == binding["binding_source"]["adapter"], "identity")
     require(value["answer_source"]["version"] == value["terminal_source"]["version"] == value["basis"]["version"], "identity")
     correction = value["correction_binding"]
     if value["basis"]["version"] == 2:
         require(value["attempt"] == 0 and correction is None, "identity")
         require(value["answer_source"]["version"] == value["terminal_source"]["version"] == 2, "identity")
-        tracking = binding["tracking"]
-        require(tracking["boundary"] != "exclusive" or identity["turn_id"] != tracking["boundary_turn_id"], "identity")
+        require(tracking_turn_matches(binding, identity["turn_id"]), "identity")
     elif value["attempt"] == 0:
         require(correction is None and identity["turn_id"] == binding["initial_turn_id"], "identity")
     else:
@@ -362,6 +391,7 @@ def validate_record(value):
         observation = result["initial_observation"]
         binding = result["binding"]
         require(binding is not None and (not tracked or binding["tracking"]["kind"] == "initial"), "identity")
+        require(binding["binding_source"]["adapter"] == PARENT_ADAPTER, "identity")
         session(observation["parent_turn_id"])
         integer(observation["item_count"], 1, 3072)
         digest(observation["last_item_digest"])
@@ -404,6 +434,7 @@ def validate_record(value):
         if a["terminal_source"] is not None:
             require(expected_turn is not None, "identity")
             _source(a["terminal_source"], "terminal_observation")
+            require(a["terminal_source"]["adapter"] == PARENT_ADAPTER, "identity")
         if a["publication"] is not None:
             p = a["publication"]
             require(p["state"] in ("intent", "saved", "unknown"))
@@ -438,13 +469,13 @@ def _tracking_record(result):
         _identity(identity)
         require(binding is not None and identity["reviewer_session_id"] == binding["reviewer_session_id"]
                 and attempt["turn_id"] == identity["turn_id"], "identity")
-        tracking = binding["tracking"]
-        require(tracking["boundary"] != "exclusive" or identity["turn_id"] != tracking["boundary_turn_id"], "identity")
+        require(tracking_turn_matches(binding, identity["turn_id"]), "identity")
     require(attempt["terminal"] in ("unknown", "in_progress", "completed", "failed", "interrupted"))
     require((attempt["terminal"] == "unknown") == (attempt["terminal_source"] is None), "identity")
     if attempt["terminal_source"] is not None:
         require(identity is not None, "identity")
         _source(attempt["terminal_source"], "terminal_observation")
+        require(attempt["terminal_source"]["adapter"] == binding["binding_source"]["adapter"], "identity")
         require(attempt["terminal_source"]["version"] == 2)
     _failure(attempt["failure"])
     frozen = state == "frozen" or state == "invalidated" and attempt["publication"] is not None

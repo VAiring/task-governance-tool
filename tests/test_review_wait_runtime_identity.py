@@ -108,6 +108,42 @@ class RuntimeIdentityTests(unittest.TestCase):
         self.assertEqual(27, results[1]["supported_schema"])
         self.assertEqual(28, results[1]["deployed_supported_schema"])
 
+    def test_final_launch_matches_verified_python_inventory_without_body_reads(self):
+        results, _ = self.run_entry(
+            'from unittest.mock import patch\n'
+            'import hashlib, sys, types\n'
+            'verify = runtime_identity.matches_verified_core\n'
+            'prefix = scripts.parent\n'
+            'digest = lambda path: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()\n'
+            'core = {path.relative_to(prefix).as_posix(): digest(path) for path in scripts.rglob("*.py")}\n'
+            'storage = "scripts/task_governance_tool/storage.py"\n'
+            'with patch.dict(verify.__func__.__globals__, {"_read_source": lambda *_: sys.exit(91)}):\n'
+            '    assert verify(prefix, core.items(), loaded_schema=27)\n'
+            '    assert not verify(prefix, core.items(), loaded_schema=28)\n'
+            '    assert not verify(scripts, core.items(), loaded_schema=27)\n'
+            '    original = core.pop(storage)\n'
+            '    assert not verify(prefix, core.items(), loaded_schema=27)\n'
+            '    core[storage] = "sha256:" + "0" * 64\n'
+            '    assert not verify(prefix, core.items(), loaded_schema=27)\n'
+            '    core[storage] = original\n'
+            '    extra = scripts / "unregistered.py"\n'
+            '    extra.touch()\n'
+            '    assert not verify(prefix, core.items(), loaded_schema=27)\n'
+            '    extra.unlink()\n'
+            '    extra.mkdir()\n'
+            '    try:\n'
+            '        verify(prefix, core.items(), loaded_schema=27)\n'
+            '    except ValueError:\n'
+            '        pass\n'
+            '    else:\n'
+            '        raise AssertionError("Python path was a directory")\n'
+            '    extra.rmdir()\n'
+            '    assert verify(prefix, core.items(), loaded_schema=27)\n'
+            '    sys.modules["task_governance_tool.unverified"] = types.ModuleType("unverified")\n'
+            '    assert not verify(prefix, core.items(), loaded_schema=27)\n'
+            '    del sys.modules["task_governance_tool.unverified"]')
+        self.assertEqual("matching", results[1]["comparison"])
+
     def test_same_schema_lazy_module_and_helper_changes_are_included(self):
         for relative in ("task_governance_tool/late.py", "review_handoff.py"):
             with self.subTest(relative=relative):

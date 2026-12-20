@@ -77,6 +77,7 @@ _STEP_KEYS = frozenset(
 )
 _WINDOWS_LIMIT_KEYS = frozenset({"memory_mib", "process_limit"})
 _STEP_V2_KEYS = (_STEP_KEYS - _WINDOWS_LIMIT_KEYS) | {"windows_limits"}
+_PROCEDURE_STEP_KEYS = _STEP_V2_KEYS - {"timeout_seconds", "cpu_seconds"}
 _IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _TASK_ID = re.compile(r"tg_task_[0-9a-f]{16}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -92,6 +93,20 @@ class VerificationRunnerPlanError(Exception):
 
     def __str__(self) -> str:
         return self.message
+
+
+class VerificationRunnerPlanGitUnavailable(VerificationRunnerPlanError):
+    """Git could not establish whether the physical Plan is local-only."""
+
+    def __init__(self) -> None:
+        super().__init__(code="plan_source_invalid", message=PLAN_SOURCE_ERROR_MESSAGE)
+
+
+class RunnerPlanMismatch(VerificationRunnerPlanError):
+    """The observed Plan bytes or Git locality differ from the required basis."""
+
+    def __init__(self) -> None:
+        super().__init__(code="plan_source_invalid", message=PLAN_SOURCE_ERROR_MESSAGE)
 
 
 def _plan_error(code: str = "plan_invalid") -> VerificationRunnerPlanError:
@@ -167,57 +182,60 @@ def _plan_is_local_only(repo: Path, plan: Path) -> bool:
         inspect_physical_directory(repo)
         require_contained(plan, repo)
         operand = plan.relative_to(repo).as_posix()
-        index_pathspec = f":(icase,literal){operand}"
-        common = [
-            *safe_git_command(repo),
-            "-c",
-            "core.fsmonitor=false",
-        ]
-        tracked = subprocess.run(
-            [
-                *common,
-                "ls-files",
-                "--cached",
-                "--stage",
-                "--error-unmatch",
-                "-z",
-                "--",
-                index_pathspec,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=2,
-            env=safe_git_environment(),
-            shell=False,
-        )
-        ignored = subprocess.run(
-            [*common, "check-ignore", "--quiet", "--no-index", "--", operand],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=2,
-            env=safe_git_environment(),
-            shell=False,
-        )
-    except (OSError, StatePathError, ValueError, subprocess.SubprocessError):
-        return False
-    return (
-        tracked.returncode == 1 and ignored.returncode == 0
+    except (OSError, StatePathError, ValueError) as exc:
+        raise _source_error() from exc
+
+    def status(*args: str) -> int | None:
+        try:
+            return subprocess.run(
+                [*safe_git_command(repo), "-c", "core.fsmonitor=false", *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=2,
+                env=safe_git_environment(),
+                shell=False,
+            ).returncode
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    tracked = status(
+        "ls-files", "--cached", "--stage", "--error-unmatch", "-z", "--",
+        f":(icase,literal){operand}",
     )
+    if tracked == 0:
+        return False
+    ignored = status("check-ignore", "--quiet", "--no-index", "--", operand)
+    if ignored == 1:
+        return False
+    if tracked == 1 and ignored == 0:
+        return True
+    raise VerificationRunnerPlanGitUnavailable()
 
 
 def verification_runner_plan_is_local_only(repo: Path, plan: Path) -> bool:
     """Expose the existing canonical Plan index/ignore policy to its publisher."""
 
-    return _plan_is_local_only(repo, plan)
+    try:
+        return _plan_is_local_only(repo, plan)
+    except VerificationRunnerPlanError:
+        return False
 
 
 def capture_verification_runner_plan(
     repo: Path,
     physical_package_root: Path,
+) -> VerificationRunnerPlanSource | None:
+    """Read the project's physical local-only Plan."""
+    return observe_physical_runner_plan(repo, physical_package_root, expected_digest=None)
+
+
+def observe_physical_runner_plan(
+    repo: Path,
+    physical_package_root: Path,
+    *,
+    expected_digest: str | None,
 ) -> VerificationRunnerPlanSource | None:
     """Read the sole local-only plan without consulting selected Git material."""
 
@@ -253,7 +271,7 @@ def capture_verification_runner_plan(
                 raise _source_error()
             return None
         if not _plan_is_local_only(repo, plan):
-            raise _source_error()
+            raise RunnerPlanMismatch()
         _path, before = inspect_physical_file(
             plan,
             root=root,
@@ -292,17 +310,21 @@ def capture_verification_runner_plan(
                 raise _source_error()
         finally:
             os.close(descriptor)
-        if not _same_file_identity(plan, root, before) or not _plan_is_local_only(
-            repo, plan
-        ):
+        if not _same_file_identity(plan, root, before):
             raise _source_error()
+        raw = bytes(payload)
+        digest = _sha256(raw)
+        changed = expected_digest is not None and digest != expected_digest
+        if not changed and not _plan_is_local_only(repo, plan):
+            raise RunnerPlanMismatch()
         if (
             inspect_physical_directory(config, root=root) != config_before
             or inspect_physical_directory(root) != root_before
         ):
             raise _source_error()
-        raw = bytes(payload)
-        return VerificationRunnerPlanSource(raw_blob=raw, raw_digest=_sha256(raw))
+        if changed:
+            raise RunnerPlanMismatch()
+        return VerificationRunnerPlanSource(raw_blob=raw, raw_digest=digest)
     except VerificationRunnerPlanError:
         raise
     except (OSError, StatePathError, RuntimeError, UnicodeError) as exc:
@@ -405,6 +427,61 @@ class VerificationRunnerPlanBasis:
 
 
 @dataclass(frozen=True)
+class ProcedureStep:
+    """An ordered instruction. Execution policy supplies both time limits."""
+
+    ordinal: int
+    step_id: str
+    mode: str
+    entrypoint: str
+    argv: tuple[str, ...]
+    cwd: str
+    memory_mib: int | None
+    process_limit: int | None
+    output_byte_limit: int
+
+    def __post_init__(self) -> None:
+        _validate_step_content(self)
+
+    def physical_value(self) -> dict[str, Any]:
+        return {
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "entrypoint": self.entrypoint,
+            "mode": self.mode,
+            "output_byte_limit": self.output_byte_limit,
+            "step_id": self.step_id,
+            "windows_limits": None if self.memory_mib is None else {
+                "memory_mib": self.memory_mib, "process_limit": self.process_limit,
+            },
+        }
+
+
+def _validate_step_content(step: ProcedureStep | VerificationRunnerPlanStep) -> None:
+    if (
+        type(step.ordinal) is not int
+        or not 1 <= step.ordinal <= PLAN_STEP_LIMIT
+        or type(step.mode) is not str
+        or step.mode not in {"script", "module"}
+        or type(step.argv) is not tuple
+        or type(step.output_byte_limit) is not int
+        or step.output_byte_limit != RUNNER_MAX_OUTPUT_BYTES
+    ):
+        raise _plan_error()
+    _identifier(step.step_id)
+    _relative_path(step.cwd)
+    for argument in step.argv:
+        _literal_arg(argument)
+    if step.memory_mib is not None or step.process_limit is not None:
+        _positive_int(step.memory_mib, 64, 2_048)
+        _positive_int(step.process_limit, 1, 32)
+    if step.mode == "script":
+        _relative_path(step.entrypoint, script=True)
+    else:
+        _module_entrypoint(step.entrypoint)
+
+
+@dataclass(frozen=True)
 class VerificationRunnerPlanStep:
     ordinal: int
     step_id: str
@@ -423,38 +500,15 @@ class VerificationRunnerPlanStep:
 
     def __post_init__(self) -> None:
         if (
-            type(self.ordinal) is not int
-            or not 1 <= self.ordinal <= PLAN_STEP_LIMIT
-            or _identifier(self.step_id) != self.step_id
-            or type(self.mode) is not str
-            or self.mode not in {"script", "module"}
-            or type(self.argv) is not tuple
+            type(self.argv) is not tuple
             or len(self.argv) > PLAN_ARG_LIMIT
-            or tuple(_literal_arg(item) for item in self.argv) != self.argv
-            or _relative_path(self.cwd) != self.cwd
             or _positive_int(self.timeout_seconds, 1, 900) != self.timeout_seconds
             or _positive_int(self.cpu_seconds, 1, 900) != self.cpu_seconds
-            or (
-                (self.memory_mib is not None or self.process_limit is not None)
-                and (
-                    _positive_int(self.memory_mib, 64, 2_048) != self.memory_mib
-                    or _positive_int(self.process_limit, 1, 32)
-                    != self.process_limit
-                )
-            )
-            or type(self.output_byte_limit) is not int
-            or self.output_byte_limit != RUNNER_MAX_OUTPUT_BYTES
             or self.shell is not False
             or self.path_lookup is not False
         ):
             raise _plan_error()
-        expected = (
-            _relative_path(self.entrypoint, script=True)
-            if self.mode == "script"
-            else _module_entrypoint(self.entrypoint)
-        )
-        if expected != self.entrypoint:
-            raise _plan_error()
+        _validate_step_content(self)
 
     def canonical_value(self) -> dict[str, Any]:
         return {
@@ -713,12 +767,9 @@ class VerificationRunnerPlanResolution:
         return len(self.steps)
 
 
-def _step_windows_limits(
-    item: dict[str, Any],
-    *,
-    plan_version: int,
-) -> tuple[Any, Any]:
-    if plan_version == 1:
+def _step_windows_limits(item: dict[str, Any]) -> tuple[Any, Any]:
+    """Read the legacy pair or the nullable pair after exact shape recognition."""
+    if "windows_limits" not in item:
         return item["memory_mib"], item["process_limit"]
     limits = item["windows_limits"]
     if limits is None:
@@ -739,7 +790,7 @@ def _parse_step(
     argv = item["argv"]
     if type(argv) is not list or len(argv) > PLAN_ARG_LIMIT:
         raise _plan_error()
-    memory_mib, process_limit = _step_windows_limits(item, plan_version=plan_version)
+    memory_mib, process_limit = _step_windows_limits(item)
     step = VerificationRunnerPlanStep(
         ordinal=ordinal,
         step_id=_identifier(item["step_id"]),
@@ -758,19 +809,18 @@ def _parse_step(
     return step
 
 
-def verification_runner_plan_step_string_leaves(value: object) -> tuple[str, ...]:
-    """Recognize either closed step shape before Draft version or value checks."""
+def verification_runner_plan_step_string_leaves(value: object, *, procedure: bool = False) -> tuple[str, ...]:
+    """Recognize a closed step shape before draft version or value checks."""
 
     if type(value) is not dict:
         raise _plan_error()
-    if frozenset(value) == _STEP_KEYS:
-        plan_version = 1
-    elif frozenset(value) == _STEP_V2_KEYS:
-        plan_version = 2
-    else:
+    keys = frozenset(value)
+    legacy = keys in (_STEP_KEYS, _STEP_V2_KEYS)
+    # Candidate input recognizes retired steps for privacy, never for execution.
+    if not legacy and not (procedure and keys == _PROCEDURE_STEP_KEYS):
         raise _plan_error()
     item = value
-    memory_mib, process_limit = _step_windows_limits(item, plan_version=plan_version)
+    memory_mib, process_limit = _step_windows_limits(item)
     argv = item["argv"]
     string_fields = (
         item["step_id"],
@@ -778,12 +828,10 @@ def verification_runner_plan_step_string_leaves(value: object) -> tuple[str, ...
         item["entrypoint"],
         item["cwd"],
     )
-    integer_fields = (
-        item["timeout_seconds"],
-        item["cpu_seconds"],
-        item["output_byte_limit"],
-    )
-    if plan_version == 1 or item["windows_limits"] is not None:
+    integer_fields = (item["output_byte_limit"],)
+    if legacy:
+        integer_fields += (item["timeout_seconds"], item["cpu_seconds"])
+    if "windows_limits" not in item or item["windows_limits"] is not None:
         integer_fields += (memory_mib, process_limit)
     if (
         any(type(field) is not str for field in string_fields)
@@ -793,6 +841,18 @@ def verification_runner_plan_step_string_leaves(value: object) -> tuple[str, ...
     ):
         raise _plan_error()
     return (*string_fields[:3], *argv, string_fields[3])
+
+
+def decode_procedure_step(value: object, ordinal: int) -> ProcedureStep:
+    item = _exact_mapping(value, _PROCEDURE_STEP_KEYS)
+    memory, processes = _step_windows_limits(item)
+    if type(item["argv"]) is not list:
+        raise _plan_error()
+    return ProcedureStep(
+        ordinal=ordinal, step_id=item["step_id"], mode=item["mode"],
+        entrypoint=item["entrypoint"], argv=tuple(item["argv"]), cwd=item["cwd"],
+        memory_mib=memory, process_limit=processes, output_byte_limit=item["output_byte_limit"],
+    )
 
 
 def decode_verification_runner_plan_steps(
@@ -863,9 +923,13 @@ def _reject_number(_value: str) -> None:
 def decode_verification_runner_json(raw_blob: bytes) -> Any:
     """Decode bounded duplicate-free Runner JSON without accepting floats."""
 
+    return decode_bounded_runner_json(raw_blob, PLAN_BLOB_UTF8_BYTE_LIMIT)
+
+
+def decode_bounded_runner_json(raw_blob: bytes, limit: int) -> Any:
     if type(raw_blob) is not bytes:
         raise _plan_error()
-    if len(raw_blob) > PLAN_BLOB_UTF8_BYTE_LIMIT:
+    if len(raw_blob) > limit:
         raise _plan_error("plan_too_large")
     try:
         text = raw_blob.decode("utf-8", errors="strict")

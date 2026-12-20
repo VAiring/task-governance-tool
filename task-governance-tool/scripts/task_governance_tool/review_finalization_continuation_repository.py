@@ -25,19 +25,29 @@ class EffectRoot:
     candidate: str | None = None
     commit: str = "not_started"
     completion: str = "not_started"
+    commit_message: str | None = None
+    manual_commit: str | None = None
 
     def __post_init__(self):
-        FinalizationRecord(self.basis, self.packet_path, self.packet_digest, self.result_paths, self.branch)
+        FinalizationRecord(self.basis, self.packet_path, self.packet_digest, self.result_paths,
+                           self.branch, commit_message=self.commit_message)
         from .completion import FULL_GIT_OBJECT_ID
         if (self.commit not in _PHASES or self.completion not in _PHASES
             or self.candidate is not None and not FULL_GIT_OBJECT_ID.fullmatch(self.candidate)
-            or self.commit != "not_started" and self.candidate is None
+            or self.commit != "not_started" and (self.manual_commit or self.candidate) is None
+            or self.manual_commit is not None and (not FULL_GIT_OBJECT_ID.fullmatch(self.manual_commit)
+                                                    or self.commit != "succeeded")
             or self.completion != "not_started" and self.commit != "succeeded"):
             raise RepositoryError("invalid_snapshot")
 
 
 def _root_encode(root):
-    return json.dumps(asdict(EffectRoot(**asdict(root))), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    value = asdict(EffectRoot(**asdict(root)))
+    if root.commit_message is None:
+        del value["commit_message"]
+    if root.manual_commit is None:
+        del value["manual_commit"]
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
 def _record_decode(raw):
@@ -80,7 +90,8 @@ def _parts(connection):
         raise RepositoryError("state_unreadable")
     history = tuple(_record_decode(row[2]) for row in rows)
     for row, record in zip(rows,history):
-        if (record.basis != root.basis or record.branch != root.branch or row[1] != record.continuation_id
+        if (record.basis != root.basis or record.branch != root.branch
+            or record.commit_message != root.commit_message or row[1] != record.continuation_id
             or row[0] == 0 and record.continuation_id is not None
             or row[0] > 0 and (record.continuation_sequence != row[0] or record.preparation_id != history[1].preparation_id)):
             raise RepositoryError("state_unreadable")
@@ -104,7 +115,8 @@ def load(connection):
 def view(parts):
     """Project parts already admitted by the immediate repository read."""
     root, history = parts
-    return replace(history[-1], candidate=root.candidate, commit=root.commit, completion=root.completion)
+    return replace(history[-1], candidate=root.candidate, commit=root.commit, completion=root.completion,
+                   manual_commit=root.manual_commit)
 
 
 def append(connection, record):
@@ -130,6 +142,8 @@ def append(connection, record):
         connection.execute("INSERT INTO rounds VALUES (0,NULL,?)", (original,))
         connection.execute("INSERT INTO current_round VALUES (1,0)")
     root, history = _parts(connection)
+    if record.commit_message != root.commit_message:
+        raise RepositoryError("binding_mismatch")
     existing = next((row for row in history if row.continuation_id == record.continuation_id),None)
     if existing is not None:
         if (existing.basis,existing.packet_path,existing.packet_digest,existing.result_paths,existing.active_sessions,existing.replaced_registration_round) != (record.basis,record.packet_path,record.packet_digest,record.result_paths,record.active_sessions,record.replaced_registration_round):
@@ -153,8 +167,10 @@ def save_view(connection, before, after, *, admitted_parts=None):
     root, history = parts
     if before != view(parts):
         raise RepositoryError("state_transition_invalid")
-    updated_root = replace(root,candidate=after.candidate,commit=after.commit,completion=after.completion)
-    round_record = replace(after,candidate=history[-1].candidate,commit=history[-1].commit,completion=history[-1].completion)
+    updated_root = replace(root,candidate=after.candidate,commit=after.commit,completion=after.completion,
+                           manual_commit=after.manual_commit)
+    round_record = replace(after,candidate=history[-1].candidate,commit=history[-1].commit,completion=history[-1].completion,
+                           manual_commit=history[-1].manual_commit)
     connection.execute("UPDATE intent SET payload=? WHERE singleton=1", (_root_encode(updated_root),))
     connection.execute("UPDATE rounds SET payload=? WHERE sequence=?", (_encode(round_record),after.continuation_sequence))
     load(connection)

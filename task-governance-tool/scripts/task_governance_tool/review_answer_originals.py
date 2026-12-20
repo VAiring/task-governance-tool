@@ -9,7 +9,7 @@ from .review_answer_transport import CollectedItem, LegacyItem, InitialOriginal,
 from .review_continuation import RetainedOriginal, selection_digest
 
 
-def compose_collected_inventory(repo, root, record, state, sources, selected):
+def compose_collected_inventory(repo, root, record, state, sources, selected, *, historical=False):
     if tuple(source.bound.binding.session_id for source in selected) != tuple(row.session_id for row in record.selected):
         files.fail("review_continuation_conflict")
     selected_ids = {row.session_id for row in record.selected}
@@ -76,7 +76,8 @@ def compose_collected_inventory(repo, root, record, state, sources, selected):
         else:
             if source in selected:
                 files.fail("review_continuation_conflict")
-            packet = files.read_bounded(files.checked_path(repo, source.packet_path), files.PACKET_LIMIT)
+            packet = files.read_bounded(files.checked_path(repo, source.packet_path, require_observed_git=historical),
+                                        files.PACKET_LIMIT)
             items.append(LegacyItem(slot, source.raw, "sha256:" + sha256(packet).hexdigest(), source.metadata, source.bound))
     captures = sorted((*legacy_captures, *collected_captures, *initial_refs),
         key=lambda row: row["session_id"] if type(row) is dict else row.session_id)

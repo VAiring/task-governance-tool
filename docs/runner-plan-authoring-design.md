@@ -50,12 +50,11 @@ setup_features -> verification_runner_plan (validated values and codec only)
 setup_features -> verification_runner_plan_publisher
 ```
 
-These edges do not alter the existing Runner-layer registry or add a reverse
-edge into `verification_runner_service`, `verification_runner_process`,
-`verification_runner_lifecycle`, `_verification_runner_win32`, storage,
-completion, Evidence, or Viewer. The execution reader continues to capture and
-resolve the same supported Plan bytes; it neither imports nor invokes authoring or its
-publisher.
+The explicit control edges stay separate from Runner dispatch. The delegated
+standard-entry service uses `delegated_runner_plan.py` for the additional
+read-only candidate and bounded publication. That module reuses the pure
+authoring transform and physical publisher. It supplies no process, evidence,
+or completion logic and preserves the existing Plan decoder and reader.
 
 The Task preflight snapshot carries the typed ownership basis alongside Task
 and Contract. It reuses an existing read transaction or opens/closes its own,
@@ -145,11 +144,12 @@ and is removed on ordinary failure. Successful publication replaces the
 canonical name only with complete bytes; a reader sees a complete old or new
 file, not a partially written JSON document.
 
-This is a compare-before-replace guard and complete-file atomic replacement,
-not a linearizable filesystem compare-and-swap primitive. It promises no
-cross-process exclusion after the last comparison, power-loss durability,
-Git/config transaction, or atomicity with SQLite. The later target-set capture
-and exact-basis comparison remain the authoritative final freshness checks.
+The standard entry, explicit Plan operations, and Setup Runner trust writes
+hold the existing canonical project state lock through their final checks and
+whole-file replacement. Task verification-authority edits use the same lock
+through their SQLite commit. A cooperating concurrent operation receives a
+bounded busy result. Direct edits outside Taskgov are observed through the
+physical source checks and later exact-basis comparison.
 
 ### Parent Coordination Sequence
 
@@ -180,8 +180,8 @@ projection absent. Locked writer rereads and generation checks remain fresh,
 and no preflight value is reused across a different snapshot as validation proof.
 The CLI resolver and both Plan writer branches explicitly select operation-local
 admission. `_edit_plan_only` repeats it in `begin_initialized_write` before the
-selected Task and ownership check; `_edit_combined` passes it through
-`_edit_on_connection` to the existing Task/Contract writer. Global defaults remain
+selected Task and ownership check; `_edit_combined` uses `_commit_task_edit`
+to call the existing Task/Contract writer. Global defaults remain
 unchanged for lifecycle and unconverted consumers. The selected readers still
 validate complete Task, Contract and criterion relationships before candidate use.
 Plan preflight and both fresh writers additionally call the Contract
@@ -256,3 +256,44 @@ setup/doctor/Viewer/Evidence route, Skill trigger, public leaf, Runner execution
 command, automatic command discovery, re-enable action, hostile-code
 qualification, or network action. Runner execution and its qualification
 remain with the [Runner execution owner](runner-execution-design.md#trusted-local-runner-architecture).
+
+## Conditional Procedure Authoring
+
+Under [R2](automatic-completion-redesign-plan.md#runner-storage) reuse
+the existing closed decoder, privacy checks and canonical step model.
+Pass the [applicable byte limit](runner-plan-authoring-specification.md#conditional-runner-input)
+through both acquisition and decoding. Bound stdin reads to the limit
+plus one byte and enforce the document bound on Git blob output.
+Resolve input before the writer. Validate each envelope independently.
+For a shared definition, invoke the Task coordinator's transaction check
+immediately before reading Git and verify the digest over the raw bytes.
+Within one registration batch, acquire and validate the immutable definition
+once per repository, exact path and digest. Check each Task's scope separately.
+Reacquire on the next operation. Inline input requires no Git check.
+
+For bare, inline and shared drafts, recognize the complete version 1, 2
+and 3 step shapes before inspecting literals. Reject malformed structures
+first. Apply the common privacy check before checking version and values.
+Only version 3 steps qualify for execution. Give the same fixed replacement
+guidance for a bare draft, a legacy draft in either envelope or a step with
+a time field, without including supplied literals.
+Keep the shared path, digest and full ordered tuple of criterion digests
+with the resolved steps.
+Check membership using the exact verification criterion digest whenever
+binding the procedure to a Task basis. Validate the captured source,
+authority, basis and requested changes again at
+the [Task update boundary](task-operation-design.md#conditional-procedure-update).
+Share the same canonical encoder and length accounting across registration,
+editing, migration to the new format, reapproval, opening and restore.
+Encode `version` then `steps`, with lexicographically ordered keys in each
+step and Windows limits object. Require byte equality on restore after
+revalidating the stored draft and scope without reading Git.
+Keep the legacy decoder's original bounds. Return validated steps directly to
+the process request builder. Keep OS-specific limits in the adapters.
+
+After [R4](automatic-completion-redesign-plan.md#runner-transition), retain
+the physical Plan decoder only for migration and historical interpretation.
+Remove the Task publisher, whole-file ordering and duplicate checks from
+normal execution. No post-commit file disposition, pending repair journal,
+completion-time purge or fallback to the former publisher remains. Work
+associated with project configuration stays under explicit Setup.

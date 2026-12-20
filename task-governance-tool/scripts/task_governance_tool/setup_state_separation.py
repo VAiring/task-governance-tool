@@ -186,7 +186,7 @@ def _confirmation(source, target, token, *, read_only):
     return None, projection
 
 
-def _plan(source, *, interval, generations):
+def _plan(source, *, interval, generations, preview_task_ids=False):
     from task_governance_tool import setup as service
 
     if source is None:
@@ -194,7 +194,8 @@ def _plan(source, *, interval, generations):
     else:
         database, recovery = _source_database(source)
         target = _target_at(source, database)
-        state = (inspect_backup_setup_state(target, recovery) if recovery is not None
+        state = (inspect_backup_setup_state(target, recovery, preview_task_ids=preview_task_ids)
+                 if recovery is not None
                  else inspect_setup_state(target))
     return service._build_plan(
         state, restore=False, legacy_publish=False, legacy_cleanup=False,
@@ -468,7 +469,9 @@ def run_state_separation(
             if read_only:
                 data["status"] = ("relocation_preview" if barrier_relocation["required"]
                                   else "setup_preview")
-                return service.SetupServiceResult(True, project_id, data, text="setup changes are planned")
+                return service.SetupServiceResult(
+                    True, project_id, data, text="setup changes are planned", task_ids=active_state.task_ids,
+                )
             with ExitStack() as locks:
                 locks.enter_context(zero_wait_artifact_lock(resolution.paths.transition_lock))
                 _directory(old.state_root, root=scope.skill_root)
@@ -546,7 +549,11 @@ def run_state_separation(
                 confirmation_token, resolution=resolution, target=None, checked_at=utc_now(),
             )
         target = _target_at(source, _source_database(source)[0]) if source else None
-        plan, source_state = _plan(source, interval=backup_interval_minutes, generations=backup_generations)
+        plan, source_state = _plan(
+            source, interval=backup_interval_minutes, generations=backup_generations,
+            preview_task_ids=read_only and not prepared_before_invocation,
+        )
+        task_ids = source_state.task_ids
         schema_from = record.source_schema_version if record else (source.source_schema_version if source else None)
         observed_evidence = (service._evidence_status(target, setup_state=source_state)
                              if target is not None else "not_present")
@@ -570,8 +577,9 @@ def run_state_separation(
                 validate_fresh_retry_source()
             if completed and sealed_root == resolution.paths.fixed_root:
                 completed.append("state_layout_publish")
-            plan, _ = _plan(sealed_candidate, interval=backup_interval_minutes,
-                            generations=backup_generations)
+            plan, sealed_state = _plan(sealed_candidate, interval=backup_interval_minutes,
+                                       generations=backup_generations)
+            task_ids = sealed_state.task_ids
             data["backup_interval_minutes"] = plan.interval_minutes
             data["backup_generations"] = plan.generations
             if plan.configure:
@@ -598,7 +606,9 @@ def run_state_separation(
         if read_only:
             data["status"] = "relocation_preview" if projection["required"] else "setup_preview"
             data["completed_writes"] = []
-            return service.SetupServiceResult(True, project_id, data, text="setup changes are planned")
+            return service.SetupServiceResult(
+                True, project_id, data, text="setup changes are planned", task_ids=task_ids,
+            )
 
         service._ensure_state_root(scope, resolution)
         with ExitStack() as locks:
@@ -742,6 +752,7 @@ def run_state_separation(
                         raise
                 sealed = _validate_sealed_candidate(resolution, record, source, paths.candidate, confirmation_token)
                 sealed_state = inspect_setup_state(_target_at(sealed, sealed.paths.database))
+                task_ids = sealed_state.task_ids
                 if not prepared_before_invocation and (
                         sealed_state.backup_interval_minutes != plan.interval_minutes
                         or sealed_state.backup_generations != plan.generations):
@@ -804,7 +815,9 @@ def run_state_separation(
                 data["completed_writes"] = list(completed)
             except Exception as exc:
                 raise StorageError("setup_incomplete", "setup completed only partially; rerun setup") from exc
-        return service.SetupServiceResult(True, project_id, data, text="setup completed")
+        return service.SetupServiceResult(
+            True, project_id, data, text="setup completed", task_ids=task_ids,
+        )
     except _ConfirmationActivationObserved:
         if confirmation_was_activated():
             return replay_current_confirmation()

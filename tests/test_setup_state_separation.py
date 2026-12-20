@@ -18,6 +18,7 @@ from tests.m14_test_support import (
     make_current_physical_install as make_physical_install, file_snapshot, tree_snapshot, _copy_current_skill as _copy_skill, PhysicalInstall, create_v12_target,
 )
 from task_governance_tool import setup, setup_state_separation as separation
+from tests.setup_expectations import unattempted_setup_effects
 from task_governance_tool.artifact_lock import zero_wait_artifact_lock
 from task_governance_tool.state_paths import StatePathError
 from task_governance_tool.state_resolver import (
@@ -289,6 +290,7 @@ class SetupStateSeparationTests(unittest.TestCase):
                     with mock.patch.object(storage, "read_setup_state", side_effect=inspect):
                         result = self.run_setup(read_only=read_only)
                     self.assertTrue(result.ok, (result.error_code, result.data))
+                    self.assertEqual(result.data["task_folders"]["status"], "preview" if read_only else "ready")
                     self.assertNotIn(artifact, inspected)
                     self.assertEqual(artifact.read_bytes(), original_bytes)
                     if read_only:
@@ -807,23 +809,7 @@ class SetupStateSeparationTests(unittest.TestCase):
                     self.assertEqual(result.error_code, "project_state_unreadable")
                     self.assertEqual(result.data, {
                         "status": None, "planned_writes": [], "completed_writes": [],
-                        "usage": {"status": "not_attempted", "schema_to": 10,
-                                  "planned_writes": [], "completed_writes": [], "error": None},
-                        "usage_hooks": {
-                            "status": "not_attempted", "planned_writes": [], "completed_writes": [],
-                            "trust": "unknown", "next_action": None, "error": None,
-                        },
-                        "optional_features": {
-                            "features": {
-                                name: {"requested": None, "selection": "undecided",
-                                       "selection_source": "none", "effective": "unknown",
-                                       "status": "not_attempted", "error": None}
-                                for name in ("usage_collection", "verification_runner",
-                                             "effort_advisory", "viewer_reload", "review_wait",
-                                             "review_answer_collection", "review_answer_correction")
-                            },
-                            "offer": [], "viewer_default_interval_seconds": 30,
-                        },
+                        **unattempted_setup_effects(),
                         "schema_from": None, "schema_to": SCHEMA_VERSION,
                         "maintenance_enabled": None, "backup_interval_minutes": None,
                         "backup_generations": None, "evidence_status": None,

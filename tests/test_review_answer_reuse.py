@@ -136,13 +136,14 @@ class CollectionBatchReadTests(unittest.TestCase):
             self.assertEqual(tuple(row.result_path for row in observed), self.paths)
             self.assertEqual(len({row.bound.binding.session_id for row in observed}), 2)
             original = self.service.readback_items
-            def changed(slots):
-                result = original(slots)
+            def changed(slots, *, historical=False):
+                result = original(slots, historical=historical)
                 self.packet.write_bytes(b'changed after admission')
                 return result
             with patch.object(self.service, "readback_items", side_effect=changed):
-                with self.assertRaises(files.HandoffError):
+                with self.assertRaises(files.HandoffError) as stopped:
                     originals.read_original_batch(self.repo, ".tmp-review/packet.json", self.paths)
+                self.assertEqual(stopped.exception.code, "handoff_file_changed")
 
 
 def measured(operation):
@@ -301,9 +302,8 @@ class AnswerReuseTests(unittest.TestCase):
         for version in (1, 2):
             item = sample(version=version)
             saved = record(item)
-            service = object.__new__(CollectionService)
-            service.repo = None
-            service.original_paths = (item.metadata["original"]["path"],)
+            service = CollectionService(Path("project"), None,
+                original_paths=(item.metadata["original"]["path"],), admit_basis=Mock())
             with patch.object(files, "checked_path", return_value="unused"), \
                     patch.object(files, "read_bounded", return_value=item.raw) as read:
                 for _ in range(2):
@@ -316,9 +316,8 @@ class AnswerReuseTests(unittest.TestCase):
 
     def test_readback_keeps_second_physical_confirmation_and_live_basis_checks(self):
         item = sample()
-        service = object.__new__(CollectionService)
-        service.repo = None
-        service.original_paths = (item.metadata["original"]["path"],)
+        service = CollectionService(Path("project"), None,
+            original_paths=(item.metadata["original"]["path"],), admit_basis=Mock())
         service._record = Mock(return_value=record(item))
         service.check_basis = Mock()
         with patch.object(files, "checked_path", return_value="unused"), \
@@ -334,10 +333,9 @@ class AnswerReuseTests(unittest.TestCase):
         for size in (1, 2, 8):
             items = tuple(sample(slot) for slot in range(1, size + 1))
             for item in items:
-                service = object.__new__(CollectionService)
-                service.repo = None
                 # Each source group uses its original slot, even in a retained batch.
-                service.original_paths = tuple(value.metadata["original"]["path"] for value in items)
+                service = CollectionService(Path("project"), None,
+                    original_paths=tuple(value.metadata["original"]["path"] for value in items), admit_basis=Mock())
                 service._record = Mock(return_value=record(item))
                 service.check_basis = Mock()
                 root = SimpleNamespace(collection_bases=(item.metadata["basis"],))

@@ -4,16 +4,20 @@ Rejected bytes remain call-local and are never returned as SavedOriginals.
 The continuation writer separately proves absence while these leases are held.
 """
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 
 from . import review_handoff_transport as files
 from .review_answer import AnswerError, inspect_retirement_rejection
-from .review_answer_collection import source as observation_source
+from .review_answer_collection import bound_answer_source
 from .review_answer_handoff import service_for
 from .review_answer_values import validate_metadata, basis_digest, metadata_digest
 from .review_answer_rejection_values import validate, matches
 from .review_handoff_originals import read_original
+from .review_wait_runtime.review_wait_repository import RepositoryError
+from .state_paths import StatePathError
 
 
 def _unknown():
@@ -34,22 +38,68 @@ def _origin(root, history, continuation_id):
 
 
 def _native_replacement(root, row, state):
-    from .review_continuation import selection_digest, basis_digest as native_digest
     records = [record for record in state.records if record.continuation_id == row.continuation_id]
-    audit = validate(row.rejected_answer_replacement)
     if len(records) != 1:
         _unknown()
-    record = records[0]
-    if (record.basis != root.basis or record.preparation_id != root.preparation_id
+    captures = state.collected_captures.get(row.continuation_id, ())
+    return validate_replacement_fence(root.preparation_id, root.basis, row, records[0],
+                                     captured_metadata=tuple(metadata for _, metadata in captures))
+
+
+def validate_replacement_fence(preparation_id, basis, row, record, *, captured_metadata):
+    """Check a retained request fence against the immutable native continuation."""
+    from .review_continuation import selection_digest, basis_digest as native_digest
+    audit = validate(row.rejected_answer_replacement)
+    if (record.continuation_id != row.continuation_id or row.preparation_id != preparation_id
+        or record.basis != basis or record.preparation_id != preparation_id
         or record.sequence != row.continuation_sequence or record.predecessor_id != audit["source_continuation_id"]
         or row.basis_digest != native_digest(record.basis) or row.selection_digest != selection_digest(record.selected)
         or {s.session_id for s in record.selected} != {s["reviewer_session_id"] for s in audit["sources"] if s["rejection"] is not None}
         or any(s.action != "supplement" or s.prior_receipt_id is not None for s in record.selected)):
         _unknown()
+    healthy = {source["reviewer_session_id"]: source for source in audit["sources"] if source["rejection"] is None}
+    captures = {metadata["source_identity"]["reviewer_session_id"]: metadata for metadata in captured_metadata}
+    if (len(captures) != len(captured_metadata) or captures.keys() != healthy.keys()
+            or any(not matches(healthy[actor], metadata) for actor, metadata in captures.items())):
+        _unknown()
     return audit
 
 
-def retired_locations(root, history, state, *, repo, resolution):
+def _fence_source(repo, resolution, root, history, item, *, current=True):
+    packet, paths, basis = _origin(root, history, item["source_continuation_id"])
+    if item["slot"] > len(paths):
+        _unknown()
+    if basis is None:
+        from .review_answer_collection_repository import CollectionRepository
+        from .review_answer_continuation_preparation import collection_path, issued_bases
+        records = CollectionRepository(collection_path(resolution.paths, root, item["source_continuation_id"])).read()
+        origin = next(r for r in history if r.continuation_id == item["source_continuation_id"])
+        basis = issued_bases(root, origin, records)[0]
+    service = service_for(repo, resolution, root, basis, current=current, retained=True, historical=not current)
+    slot = item["slot"]
+    record = service.repository.read()[slot - 1]
+    if item["rejection"] is not None:
+        if current:
+            service.check_basis(record["basis"], slot, persist_invalidation=False)
+        else:
+            service.admit_basis(record["basis"], slot)
+        meta = _saved_metadata(service, slot, record, historical=not current)
+        path = files.checked_path(repo, meta["original"]["path"], require_observed_git=not current)
+        if not current and files.original_absent(path):
+            _unknown()
+        raw = files.read_bounded(path, 262144)
+        if (record["registration"] != item["registration"]
+                or inspect_retirement_rejection(raw, meta["original"]) != item["rejection"]):
+            _unknown()
+    else:
+        saved = service.readback_item(slot) if current else service.readback_items((slot,), historical=True)[0]
+        meta = saved.metadata
+    if not matches(item, meta) or service.repository.read()[slot - 1] != record:
+        _unknown()
+    return (packet, paths[slot - 1]), record, meta
+
+
+def retired_locations(root, history, state, *, repo, resolution, current=True):
     """Omit only native-admitted rejected sources; retain their physical files."""
     result = set()
     for row in history:
@@ -57,26 +107,48 @@ def retired_locations(root, history, state, *, repo, resolution):
             continue
         for item in _native_replacement(root, row, state)["sources"]:
             if item["rejection"] is not None:
-                packet, paths, basis = _origin(root, history, item["source_continuation_id"])
-                if item["slot"] > len(paths):
-                    _unknown()
-                if basis is None:
-                    from .review_answer_collection_repository import CollectionRepository
-                    from .review_answer_continuation_preparation import collection_path, issued_bases
-                    records = CollectionRepository(collection_path(resolution.paths, root, item["source_continuation_id"])).read()
-                    origin = next(r for r in history if r.continuation_id == item["source_continuation_id"])
-                    basis = issued_bases(root, origin, records)[0]
-                service = service_for(repo, resolution, root, basis, retained=True)
-                record = service.repository.read()[item["slot"]-1]
-                service.check_basis(record["basis"], item["slot"], persist_invalidation=False)
-                meta = _saved_metadata(service, item["slot"], record)
-                raw = files.read_bounded(files.checked_path(repo, meta["original"]["path"]), 262144)
-                if (not matches(item, meta) or record["registration"] != item["registration"]
-                    or inspect_retirement_rejection(raw, meta["original"]) != item["rejection"]
-                    or service.repository.read()[item["slot"]-1] != record):
-                    _unknown()
-                result.add((packet, paths[item["slot"] - 1]))
+                location, _record, _metadata = _fence_source(repo, resolution, root, history, item, current=current)
+                result.add(location)
     return result
+
+
+@dataclass(frozen=True)
+class RejectedReplacementObservation:
+    request: object
+    state: str
+    originals: tuple[tuple[str, str], ...] = ()
+    issued_count: int = 0
+    archived_registrations: tuple[tuple[str, tuple[tuple[str, dict], ...]], ...] = ()
+
+
+def observe_rejected_replacement(repo, resolution, root, history, request):
+    """Historical original proof for a caller-admitted request and source set."""
+    retained_request = deepcopy(request)
+    try:
+        if request.preparation_id != root.preparation_id:
+            _unknown()
+        audit = validate(request.rejected_answer_replacement)
+        originals = []
+        archived = []
+        locations = {}
+        for item in audit["sources"]:
+            location, record, meta = _fence_source(repo, resolution, root, history, item, current=False)
+            locations.update(dict.fromkeys(location))
+            actor = item["reviewer_session_id"]
+            if item["rejection"] is None:
+                archived.append((actor, tuple((row["continuation_id"], deepcopy(row["registration"]))
+                                              for row in record.get("retired_registrations", ()))))
+            originals.append((actor, meta["original"]["digest"].removeprefix("sha256:")))
+        files.require_ignored_material(repo, tuple(locations))
+        return RejectedReplacementObservation(retained_request, "matched", tuple(sorted(originals)),
+                                              len(root.result_paths), tuple(archived))
+    except (OSError, StatePathError, files.HandoffIgnoreUnavailable, RepositoryError, TimeoutExpired):
+        return RejectedReplacementObservation(retained_request, "unavailable")
+    except files.HandoffError as error:
+        state = "unavailable" if error.code == "handoff_file_changed" else "conflict"
+        return RejectedReplacementObservation(retained_request, state)
+    except (AnswerError, ValueError, IndexError, KeyError):
+        return RejectedReplacementObservation(retained_request, "conflict")
 
 
 @dataclass(frozen=True)
@@ -100,8 +172,9 @@ class RejectionInventory:
         return tuple(result)
 
 
-def _saved_metadata(service, slot, record):
-    if (record["version"] != 2 or record["tracking_state"] != "frozen"
+def _saved_metadata(service, slot, record, *, historical=False):
+    allowed = ("frozen", "invalidated") if historical else ("frozen",)
+    if (record["version"] != 2 or record["tracking_state"] not in allowed
             or record["binding"] is None or record["registration"]["receipt_id"] is not None):
         _unknown()
     attempt = record["attempts"][0]
@@ -112,7 +185,7 @@ def _saved_metadata(service, slot, record):
         _unknown()
     return validate_metadata(dict(basis=record["basis"], binding=record["binding"], attempt=0,
         source_identity=attempt["source_identity"], original=publication["original"],
-        answer_source=observation_source("answer_observation", 2), terminal="completed",
+        answer_source=bound_answer_source(record["binding"]), terminal="completed",
         terminal_source=attempt["terminal_source"], correction_binding=None))
 
 

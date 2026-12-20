@@ -13,9 +13,8 @@ from .usage_sources import SourceLocator, locator_root_fingerprints, source_from
 def collect_hook(repository, target, payload, roots, project, thread, deadline, *, limit=16, current_limit=4):
     """Durable intent precedes candidate intake under the acknowledgement lock.
 
-    An interrupted intake is replayable through persisted registered locations
-    and inventory. Raw Hook input is never retained. The execution lease keeps
-    a service slice from competing with this Hook's numerical processing.
+    Parent Stop leaves all post-intake work to the service. Other events
+    can still collect inline under the execution lease.
     """
     from .usage_locator_collection import _capture, collect_located
     from .usage_evidence_service import refresh_usage
@@ -27,6 +26,10 @@ def collect_hook(repository, target, payload, roots, project, thread, deadline, 
     with state.lease(target, "state", create=True) as root:
         request = state.request(root, target, locator_root_fingerprints(roots),
                                 intake=capture(payload, roots, project, thread))
+        if payload["hook_event_name"] == "Stop":
+            # The service re-admits the retained hint in run_slice. No locator
+            # write, traversal, publication or service rendezvous on this path.
+            return 0, gaps
         metadata_deadline = min(deadline, monotonic() + min(1.0, max(0, deadline - monotonic()) / 4))
         repository.deadline = metadata_deadline
         try:

@@ -1,0 +1,233 @@
+diff --git a/task-governance-tool/release-manifest.json b/task-governance-tool/release-manifest.json
+--- a/task-governance-tool/release-manifest.json
++++ b/task-governance-tool/release-manifest.json
+@@ -54,10 +54,11 @@
+     "scripts/task_governance_tool/debug_log_sink.py": "sha256:57a76b6131c9ba6b7b2da98e91df1db6dbb339d3f9771a007db3ac1a3f7e0330",
+     "scripts/task_governance_tool/debug_log_values.py": "sha256:9e876248c5294dfcd6538928eb2cd4d4f7cc7fb8446aa1f5c25db4981a9fbebb",
+     "scripts/task_governance_tool/debug_log_wait_sql.py": "sha256:4e826913ab8538f64295c958516154d52a71550f0a4e5e632559c6013fec7a85",
+-    "scripts/task_governance_tool/delegated_verification.py": "sha256:c316a30a54b23617156ca5cbba853a3db5b65aba25e99e104beb64858d248001",
++    "scripts/task_governance_tool/delegated_verification.py": "sha256:932869b99c84c1af9a612ff8163764507d09031e1dddeb69eded48623f91b2b8",
+     "scripts/task_governance_tool/delegated_verification_repository.py": "sha256:3ad01659bb333570ac65316e7ca54a7f38c4624c5d642075e45317a7f4c3982f",
+     "scripts/task_governance_tool/doctor.py": "sha256:788bc4f909533a07f968c974587b24d2f90e98b1d9a557a0c212c524f4295bc8",
+     "scripts/task_governance_tool/effort.py": "sha256:4358d60d524ebab45d63227e6367a24b83653d3b95b9662971d6bbada752fe42",
++    "scripts/task_governance_tool/entry_proof.py": "sha256:9d8a358254206097befb6f1410ac234349319f14254641e9ede046fc25ff961f",
+     "scripts/task_governance_tool/evidence_incremental_repository.py": "sha256:0d57dfc7cf1725dc69fcbbb1b04c276166e1b1b79ddf2615e6e3a707bc8568c1",
+     "scripts/task_governance_tool/evidence_ledger.py": "sha256:8dff41872031a31a09cc80f40ded7957b2a49dbbe49363c2b7675110c7f9e866",
+     "scripts/task_governance_tool/evidence_projection.py": "sha256:819a6aed3937d281d42a17c863b6ee1b3234fd43d130db98fe6e4b0e90a017c1",
+@@ -121,7 +122,7 @@
+     "scripts/task_governance_tool/review_handoff.py": "sha256:5adb07b0e16e63408e63147c84ebd561a6df6623ff01358b35d818ce198d3321",
+     "scripts/task_governance_tool/review_handoff_continuation.py": "sha256:1865225cc6c9eb67351a35840acaa5423e3064e3cd59b7f19d7fe0b1e93199f4",
+     "scripts/task_governance_tool/review_handoff_originals.py": "sha256:1138e243ae58ddf4fb617b52c8992b04a431c55e9835a804f634d9fe35f17631",
+-    "scripts/task_governance_tool/review_handoff_preparation.py": "sha256:8d307125f6137e2ae33590065547dcd26c55868c54cdf48e9b1219b14560dc0b",
++    "scripts/task_governance_tool/review_handoff_preparation.py": "sha256:0045f216e8a3c82c43ce8b36a080c1570977fd7e9946feec6ee38e0579abf3d1",
+     "scripts/task_governance_tool/review_handoff_scope.py": "sha256:21888d44c1fdf1db8f9a6402fa2ed976e8a6a95898f18f9c6e024b9b379f136e",
+     "scripts/task_governance_tool/review_handoff_transport.py": "sha256:b45a7f11ef4795404a42fa0f9766379bf208929c5387ad225fada7666e477c28",
+     "scripts/task_governance_tool/review_material_collection.py": "sha256:3f76803c271a2abd88dc3156afe684aafb4825d859854f7b1a6e1332660df081",
+@@ -145,7 +146,7 @@
+     "scripts/task_governance_tool/review_wait_runtime/__init__.py": "sha256:7c63f3f1a95cf23fcac3529b8a2299d4ed9580fedc09462133a0024871596288",
+     "scripts/task_governance_tool/review_wait_runtime/continuation_cleanup_repository.py": "sha256:33fa622ffa80b8b261276acb29931935f79702869088402ca4d53047dcec28bd",
+     "scripts/task_governance_tool/review_wait_runtime/continuation_transition_repository.py": "sha256:2bafbb86e950d53a4ded328c79b1d7529e14ffabb7cdf87675c02d30e1287d91",
+-    "scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py": "sha256:e12880e29b8768a3578da6eaa4f690d1a894decf6f74c3d445edfb50f30d859e",
++    "scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py": "sha256:224c86bced5dd9c117494e96c72d0231a7a3e70e13d639326e73302262035f6b",
+     "scripts/task_governance_tool/review_wait_runtime/development_trace.py": "sha256:8f032eb6db33549d26128d489dedf04da5d606585cf0c1f13c894bd60c5066df",
+     "scripts/task_governance_tool/review_wait_runtime/failure_diagnostics.py": "sha256:eb1cacdaa9a62338077f2d84616e96af9e7a5ad15a5920ccada358182753b66e",
+     "scripts/task_governance_tool/review_wait_runtime/host_server_selection.py": "sha256:87d22704ea2725a1e8f4e1de3251ae80b4610f6d67b995506bc4d36e50cb77cf",
+@@ -160,7 +161,7 @@
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_controller.py": "sha256:10c5f74522d20c8e063254f7ecb2c7efcdee4f2539bbe9390e0cf1521eee94d2",
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_direct.py": "sha256:7796a821113757758245c5b7c0c70392eab3e606bb54237135c02b044097c515",
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_direct_repository.py": "sha256:ff55c888317c3a633c5966490d2576a939fbd8723e6d53b9034fca437c1bb556",
+-    "scripts/task_governance_tool/review_wait_runtime/review_wait_host.py": "sha256:6e5f87728a8dd260a2989c3c1a238cd6e28542a3b15f1efda83820ea14231481",
++    "scripts/task_governance_tool/review_wait_runtime/review_wait_host.py": "sha256:1205b76c48cc2bcc2b631b5386241a63392bfc350db041e099b64f7c83e7f27d",
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_mcp_relay.py": "sha256:54968510c8212ae3da0c7d88fb2ea7b49339d856691514aebf121cf4b143e2cd",
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_observer.py": "sha256:5d5ceb0e2c912f62f9a5332afaa561db8faf44c03f5c7d1a20e8037b1585e510",
+     "scripts/task_governance_tool/review_wait_runtime/review_wait_repository.py": "sha256:4a1d834945b1f5f96c78d61698273fbef9608ccc8aa23009e58eeb0fe261b9ce",
+diff --git a/task-governance-tool/scripts/task_governance_tool/review_handoff_preparation.py b/task-governance-tool/scripts/task_governance_tool/review_handoff_preparation.py
+--- a/task-governance-tool/scripts/task_governance_tool/review_handoff_preparation.py
++++ b/task-governance-tool/scripts/task_governance_tool/review_handoff_preparation.py
+@@ -720,6 +720,13 @@
+ 
+ 
+ def prepare(repo, args):
++    # Feasibility candidate in the isolated Windows fixture only.
++    if (args.operation == "prepare-finalization" and args.source_operation == "target"
++            and args.kind == "git_snapshot" and not args.records_only
++            and repo == Path("C:/WorkSpace/tg-auto-entry-proof-20261125")):
++        caller = session_identity.capture_caller_identity()
++        from .entry_proof import prepare_fixture_start
++        return prepare_fixture_start(repo, args, caller)
+     if args.source_operation == "delegate":
+         if args.operation != "prepare-finalization" or args.records_only:
+             files.fail("record_operation_not_allowed")
+diff --git a/task-governance-tool/scripts/task_governance_tool/delegated_verification.py b/task-governance-tool/scripts/task_governance_tool/delegated_verification.py
+--- a/task-governance-tool/scripts/task_governance_tool/delegated_verification.py
++++ b/task-governance-tool/scripts/task_governance_tool/delegated_verification.py
+@@ -26,7 +26,7 @@
+ from .sqlite_connection import is_sqlite_busy_or_locked
+ from .review_wait_runtime.request_repository import ParentDispatchRepository
+ from .review_wait_runtime.review_wait_direct import _terminal
+-from .review_wait_runtime.review_wait_host import HostAdapterError, executor_turn_id
++from .review_wait_runtime.review_wait_host import HostAdapterError
+ from .review_wait_runtime.review_wait_repository import RepositoryError, is_repository_contention
+ from .session_identity import CallerIdentity
+ from .setup_feature_config import answer_collection_allowed, read_choices
+@@ -223,12 +223,13 @@
+         self._closed = Event()
+         self._cancellation = RunnerCancelSignal()
+ 
+-    def handle(self, config, arguments, metadata, *, host_factory=None, diagnostic=None):
+-        from .review_wait_runtime.delegated_verification_host import DelegatedVerificationHost, FAILURE_ACTIONS, failure_action
++    def handle(self, config, arguments, metadata, *, host_factory=None, diagnostic=None, observed_caller=None):
++        from .review_wait_runtime.delegated_verification_host import (
++            DelegatedVerificationHost, FAILURE_ACTIONS, failure_action, admitted_turn)
+         if not self._compatible():
+             return {"ok": False, "error": "runtime_identity_unavailable", "parent_may_end": False}
+         parent = metadata["threadId"]
+-        turn = executor_turn_id(metadata)
++        turn = admitted_turn(metadata, observed_caller)
+         scope = resolve(config.repo, writing=True)
+         journal = _journal(scope.paths, parent, arguments["task_id"], arguments["target_generation"])
+         state = journal.read()
+@@ -269,7 +270,8 @@
+             return {"ok": False, "status": "unavailable", "parent_may_end": False, "reason": "handoff_unavailable"}
+         factory = host_factory or DelegatedVerificationHost.from_environment
+         host = factory(metadata=metadata, server_path=config.server_path, codex_home=config.codex_home,
+-                       confirmed_timezone=config.timezone, timezone_source="host_node_intl")
++                       confirmed_timezone=config.timezone, timezone_source="host_node_intl",
++                       **({"observed_caller": observed_caller} if observed_caller is not None else {}))
+         host.require_active_parent()
+         if state.finalization_outcome is not None and state.fence is not None:
+             return self._reported_reply(config.repo, scope, state)
+diff --git a/task-governance-tool/scripts/task_governance_tool/entry_proof.py b/task-governance-tool/scripts/task_governance_tool/entry_proof.py
+new file mode 100644
+--- /dev/null
++++ b/task-governance-tool/scripts/task_governance_tool/entry_proof.py
+@@ -0,0 +1,46 @@
++"""Isolation-only bridge from the unchanged Git target command to the existing offer."""
++
++import json
++import os
++import re
++from argparse import Namespace
++from pathlib import Path
++
++from . import review_handoff_transport as files
++from .delegated_verification import prepare_offer
++from .task_values import validate_task_id
++from .verification_runner_repository import VERIFICATION_RUNNER_ATTEMPT_ID_PATTERN
++
++
++CALL = re.compile(r"[a-zA-Z0-9_-]{1,160}")
++ROOT = Path("C:/WorkSpace/tg-auto-entry-proof-20261125")
++
++
++def prepare_fixture_start(repo, args, caller):
++    call = os.environ.get("CODEX_TOOL_CALL_ID", "")
++    parent = caller.require()
++    task = validate_task_id(args.task_id)
++    if repo != ROOT or not CALL.fullmatch(call) or args.revision is not None or args.commit_message is None:
++        files.fail("handoff_invalid_input")
++    offer_args = Namespace(**vars(args))
++    offer_args.source_operation = "delegate"
++    offer_args.launch_reviewers = True
++    offer_args.auto_finalize = True
++    offer_args.reviewer_model = "gpt-6.2-sol"
++    offer_args.reviewer_effort = "high"
++    offer = prepare_offer(repo, offer_args, caller)
++    if (offer.get("task_id") != task
++            or not VERIFICATION_RUNNER_ATTEMPT_ID_PATTERN.fullmatch(offer.get("attempt_id", ""))
++            or type(offer.get("target_generation")) is not int):
++        files.fail("handoff_invalid_input")
++    binding = {"thread": parent, **{key: offer[key] for key in (
++        "task_id", "target_generation", "attempt_id",
++    )}}
++    target = repo / ".proof-observations" / (call + ".json")
++    try:
++        with target.open("x", encoding="utf-8") as output:
++            json.dump(binding, output, separators=(",", ":"))
++    except FileExistsError:
++        if target.stat().st_size > 512 or json.loads(target.read_text(encoding="utf-8")) != binding:
++            files.fail("review_target_mismatch")
++    return {"ok": True, "status": "awaiting_host_hook", "parent_may_end": False}
+diff --git a/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/review_wait_host.py b/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/review_wait_host.py
+--- a/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/review_wait_host.py
++++ b/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/review_wait_host.py
+@@ -1020,6 +1020,9 @@
+             raise HostAdapterError(error.code, boundary_reason="host_response_invalid",
+                                    operation="read_thread", termination="confirmed") from None
+ 
++    def _require_direct_send_turn(self):
++        return executor_turn_id(self._metadata)
++
+     def send_direct_probe(self, probe_id: str) -> str:
+         """Send one fixed same-parent experiment, never retry or assert receipt.
+ 
+@@ -1028,7 +1031,7 @@
+         supplies only a bounded transport result, not parent-resumption proof.
+         """
+         probe = _uuid(probe_id, "invalid_probe_id")
+-        executor_turn_id(self._metadata)
++        self._require_direct_send_turn()
+         prompt = self._direct_prompt(probe)
+         try:
+             result = self._request("send_message_to_thread", {"threadId": self._parent_id,
+diff --git a/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py b/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py
+--- a/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py
++++ b/task-governance-tool/scripts/task_governance_tool/review_wait_runtime/delegated_verification_host.py
+@@ -8,7 +8,7 @@
+ from task_governance_tool.task_values import SQLITE_INT64_MAX
+ from . import review_wait_mcp_relay as protocol
+ from .managed_host import ParentNotificationHost, _finalization_notice
+-from .review_wait_host import HostAdapterError, _uuid, admit_executor_metadata, executor_turn_id
++from .review_wait_host import ChildTurn, HostAdapterError, _uuid, admit_executor_metadata, executor_turn_id
+ 
+ 
+ FAILURE_ACTIONS = {
+@@ -47,14 +47,34 @@
+                     for item in issues)
+ 
+ 
++def admitted_turn(metadata, observed_caller=None):
++    if observed_caller is None:
++        return executor_turn_id(metadata)
++    actual = admit_executor_metadata(metadata)
++    if (type(observed_caller) is not ChildTurn or observed_caller.child_id != actual["threadId"]
++            or observed_caller.status != "inProgress" or observed_caller.thread_status != "active"):
++        raise HostAdapterError("caller_mismatch")
++    turn = _uuid(observed_caller.turn_id)
++    try:
++        executor_turn = executor_turn_id(actual)
++    except HostAdapterError as error:
++        if error.executor_context == "turn_missing":
++            return turn
++        raise
++    if executor_turn != turn:
++        raise HostAdapterError("caller_mismatch")
++    return turn
++
++
+ class DelegatedVerificationHost(ParentNotificationHost):
+     """A parent-bound host with one closed notice. The delegation journal owns effects."""
+ 
+     def __init__(self, *, metadata, codex_home, confirmed_timezone, timezone_source,
+-                 command, cwd=None, timeout_seconds=20, timezone_reader=None):
++                 command, cwd=None, timeout_seconds=20, timezone_reader=None, observed_caller=None):
+         self._metadata = protocol.strict_json_loads(protocol._encode(admit_executor_metadata(metadata)))
+         self._parent_id = self._metadata["threadId"]
+-        self._caller_turn = executor_turn_id(self._metadata)
++        self._caller_turn = admitted_turn(self._metadata, observed_caller)
++        self._observed_caller = observed_caller
+         self._caller_checked = False
+         self._notice_id = None
+         self._notice_text = None
+@@ -71,6 +91,11 @@
+                 or parent.status != "inProgress" or parent.thread_status != "active"):
+             raise HostAdapterError("caller_mismatch")
+         self._caller_checked = True
++
++    def _require_direct_send_turn(self):
++        if self._observed_caller is not None and not self._caller_checked:
++            raise HostAdapterError("caller_mismatch")
++        return admitted_turn(self._metadata, self._observed_caller)
+ 
+     def open_reviewers(self, repo, *, stopped, authorize_read, authorize_effect):
+         from .worker_reviewer_host import open_worker_review_host

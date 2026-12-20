@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from task_governance_tool import storage as s, state_resolver as resolver
-from task_governance_tool import schema_evidence_reference_index as schema
+from task_governance_tool import schema_collection_task_indexes as schema
 from task_governance_tool.project_binding_repository import read_project_binding_state
 from task_governance_tool.sqlite_admission import (
     AdmissionConnection, admission_scope, observe_retained_task_connection, read_epoch,

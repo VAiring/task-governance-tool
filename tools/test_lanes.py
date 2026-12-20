@@ -7,6 +7,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import unittest
@@ -47,6 +48,7 @@ PLATFORM_SMOKE_MODULES = (
     "test_os_runner_preparation",
     "test_os_runner_process",
     "test_os_runner_process_failures",
+    "test_runner_native_candidate",
     "test_setup_state_separation",
     "test_state_resolver",
     "test_state_separation",
@@ -79,6 +81,10 @@ PLATFORM_ORDINARY_TEST_IDS = (
     "test_current_v1_null_bundles_and_report_consumer_are_consistent",
     "test_setup.SetupCommandTests."
     "test_git_project_requires_effective_canonical_state_ignore",
+    "test_task_work_folders.WorkFolderBoundaryTests."
+    "test_parent_substitution_at_mkdir_cannot_redirect_creation",
+    "test_task_work_folders.WorkFolderBoundaryTests."
+    "test_posix_work_root_stays_bound_to_the_pinned_project",
     "test_setup_recovery.SetupManagedBackupRecoveryTests."
     "test_setup_preview_and_write_restore_current_managed_generation",
     "test_setup_recovery.SetupManagedBackupRecoveryTests."
@@ -111,6 +117,8 @@ MANUAL_TIMING_QUALIFICATION_TEST_IDS = (
 # validation until this repository policy is reviewed and updated.
 LANE_MODULES: dict[str, tuple[str, ...]] = {
     "fast": (
+        "test_automatic_completion_destination",
+        "test_automatic_completion_repository",
         "test_checkpoint_cli",
         "test_checkpoints",
         "test_cli_envelope",
@@ -179,7 +187,9 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_wait_continuation_transition",
         "test_review_wait_request_continuation",
         "test_review_workspace",
+        "test_runner_procedure_input",
         "test_runner_query_scaling",
+        "test_runner_terminal_contention",
         "test_selection",
         "test_sequential_transitions",
         "test_session_identity",
@@ -220,6 +230,9 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_usage_evidence_repository",
         "test_usage_incremental",
         "test_usage_incremental_lifecycle",
+        "test_usage_integer_keys",
+        "test_usage_integer_ranges",
+        "test_usage_integer_unknown",
         "test_usage_legacy_review_attribution",
         "test_usage_lifecycle",
         "test_usage_locator_admission",
@@ -276,6 +289,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_backup_validation",
         "test_backup_validation_reuse",
         "test_collected_finding_mutations",
+        "test_collection_task_index_migration",
         "test_completion_cycle_activation",
         "test_completion_cycle_history",
         "test_completion_review_scope",
@@ -286,11 +300,18 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_debug_log_entry",
         "test_debug_log_metrics",
         "test_debug_log_processing",
+        "test_delegated_finalization",
+        "test_delegated_registration_history",
+        "test_delegated_verification",
+        "test_delegated_verification_host",
+        "test_delegated_verification_integration",
+        "test_delegated_verification_runner",
         "test_doctor",
         "test_evidence_incremental_publication",
         "test_evidence_projection_capture",
         "test_evidence_source_index_migration",
         "test_evidence_source_lookup_scaling",
+        "test_integrated_subject_migration",
         "test_integrity_consumer_closure",
         "test_legacy_cleanup_pending",
         "test_live_read_consistency",
@@ -330,7 +351,10 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_m243c_runner_gate",
         "test_m244a_runner_acceptance",
         "test_m244b_legacy_fresh_acceptance",
+        "test_manual_capture_transition",
+        "test_manual_review_settlement",
         "test_operation_admission",
+        "test_original_runner_origin",
         "test_os_artifact_operations",
         "test_os_runner_gate",
         "test_os_runner_preparation",
@@ -373,6 +397,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_continuation_registration",
         "test_review_continuation_retirement",
         "test_review_continuation_snapshot",
+        "test_review_effect_scope",
         "test_review_finalization",
         "test_review_finalization_continuation",
         "test_review_finalization_restore",
@@ -415,8 +440,15 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_wait_tracking_observation",
         "test_routine_backup",
         "test_runner_application",
+        "test_runner_choice",
+        "test_runner_execution_choice",
+        "test_runner_execution_service",
         "test_runner_inventory_scope",
         "test_runner_lookup_migration",
+        "test_runner_native_candidate",
+        "test_runner_procedure_edit",
+        "test_runner_procedure_store",
+        "test_runner_provenance_candidate",
         "test_schema_admission_reuse",
         "test_session_slot_index_migration",
         "test_session_slot_migration",
@@ -434,6 +466,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_sqlite_file_access",
         "test_sqlite_observation_coverage",
         "test_sqlite_sql_trace",
+        "test_state_file_creation",
         "test_state_resolver",
         "test_state_resolver_validation_reuse",
         "test_state_separation",
@@ -443,10 +476,14 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_task_ownership_install",
         "test_task_ownership_migration",
         "test_task_ownership_runner",
+        "test_task_work_folder_registration",
+        "test_task_work_folders",
         "test_usage_attribution_install",
         "test_usage_continuation_install",
         "test_usage_evidence_install",
         "test_usage_hook_setup",
+        "test_usage_integer_comparison",
+        "test_usage_integer_migration",
         "test_usage_legacy_review_repository",
         "test_usage_lifecycle_install",
         "test_usage_normal_output",
@@ -457,6 +494,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_usage_wait_install",
         "test_verification_declaration",
         "test_verification_declaration_migration",
+        "test_verification_procedure",
         "test_verification_receipts",
         "test_verification_results",
         "test_viewer_capture_admission",
@@ -470,6 +508,10 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_viewer_review_inventory",
         "test_viewer_snapshot",
         "test_viewer_targeted_admission",
+        "test_worker_review_app_server",
+        "test_worker_review_flow",
+        "test_worker_review_repository",
+        "test_worker_reviewer_host",
         "test_write_contention",
     ),
     "release": (
@@ -486,6 +528,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_migration_acceptance",
         "test_migration_history_validation",
         "test_release_contract",
+        "test_runner_redesign_contract",
         "test_self_status",
         "test_skill_self_containment",
         "test_test_lanes",
@@ -869,6 +912,23 @@ def validate_ci_selection(
         raise TestLaneError("ci_runtime_mismatch")
 
 
+@contextmanager
+def isolated_cli_caller():
+    """Model one caller for disposable CLI fixtures; restore the caller's environment."""
+    # Missing/malformed/cross-session tests override or remove this value
+    # explicitly. This is test setup, never production Runner authentication.
+    key = "CODEX_THREAD_ID"
+    previous = os.environ.get(key)
+    os.environ[key] = "00000000-0000-4000-8000-000000000001"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate or run deterministic repository test lanes."
@@ -945,10 +1005,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_count = len(selected_ids)
             label = f"test lane: {lane} ({expected_count} tests)"
         print(label, file=sys.stderr)
-        # Ordinary isolated CLI fixtures model one valid Codex caller, including
-        # child processes on CI hosts. Missing/malformed/cross-session tests
-        # override or remove this value explicitly; product admission is unchanged.
-        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000001"}):
+        with isolated_cli_caller():
             result = unittest.TextTestRunner(verbosity=1).run(suite)
         if not result.wasSuccessful():
             return 1

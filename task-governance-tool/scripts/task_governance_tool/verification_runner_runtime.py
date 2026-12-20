@@ -10,10 +10,13 @@ from typing import Any
 from task_governance_tool import __version__
 from task_governance_tool.evidence_ledger import domain_digest
 from task_governance_tool.self_status import (
+    ReleaseCoreMismatch,
     ReleaseManifestVerificationError,
     verify_release_manifest_core,
 )
 from task_governance_tool.verification_runner import (
+    RUNNER_CANDIDATE_POLICY_DIGEST,
+    RUNNER_CANDIDATE_POSIX_POLICY_DIGEST,
     RUNNER_IMPLEMENTATION_VERSION,
     RUNNER_POLICY_DIGEST,
     RUNNER_POSIX_POLICY_DIGEST,
@@ -34,11 +37,8 @@ class VerificationRunnerRuntimeError(Exception):
         return self.message
 
 
-def _policy_mismatch() -> VerificationRunnerRuntimeError:
-    return VerificationRunnerRuntimeError(
-        "policy_mismatch",
-        "the installed Runner implementation does not match its release manifest",
-    )
+class RunnerCoreMismatch(VerificationRunnerRuntimeError):
+    """A completed release check established a mismatch."""
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,7 @@ def capture_runner_implementation(
     skill_root: Path,
     *,
     expected_package_version: str | None = None,
+    expected: RunnerImplementationIdentity | None = None,
 ) -> RunnerImplementationIdentity:
     """Bind the strict release manifest only after every core byte is verified."""
 
@@ -72,9 +73,14 @@ def capture_runner_implementation(
             expected_package_version=(
                 __version__ if expected_package_version is None else expected_package_version
             ),
+            expected_identity=expected.canonical_value() if expected is not None else None,
         )
     except ReleaseManifestVerificationError as exc:
-        raise _policy_mismatch() from exc
+        error = RunnerCoreMismatch if isinstance(exc, ReleaseCoreMismatch) else VerificationRunnerRuntimeError
+        raise error(
+            "policy_mismatch",
+            "the installed Runner implementation does not match its release manifest",
+        ) from exc
     canonical = manifest.canonical_value()
     return RunnerImplementationIdentity(
         implementation_version=RUNNER_IMPLEMENTATION_VERSION,
@@ -89,14 +95,12 @@ def capture_runner_implementation(
     )
 
 
-def current_runner_policy_digest() -> str:
+def current_runner_policy_digest(*, runner_candidate: bool = False) -> str:
     """Identify native accounting semantics without admitting a runtime launch."""
 
-    return (
-        RUNNER_POSIX_POLICY_DIGEST
-        if sys.platform in {"linux", "darwin"}
-        else RUNNER_POLICY_DIGEST
-    )
+    if sys.platform in {"linux", "darwin"}:
+        return RUNNER_CANDIDATE_POSIX_POLICY_DIGEST if runner_candidate else RUNNER_POSIX_POLICY_DIGEST
+    return RUNNER_CANDIDATE_POLICY_DIGEST if runner_candidate else RUNNER_POLICY_DIGEST
 
 
 def observe_fixed_package_runtime(

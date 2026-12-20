@@ -172,7 +172,7 @@ Only introduction, package update or explicit diagnosis calls for the full
 
 ## Optional Task Preapproval
 
-Read this section only for explicit introduction or diagnosis of host preapproval.
+Read this section only for explicit introduction, update or diagnosis of host preapproval.
 Normal work reuses the already configured invocation, without a permission-guide
 read, new command, approval question or per-Task authorization record.
 Missing invocation information uses the separate
@@ -197,6 +197,10 @@ note updates, checkpoints, local Handoff records, evidence and completion record
 It adds no Task-loop operation. Only state, blocker/pause reason and note options
 are admitted on `task edit`; use ordinary `task complete` for completion. Existing
 ownership, sequential, exact-target, verification and review gates still apply.
+For an authorized single or batch [registration](#task-add), `--records-only`
+includes creation of missing directories for just the newly committed Tasks
+under the validated, existing `task-work/` root. It grants no permission to
+write working files, prepare the root or repair older Tasks' folders.
 All existing bounded post-commit maintenance remains included, including the
 internal asynchronous-backup opportunity publication. Shared-file
 `prepare/read/material/save/submit` use the same restriction and generated
@@ -204,7 +208,7 @@ continuations preserve it. Existing literal stdin transports remain available.
 
 Contract/purpose/quality/Runner Plan edits, setup/trust/configuration, Git and
 external operations, approval overrides, reopen/cancel/withdraw, and integrated
-`prepare-finalization`/`finalize` retain their existing authorization route.
+`prepare-finalization` requires the authorized Desktop entry; `finalize` only observes.
 Do not switch an already selected integrated workflow to manual just to get
 preapproval. MCP approval, review-wait reservations/notifications and automatic
 commit permission are unchanged. Normal `task complete` records evidence; it does
@@ -239,8 +243,8 @@ then restart/load as required. The embedded fixed bootstrap verifies policy
 code before loading it, and the policy pins shipped package contents. The hook
 and restricted entry points read package modules from source; existing bytecode
 caches are not executed or deleted. Unlisted native/legacy import artifacts
-decline to the existing approval flow. Package
-changes require a fresh reviewed proposal; there is no automatic trust refresh.
+decline to the existing approval flow. For a changed package, obtain explicit
+approval for a fresh reviewed proposal. Host trust never refreshes automatically.
 The physical interpreter is trusted local infrastructure, not a command-wide
 Python permission. These checks do not provide a hostile-process execution lease.
 
@@ -303,8 +307,10 @@ Write commands other than `setup` require current initialized state. They
 never initialize or migrate implicitly. `setup` is the only initializer and
 migrator. Except these two previews, `--read-only` rejects a write form before a business write.
 
-Ordinary Task/evidence updates write only under the governed project's
-canonical `.taskgov/`, not the physical Skill or retired package-local state.
+Task records and generated Evidence stay under the governed project's
+canonical `.taskgov/`. [Task registration](#task-add) can also create missing
+Task directories in the separate project-owned `task-work/` area.
+Neither write targets the physical Skill or retired package-local state.
 Installation, setup, and Runner Plan publication retain their own write boundaries.
 
 Contention returns `database_busy`; unsupported WAL state returns
@@ -366,9 +372,9 @@ Setup is noninteractive and idempotent. Configuration writes are limited to
 the bounded project hook definitions and explicitly selected optional features
 and choice record. It cannot disable continuity after opt-in, contact a network,
 mutate Git, change host trust, or modify target source. Its core Git-candidate
-check is one bounded effective-ignore preflight; optional Runner configuration
-retains its read-only index/ignore checks. Neither launches verification or adds
-a normal Task-loop operation.
+check is one bounded effective-ignore preflight. Task work folders and
+optional Runner configuration have separate read-only Git checks.
+These checks never launch verification or add a normal Task-loop operation.
 
 Use [options](#setup-options) for invocation and [results](#setup-result-fields)
 to interpret output. Read only the applicable conditional detail:
@@ -390,9 +396,10 @@ Options:
 The normal Skill flow supplies neither policy option nor a relocation token.
 The exceptional binding-mismatch flow supplies one only after the explicit
 approval boundary below. A first setup defaults to 30 minutes after the last
-successful managed copy and three retained generations. Once configured,
-omitted options preserve stored values; values equal to stored policy are a
-write-free replay.
+successful managed copy and three retained generations. Omitted options or
+values equal to the stored policy leave that policy unchanged. Explicit
+Setup can still create missing Task work folders when the core status
+is `already_setup`.
 
 ### Offline Upgrade And Recovery
 
@@ -476,15 +483,22 @@ and retry using [outcome and retry rules](#setup-outcomes-and-recovery):
     "state_layout_activate"
   ],
   "schema_from": null,
-  "schema_to": 37,
+  "schema_to": 40,
   "maintenance_enabled": true,
   "backup_interval_minutes": 30,
   "backup_generations": 3,
   "evidence_status": "published",
   "viewer_status": "published",
+  "task_folders": {
+    "status": "ready",
+    "root": "task-work",
+    "root_status": "created",
+    "error": null,
+    "tasks": []
+  },
   "usage": {
     "status": "initialized",
-    "schema_to": 10,
+    "schema_to": 11,
     "planned_writes": ["usage_initialize"],
     "completed_writes": ["usage_initialize"],
     "error": null
@@ -508,20 +522,43 @@ and retry using [outcome and retry rules](#setup-outcomes-and-recovery):
 }
 ```
 
+After core success, inspect `task_folders` even for `already_setup`.
+Explicit Setup checks the project-relative `task-work/` root and all Task
+directories, including done and cancelled Tasks. It creates only missing
+directories. Preview writes nothing. Under Git, require effective exclusion
+(for example `/task-work/`) and an untracked work area. Setup never edits
+ignore rules. A physical non-Git project needs no exclusion.
+
+- `status` is `not_attempted` after core failure, `preview` for a successful
+  read-only check, `ready` after successful application or `incomplete` on
+  a problem. Core success and its write lists remain valid.
+- Each `tasks` row has `task_id`, project-relative `path` and `status`. Use the
+  returned path because older IDs may require an encoded name. Row status
+  and `root_status` use `not_checked`, `missing`, `existing`, `created`,
+  `conflict` or `failed`. An unsafe root stops the batch. Completed rows
+  retain their results and remaining rows stay `not_checked`.
+- `error` is null or `git_ignore_required`, `git_tracked`, `git_unavailable`,
+  `folder_conflict`, `folder_unavailable` or `inventory_unavailable`.
+  On `incomplete`, report the reason and affected rows. Preserve successful
+  results and existing materials. After addressing the cause, use explicit
+  Setup to fill gaps. Never repeat Task registration as a repair.
+
 ### Optional Setup Features
 
 Setup additionally accepts `--usage-collection on|off`,
 `--verification-runner on|off`, `--effort-advisory on|off`,
 `--viewer-reload on|off`, `--review-wait on|off`,
-`--review-answer-collection on|off`, and `--review-answer-correction on|off`,
-only for explicit user selections. Omission keeps
-prior configuration/choices; OFF is remembered across later setup. New Viewer
+`--review-answer-collection on|off`, `--review-answer-correction on|off`, and
+`--automatic-finalization on|off` for explicit user selections. Omission keeps
+prior choices. Automatic finalization defaults to ON, and a saved OFF survives
+later Setup. New Viewer
 reload uses 30 seconds and retains any existing interval. Runner ON with an
 empty Plan does not run verification; Task entries are authored separately.
 Effort preserves existing thresholds and creates none when enabling a new
-profile. Usage OFF stops subsequent collection without erasing history or
-changing host trust. Fresh setup creates no hooks until ON; legacy definitions
-remain supported. Preview writes nothing and same-choice replay is idempotent.
+profile. Usage OFF stops subsequent collection and preserves history and host
+trust. Setup prepares the project-local verification-entry hook on its default
+ON route. Usage and answer collection retain their own opt-ins. Preview writes
+nothing and same-choice replay is idempotent.
 
 Review wait saves only local wait policy, including compatible prepare/start;
 ON does not establish host configuration, permission or connection. For explicit
@@ -539,12 +576,12 @@ opt-in requiring collection; unsupported exact follow-up binding returns
 unavailable without sending. Follow the issued request's protocol, including
 old read/save requests after upgrade.
 
-`optional_features` has `features` (seven entries named `usage_collection`,
+`optional_features` has `features` (eight entries named `usage_collection`,
 `verification_runner`, `effort_advisory`, `viewer_reload`, `review_wait`,
-`review_answer_collection`, `review_answer_correction`), `offer` (unresolved
+`review_answer_collection`, `review_answer_correction`, `automatic_finalization`), `offer` (unresolved
 names), and `viewer_default_interval_seconds=30`. Each feature has `requested`
 (Boolean/null), `selection=on|off|undecided|unknown`,
-`selection_source=saved|existing|none|unknown`, `effective=on|off|unknown`,
+`selection_source=saved|default|existing|none|unknown`, `effective=on|off|unknown`,
 `status=not_attempted|observed|preview|applied|unchanged|unavailable`, and
 `error` (null, `feature_choices_unavailable`, `feature_configuration_unavailable`).
 Selection is saved intent, not effective success; direct config edits may
@@ -568,6 +605,13 @@ order; completed writes retain the durable prefix, and preview completes none.
 disabled server usable. Effective ON requires the prepared local hook and tool
 admission; actual host/trust checks still apply. This diagnostic is omitted when
 answer collection is uninvolved or core setup failed.
+
+After core success, `optional_features.verification_entry_setup` describes local
+PostToolUse preparation using the same status, write-list and trust fields. Its
+single write ID is `verification_entry_hook_prepare`. Connection status can also
+be `tool_not_allowed` when an existing allowlist or denylist excludes the entry.
+Its error is null or `verification_entry_setup_unavailable`. Setup preserves the
+server and tool rules and leaves host trust to the host.
 
 ### Setup Outcomes And Recovery
 
@@ -596,12 +640,12 @@ durable stages.
 Its status is `not_attempted`, `pending_core_setup` (preview before core
 binding is admitted), `not_present`, `initialized`, `migration_required`,
 `migrated`, `current`, or `unavailable`. Writes are `usage_initialize` and
-`usage_migrate` (exact schema 1 through 9 to 10), plus `usage_recover` for native
+`usage_migrate` (exact schema 1 through 10 to 11), plus `usage_recover` for native
 SQLite crash rollback and fresh numerical admission. A hot-journal preview
 remains `unavailable` and plans recovery without writing; schema is not yet
 readable. Explicit Setup performs recovery before normal numerical inspection
 and initialization. Preview has no completed write.
-`schema_to` is 10 and `error` is null or fixed `usage_unavailable`. Numerical
+`schema_to` is 11 and `error` is null or fixed `usage_unavailable`. Numerical
 failure never undoes successful core setup or blocks ordinary Task work;
 do not repeat Task writes to recover usage. This adds no normal-loop action,
 session registration step or automatic collection.
@@ -628,7 +672,7 @@ Preview reports current durable state, not planned state:
 `completed_writes=[]`, and a fresh preview keeps
 `maintenance_enabled=false`. A healthy replay has empty write lists. Every
 error has `status=null`; preflight/policy failures use empty write lists and
-null observed values except `schema_to=37`. A later-stage failure reports only
+null observed values except `schema_to=40`. A later-stage failure reports only
 the durable ordered prefix. Inspect `data.completed_writes` before retrying;
 this also preserves all confirmed stages when only the final state observation
 after relocation or predecessor legacy publication fails. That failure remains
@@ -685,8 +729,8 @@ A ready result has this structure:
     },
     "project_state": {
       "code": "ready",
-      "schema_version": 37,
-      "required_schema_version": 37
+      "schema_version": 40,
+      "required_schema_version": 40
     },
     "task_summary": {
       "code": "ready",
@@ -841,7 +885,7 @@ Options are `--title`, `--description`, `--kind`, `--lane`, `--order`,
 Kinds are `sequential|optional`; priorities are
 `low|normal|high|urgent`; review tiers are `0|1|2`. An initial Contract
 requires both scope and acceptance and never gets inferred from missing input.
-Success data contains `task`, `event`, and `context_preparation`, plus
+Success data contains `task`, `event`, `task_folders` and `context_preparation`, plus
 `contract_write={"recorded":true,"revision":1}` when a Contract was recorded.
 `data.task.task_id` identifies the registered Task; it need not be the selected work.
 When every registered Task field exactly matches the corresponding selected
@@ -881,6 +925,24 @@ history remains valid, but reopening an old blank Task does not infer a waiver.
 
 For multiple finalized groups, use [batch registration](#batch-task-registration).
 
+After a single or batch registration commits, Taskgov checks the existing
+`task-work/` root and creates only this registration's missing Task folders,
+including those for ready Tasks.
+Failed registration creates none. The same physical directory and Git checks
+apply as in [Setup](#setup-result-fields). Only explicit Setup can prepare
+the shared root or fill gaps for older Tasks.
+
+`data.task_folders` uses the Setup report shape. Its `tasks` array gives the
+`task_id`, project-relative `path` and `status` for each registered Task in
+input order. Text also shows the folder results.
+`status=ready` means preparation succeeded. If the checked root is missing,
+`status=incomplete`, `root_status=missing`, `error=folder_unavailable` and
+the rows remain `not_checked`. For any `incomplete` result, report the error
+and affected rows, preserve completed work and use explicit Setup after
+addressing the cause. Registration still returns `ok=true` and exit zero.
+Context preparation can succeed or fail independently. Never repeat registration
+to repair folders.
+
 For single and batch success, `context_preparation` has exactly `status`,
 `context`, and `errors`. `status=ready` carries the complete ordinary
 [`task context`](#task-context) data with `errors=[]`; its component warnings
@@ -900,10 +962,10 @@ No additional normal-path command or user choice is introduced.
 
 ### Batch Task Registration
 
-Apply the shared status, verification, Contract and prepared-context conditions
+Apply the shared status, verification, Contract, folder and prepared-context conditions
 in [`task add`](#task-add); the input and returned ID mapping below replace
 its single-Task flags and `data.task` result. Registration alone grants no
-implementation or Git permission. For failed/uncertain registration, follow
+implementation or Git write permission. For failed/uncertain registration, follow
 [Partial-Add Recovery](task_workflow.md#partial-add-recovery), not blind replay.
 
 For a finalized multiple-Task set, use `task add --from-stdin --json` once with
@@ -930,7 +992,7 @@ Do not combine this mode with individual Task/Contract flags; read-only rejects
 it without consuming stdin.
 
 Success data contains `tasks=[{"input_index":0,"task":{},"event":{},"contract_write":{"recorded":true,"revision":1}}]`
-and one `context_preparation`,
+and one each of `task_folders` and `context_preparation`,
 where Task/event use the shared exact-match reference conditions above and
 `contract_write` is absent for null Contracts. The response maps every input in order; no per-Task follow-up
 confirmation is required. Match `data.tasks[].input_index` to the input and use
@@ -1034,8 +1096,10 @@ Success data is exactly `selection`, `current`, `next`, and `selected`.
 `selection` is `current`, `next`, or `none`. `current` is compact-current data;
 `next` is compact-next data only when fallback ran, otherwise null. `selected`
 is the complete [normal Task detail](#task-show), or null when no candidate exists.
-It includes complete Contract, latest checkpoint, current blockers/gates, and
-`effort_advisory_enabled`. Use that detail directly without another
+It includes complete Contract, latest checkpoint, current blockers/gates,
+`effort_advisory_enabled` and `data.selected.task_folder_path`. Registration
+returns the same path under `data.context_preparation.context.selected.task_folder_path`
+when a Task is selected. Use that detail directly without another
 current/next/show call. Owner eligibility is applied before the bounded SQL limit;
 explicit current/show still inspect held and other-owner Tasks. Missing identity
 adds `session_identity_required` and permits only ready fallback inspection.
@@ -1114,6 +1178,7 @@ under `task context`'s `data.selected`; no follow-up read is needed:
 | Field under `data` | Use |
 |---|---|
 | `task` | Task ID, status, verification expectation, review tier, current target/generation, and typed completion evidence. |
+| `task_folder_path` | Project-relative work folder for this Task, also shown in text and audit. Use the returned path even for older IDs. Display neither checks nor creates the folder and grants no write permission. |
 | `contract` | Complete current scope, acceptance, constraints, authority reference, and revision. Revision `0` means no activated Contract, not a failed read; use the existing [Contract procedure](task_workflow.md#task-contract) when applicable. |
 | `latest_checkpoint` | The latest [continuation checkpoint](#task-checkpoint), or null when none exists. |
 | `events` | Latest activity and retained notes/transition reasons. Do not discard continuation information merely because it is old, from an earlier generation, or followed by a newer checkpoint. |
@@ -1333,6 +1398,9 @@ Editable arguments are:
 
 Success data contains `task`, `changed_fields`, and `event`, plus
 `contract_write` for Contract operations and pending `usage` for successful done.
+Successful `--status in_progress` edits also return `data.task_folder_path`
+and show it in text. As in [Task detail](#task-show), this identifies the
+work folder without checking, creating or authorizing its use.
 
 Task Contract activation is allowed only on an exact revision-zero
 `ready|blocked -> in_progress` transition. Later semantic revisions are
@@ -1383,6 +1451,23 @@ confirmations, and current gates. Read [Runner Plan Actions](#runner-plan-action
 When changing the verification expectation or waiver, apply
 [Verification Declaration Edits](#verification-declaration-edits); a semantic
 change invalidates the existing target and evidence.
+
+#### Approved Verification Procedure
+
+Record an already approved procedure while defining or updating the Task's
+verification. In `task add --from-stdin`, add `verification_procedure` to its
+individual Task item. For an existing Task, pass that same JSON object to
+`task edit <task-id> --verification-procedure-from-stdin`. Both require a
+positive Contract and a verification criterion. Do this during declaration;
+starting automatic verification uses the recorded procedure as-is.
+
+The object is `{"kind":"inline","draft":...}`, with the closed Runner Plan
+Draft below, or `{"kind":"shared","path":"...","digest":"sha256:..."}`.
+The shared path refers to a bounded committed JSON file with `version: 1`,
+`criteria` containing the exact approved criterion digest, and `draft`.
+A digest or applicability mismatch is an error. Procedure recording performs
+the Task write only; the authenticated standard entry owns any subsequent
+Plan publication.
 
 <a id="runner-plan-actions"></a>
 
@@ -1957,8 +2042,9 @@ summaries include exact file/line references, remaining risks and recommended
 changes without raw review reasoning. `receipt_command` names `review result add`;
 preparation itself neither records results nor launches a reviewer or model.
 
-`review_focus` contains the four common fixed rows plus exactly one fixed
-target-kind inspection row. `git_snapshot` binds inspection to the stage-0
+`review_focus` contains five common fixed rows, including how the changed
+operation scales, followed by exactly one target-kind inspection row.
+`git_snapshot` binds inspection to the stage-0
 index and stored base while excluding unstaged/untracked content. `git_commit`
 binds it to the canonical commit and first-parent/empty-tree comparison.
 `diff_fingerprint` and `external_revision` prohibit PASS unless exact material
@@ -1989,7 +2075,7 @@ python .agents/skills/task-governance-tool/scripts/taskgov.py review target set 
 generation. Git commits are resolved read-only and stored canonically. A diff
 fingerprint is `sha256:` plus 64 lowercase hexadecimal characters.
 
-At schema v21 through v37, this same target-set operation may use the explicitly opted-in
+At schema v21 through v40, this same target-set operation may use the explicitly opted-in
 trusted-local Runner route. It adds no argument or public Runner command. JSON
 success data is `task`, `changed_fields`, `event`, `verification_route`,
 `blocking_code`, and `review_preparation`; failure
@@ -2419,17 +2505,17 @@ JSON nor a saved file transfers approval. Independent reviews do not use it.
 
 #### Prepare Review Handoff
 
-Before the first Packet-producing call, [choose the completion route](task_workflow.md#choose-the-completion-route).
-Authorized supported snapshot completion uses `prepare-finalization`; the
-parent-managed route uses `prepare` in place of that operation in both examples.
+These examples apply to manual registration. The
+[standard automatic entry](task_workflow.md#delegate-verification-through-completion)
+owns its own verification and preparation.
 Use `--directory <review-directory>` with project-relative `/` spelling after
 applying the [path rules above](#handoff-path-and-validation), and the Task ID
 selected by `task context`:
 
 ```powershell
-python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> target <task-id> --kind git_snapshot
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <review-directory> target <task-id> --kind git_snapshot
 # Only after required verification, using the generation from the prior result:
-python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> receipt <task-id> --result pass --duration-ms <milliseconds> --scope-coverage full --expected-target-generation <generation>
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <review-directory> receipt <task-id> --result pass --duration-ms <milliseconds> --scope-coverage full --expected-target-generation <generation>
 ```
 
 Target accepts the existing kind/revision options; Receipt also accepts the
@@ -2473,14 +2559,43 @@ used as a Packet. Packet/result files alone are persisted.
 
 #### Integrated Review Finalization
 
-For authorized supported completion, use `prepare-finalization` from the first
-target call and for any required Receipt call, with the same source arguments
-as `prepare`. Apply the normal priority and exceptions
-[before preparation](task_workflow.md#choose-the-completion-route).
-There is no approval flag, second material list or extra normal preparation call.
-Manual `prepare` retains its existing behavior where this operation is not
-authorized or applicable, or the user explicitly chooses manual completion.
-Review PASS never supplies Git permission.
+The standard [verification entry](task_workflow.md#delegate-verification-through-completion)
+takes the staged target and one commit subject.
+
+```powershell
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . --directory <review-directory> --reviewers 2 --commit-message "<change-summary>" target <task-id> --kind git_snapshot
+```
+
+To request another independent review of unchanged staged content after the
+previous review is settled, choose a fresh ignored directory and append
+`--rereview-of-generation <previous-generation>` to the `target` action.
+A review finished through authenticated initial `resume` qualifies once its
+registration and any issued original or recovery notification have settled.
+This includes original answers that arrived after a received attention
+notification, once all reviewers ended and their exact batch was registered.
+A same-generation continuation qualifies when its latest registration is
+confirmed and its bound wait was never issued or has closed with known effects.
+Authenticated continuation `resume` can report directly without sending a new
+notification. A new explicit request using a
+reserved directory reports `handoff_directory_reserved` and asks for an unused
+name. Repeat the same arguments and
+directory to reconcile the original request, including after a newer review
+of the same staged snapshot. With the current authority for that execution,
+the historical result returns the original Receipt IDs when the physical
+originals and exact registered batch can still be verified. When registration
+cannot be verified, the response retains the original attempt observation and
+reports `finalization_registration_unknown`.
+
+Optional `--reviewer-model` and `--reviewer-effort` before `target` select
+the independent reviewers. The trusted Runner Plan, matching host runtime,
+and existing review, collection, Git and delivery permissions apply. Shell
+`awaiting_host_hook` is pending. Only that invocation's trusted Desktop hook
+can confirm worker responsibility. Earlier `delegate`, integrated `receipt`,
+integrated `recover` and `review_wait_delegate_verification` calls refuse
+without integrated effects. Ordinary `prepare`, `save`, `submit` and manual
+completion keep their own route. A missing response authorizes no new Runner
+attempt or review request. Transport outcome and acknowledged turn remain
+separate observations.
 
 The ready response includes `finalization={status:prepared,task_id,
 target_generation}` and a fully quoted `finalization_command`, and omits
@@ -2493,6 +2608,34 @@ no pending merge, including a merge whose index conflicts are already resolved.
 The adapter preserves index/worktree content and executes no commit hooks,
 signing, filters or editor. Projects requiring those use the manual Git workflow.
 No stage, new branch, push, arbitrary command or permission/config write occurs.
+
+**Worker finalization.** The standard Desktop entry binds the authorized
+verification, review launches, registration, fixed local commit, Task
+completion and same-parent report to the original offer. After confirmed
+acceptance the parent ends its turn. Failed verification starts zero reviews.
+Collection problems preserve available siblings and return judgment to the parent.
+
+If collection is disabled after the originals are ready, an authorized
+notice reports the actual stages and `review_answer_collection_unavailable`
+when further work requires collection. Check those stages before resuming the
+original intent. The worker retries a temporary Git ignore-check failure
+when reading the Packet, originals or project state. On re-presentation
+after all originals arrive, including before registration,
+`handoff_ignore_required` and `parent_may_end=false`
+mean that Git confirmed an unignored location. Restore ignore coverage and
+re-present the same offer to continue from its saved stages. If the report cannot
+yet be verified, follow its reconciliation action. After a confirmed SQLite
+read conflict while checking the Task or originals, the worker rechecks the
+same intent before continuing an undispatched stage. A temporary failure to
+read the saved Git candidate or its branch also preserves the registered
+reviews and candidate for the same offer. A conflict while
+assembling its result leaves the send available until the worker rebuilds
+the report with the operation's original outcome. Delivery requires the original round
+and Task target generation, including after confirmed completion releases
+ownership. When
+`unavailable` includes `prior_maintenance_warnings`, report the observed
+warnings and the gap in earlier warning history alongside the Task and commit
+outcomes.
 
 After all reviewers end, an enabled matching wait worker registers the whole
 valid original batch, checks existing gates and unresolved Findings, publishes
@@ -2509,10 +2652,10 @@ when applicable; retain old observations and require actual evidence for the
 needed judgment. Changed material or conditions require a new target generation
 and intent. Missing host information never establishes success.
 
-Use [normal waiting](review_wait.md#normal-wait) when its conditions hold.
-If reviews already ended or an existing exception prevents worker use, retain
-the same intent and use [explicit continuation](#explicit-integrated-continuation)
-after all reviewers end. This remains an ordinary supported route, not only recovery.
+For parent-dispatched manual reviews use [normal waiting](review_wait.md#normal-wait)
+when its conditions hold. Use [explicit continuation](#explicit-integrated-continuation)
+to inspect a retained integrated intent. If its registration is already confirmed
+and work remains, use [integrated recovery](#recover-integrated-finalization).
 
 Report a received integrated body directly when it matches the original
 Task/target generation, has `status=completed`, successful stages, actual Task
@@ -2541,69 +2684,86 @@ retains validated bodies saved with other edits, without changing work coverage.
 
 #### Explicit Integrated Continuation
 
-Use when reviews already ended, or worker use is excluded under the
-[existing exceptions](task_workflow.md#choose-the-completion-route).
-After all reviewers end, run the retained `finalization_command` once:
+An existing `finalization_command` invokes read-only `finalize`. Both
+spellings are equivalent, including a saved command without `--check`.
 
 ```powershell
-python .agents/skills/task-governance-tool/scripts/review_handoff.py finalize --repo . --task-id <task-id> --target-generation <generation>
+python .agents/skills/task-governance-tool/scripts/review_handoff.py finalize --repo . --task-id <task-id> --target-generation <generation> --check
 ```
 
-The generated command includes its exact generation; omission uses the current
-Task generation, never another stored intent. `--check` returns the complete
-report read-only, without creating state or replaying effects; it is optional,
-not a prerequisite. `ok` means no processing error, not Task completion.
-
-Report a received integrated body directly when it matches the original
-Task/target generation, has `status=completed`, successful stages, actual Task
-done and sufficient reporting facts, without unresolved contradiction or action.
-No extra guide read, routine query or replay is needed. Disclose Findings (also
-low/resolved), warnings, limitations and `not_recorded`; these alone do not
-exclude success. Labels and review/message success cannot establish completion
-or unseen content. For all other results use
-[Continue after reviews](task_workflow.md#continue-after-reviews).
-For lost/unknown outcomes or partial success, follow
-[integrated recovery](#recover-integrated-finalization) before another effectful call.
+The observation selects the specified generation, or the current generation
+when omitted. It cannot register, publish, complete or send.
 
 #### Recover Integrated Finalization
 
-Use only for a reported blocker, partial success, or missing/uncertain result
-of an integrated intent. No notification does not establish that stages were
-not run. A lost or unknown result first uses the retained `finalization_command`
-with `--check` to observe the report without effects; this is not a normal
-completion prerequisite. It does not itself add a new review requirement.
+Use the original Task and generation from the governed root for an interrupted
+completion or an explicitly selected integrated continuation.
 
-For unresolved collected registration, this check includes the closed
-`registration_observation`: exact saved preparation/submission selectors, native
-audit, complete per-slot source registration states and digest matches, plus a
-fixed classification/reason. `not_dispatched`, `dispatched`, `recorded`,
-`inconsistent`, and `unavailable` describe a read-only snapshot; none is a reusable
-write permit. Existing leases protect the observation without creating files or
-calling a host. Invalid/busy observations expose no partial source inventory.
-Use the reported distinction to diagnose the blocker, never to edit the journal,
-reset a source or replay an uncertain registration.
+```powershell
+python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare-finalization --repo . resume <task-id> --target-generation <generation>
+```
 
-Partial success is preserved. Before explicit recovery, resolve the reported
-blocker. The helper observes immutable registration bindings, actual publication
-and native completion before continuing. For collected answers, the same
-public writer can proceed only after a complete fresh proof that source dispatch
-never occurred, or that dispatched/unknown sources have no registration effect
-in the currently admitted state while all source leases and the core writer
-lock are held. Partial or conflicting records remain unresolved. Snapshot
-absence, a generic database error or a prior check classification never permits
-another write by itself. The caller uses only the retained command; it never
-resets sources, directly edits records or supplies a separate recovery token.
-The helper reuses the saved candidate and
-requires the original base/index and current gates before publishing a still
-unpublished candidate. Changed/unknown basis cannot authorize recapture or a
-replacement commit. Successful completion is not repeated. Only a demonstrated
-delivery constraint permits an explicitly incomplete notice naming the actual
-constraint and omitted fields; never report that notice as complete delivery.
-Lost or explicitly incomplete notifications use the retained command with
-`--check`. History-read truncation alone does not cause omission
-or require this recovery; notification correlation does not certify an unseen
-body suffix. Do not resubmit originals
-or resend a host message to recover missing report fields.
+For an interrupted automatic registration or a recovered automatic handoff
+that stopped after registration and before completion, the original parent's authenticated
+Desktop hook may return `resume_accepted` with `parent_may_end=false`. Keep
+this turn active. Use the `resume_id` from the shell or hook for a read-only
+observation, including after a lost hook response.
+
+```powershell
+python .agents/skills/task-governance-tool/scripts/review_handoff.py finalize --repo . --task-id <task-id> --target-generation <generation> --check --resume-id <resume-id>
+```
+
+Use the fresh evidence and stages to decide what happened. A reconstructed
+report lists `prior_maintenance_warnings` in `unavailable` when earlier
+warnings cannot be recovered. Loss of state write permission can leave
+the observation unavailable even after the worker stops.
+For `observation_busy` during resume admission, the read was blocked and
+neither synchronous finalization nor a recovery worker started for this call.
+For `resume_busy`, `service_closed` or `database_busy` with a resume ID,
+this call started no worker.
+Follow existing active work, or use ordinary `--check` once it stops.
+Do not wait for a new result from a refused call. For
+`resume_claim_unconfirmed` or `resume_start_unconfirmed`, keep the original
+ID for inspection. A terminal observation may never arrive.
+`resume_observation.outcome=unknown` includes work that may still be active.
+This reply omits stages and evidence. Keep the turn active and check the
+same ID later. After confirmed interruption, inspect native evidence with
+the ordinary `--check` without `--resume-id`.
+Preserve unknown effects and do not replay them. A returned observation
+reports the worker's stage, reason and elapsed milliseconds. It does not
+authorize any effect. Synchronous recovery still returns its retained report.
+For a continued round use its generated command with `--continuation-id`.
+A replaced round rejects the old command and any outstanding selector.
+Recovery of a previously started completion rechecks the original batch,
+publication, ownership and permission. It reuses a
+confirmed registration after matching the original batch against exact current
+native evidence. A reservation alone can advance
+with complete proof that registration was never issued. An unstarted
+initial batch or continuation can register its complete bound originals after
+the hook checks the exact completed reviewer turns. A save-based original needs
+an existing completed turn observation. For a complete set of collected
+answers with a prior dispatch, the same entry can recover after checking
+the bound turns and proving no registration effects under the writer locks.
+Partial or conflicting evidence stays pending. Never resubmit the answers
+or infer permission from a busy error or empty inspection. Recovery
+reuses a published candidate and a completed Task. A still-unpublished candidate may
+advance only with the original base/index, current gates and the same
+publication comparison. A changed target, unknown registration or unresolved
+Task completion stops with the observed state. After a lost response the
+read-only command observes the exact intent. A missing notice establishes no
+stage outcome.
+
+If the original delegated run passed and saved its Packet and unstarted
+intent before a failed preparation publication, the same resume command can
+issue the missing preparation. For an originally automatic offer, an accepted
+hook reports the recovered `preparation_id` with `parent_may_end=true`. End the
+turn using the existing automatic-entry behavior. The worker uses the original
+Runner attempt and Packet, starts only reviews with an unused dispatch right,
+and reports the result to the same parent. Earlier or uncertain dispatches are
+reconciled from their records. For an originally manual offer, the hook returns
+`handoff_recovered` and `parent_may_end=false`. Use its bound requests through
+the existing parent-managed collection route. Recovery keeps the original
+directory, Packet, intent and preparation ID.
 
 #### Read Current Review Wait Basis
 
@@ -2845,9 +3005,9 @@ Only for preparation recovery, choose ONE binding form and a new unused area
 for `<recovery-directory>` under the
 [same path rules and excluded roots](#handoff-path-and-validation):
 
-Keep the preparation operation chosen before the source write. The examples
-use `prepare` for parent-managed registration; substitute `prepare-finalization`
-for an integrated intent. Recovery never authorizes a different route or Git action.
+The examples recover manual preparation. For an integrated intent use
+[integrated recovery](#recover-integrated-finalization). Recovery authorizes no
+new route or Git action.
 
 ```powershell
 python .agents/skills/task-governance-tool/scripts/review_handoff.py prepare --repo . --directory <recovery-directory> recover <task-id> --expected-binding <binding>

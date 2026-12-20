@@ -24,6 +24,20 @@ def fixture():
     return root,record,round
 
 class ContinuedAnswerPreparationTests(unittest.TestCase):
+    def test_snapshot_export_location_and_packet_digest_are_bound_to_the_continued_request(self):
+        root, record, transition = fixture()
+        transition = replace(transition, answer_protocol="review-answer-v1")
+        raw = b"fixed continuation packet"
+        digest = hashlib.sha256(raw).hexdigest()
+        args = (Path.cwd(), root, record, transition)
+        issued = p.requests_for(*args, export_packet_digest=digest)["review_requests"][0]["request"]
+        basis, = p.expected_bases(*args, raw, export_packet_digest=digest)
+        self.assertIn(str(Path.cwd() / transition.packet_path), issued)
+        self.assertIn("Expected Packet SHA-256: " + digest, issued)
+        self.assertIn("Explicit continuation: supplement", issued)
+        self.assertEqual(basis["request_digest"], "sha256:" + hashlib.sha256(issued.encode()).hexdigest())
+        self.assertNotEqual(basis["request_digest"], p.expected_bases(*args, raw)[0]["request_digest"])
+
     def test_generated_continuation_binds_bootstrap_and_action_together(self):
         root,record,round=fixture()
         round=replace(round,answer_protocol="review-answer-v1")
@@ -43,13 +57,15 @@ class ContinuedAnswerPreparationTests(unittest.TestCase):
         from task_governance_tool.review_answer import AnswerError
         root,_,_=fixture()
         raw=b"issued packet"
+        root.worker_attempt_id=None
         first=metadata_fixture()[0]["basis"]
         first["packet_digest"]="sha256:"+hashlib.sha256(raw).hexdigest()
         second=deepcopy(first);second["request_digest"]="sha256:"+"f"*64
         root.collection_bases=(first,second)
         root.packet_path=".tmp-review/packet.json";root.packet_digest=hashlib.sha256(raw).hexdigest()
         root.result_paths=(".tmp-review/one.json",".tmp-review/two.json")
-        resolution=SimpleNamespace(paths=SimpleNamespace(review_answer_collection_store=lambda *_:Path.cwd()/"unused.sqlite"))
+        resolution=SimpleNamespace(target=object(),
+            paths=SimpleNamespace(review_answer_collection_store=lambda *_:Path.cwd()/"unused.sqlite"))
         with patch.object(handoff.files,"checked_path",return_value=Path("packet.json")),\
              patch.object(handoff.files,"read_bounded",return_value=raw):
             service=handoff.service_for(Path.cwd(),resolution,root,first,current=False)
@@ -129,6 +145,29 @@ class ContinuedAnswerPreparationTests(unittest.TestCase):
             self.assertEqual(result[2],(basis,))
         with patch.object(p.TransitionRepository,"read",return_value=(round,)),patch.object(p.CollectionRepository,"read",side_effect=RepositoryError("state_unreadable")):
             with self.assertRaises(RepositoryError):p.locate_from_preparation(None,resolution,root,round.packet_path,raw,packet)
+
+    def test_legacy_locator_validates_frozen_packet_and_issued_result_path_without_collection(self):
+        root, record, round = fixture()
+        raw = b"{}"
+        round = replace(round, answer_protocol="legacy", phase="published", packet_digest=hashlib.sha256(raw).hexdigest())
+        context = dict(version=2, project_id=root.basis["project_id"], execution_id=root.basis["execution_id"],
+            preparation_id=root.preparation_id, continuation_id=record.continuation_id, continuation_sequence=1)
+        packet = dict(review_session_context=context)
+        paths = SimpleNamespace(review_continuation_store=lambda *_: Path.cwd() / "transitions.sqlite")
+        resolution = SimpleNamespace(paths=paths, target=None)
+        with (patch.object(p.TransitionRepository, "read", return_value=(round,)),
+              patch.object(p.CollectionRepository, "read", side_effect=AssertionError("legacy has no collection"))):
+            self.assertIsNone(p.locate_from_preparation(None, resolution, root, round.packet_path, raw,
+                packet, result_paths=round.result_paths))
+            for packet_path, data, routes, parsed in (
+                (round.packet_path, raw + b"\n", round.result_paths, packet),
+                (".tmp-review/packet.json", raw, round.result_paths, packet),
+                (round.packet_path, raw, (".tmp-review/review-1.json",), packet),
+                (round.packet_path, raw, round.result_paths, dict(review_session_context={**context, "preparation_id": "different"})),
+            ):
+                with self.subTest(packet_path=packet_path, raw=data, result_paths=routes, context=parsed), \
+                     self.assertRaisesRegex(p.files.HandoffError, "review_continuation_conflict"):
+                    p.locate_from_preparation(None, resolution, root, packet_path, data, parsed, result_paths=routes)
 
     def test_issued_continuation_requires_complete_slot_pins_without_reconstruction(self):
         from copy import deepcopy

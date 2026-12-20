@@ -3,8 +3,12 @@
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
+import errno
 import json
+from pathlib import Path
 import sqlite3
+import tempfile
+from time import sleep
 import unittest
 from unittest import mock
 
@@ -15,9 +19,81 @@ from task_governance_tool.usage_adapter import read_batch, Cursor
 from task_governance_tool.usage_incremental_repository import UsageIncrementalRepository, _PREVIOUS
 from task_governance_tool.usage_response_repository import UsageResponseRepository
 from task_governance_tool.usage_values import UsageError
+from task_governance_tool.sqlite_connection import connect_readonly
 
 
 A, B = ("tg_task_" + digit * 16 for digit in "ab")
+
+
+class _SharedScratchDirectory(tempfile.TemporaryDirectory):
+    """Retry only a transient nonempty result while cleaning this owned fixture."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owned_root = Path(self.name).resolve(strict=True)
+
+    def cleanup(self):
+        for attempt in range(3):
+            # Never follow a replacement outside the manager's original child.
+            if Path(self.name).resolve(strict=False) != self._owned_root:
+                raise OSError("fixture cleanup root changed")
+            try:
+                return super().cleanup()
+            except OSError as error:
+                if (attempt == 2 or (error.errno != errno.ENOTEMPTY
+                                     and getattr(error, "winerror", None) != 145)):
+                    raise
+                sleep(0.1)
+
+
+class ScratchCleanupTests(unittest.TestCase):
+    def test_transient_nonempty_cleanup_retries_and_really_removes_fixture(self):
+        directory = _SharedScratchDirectory()
+        native = tempfile.TemporaryDirectory.cleanup
+        calls = []
+
+        def cleanup(manager):
+            calls.append(manager)
+            if len(calls) == 1:
+                raise OSError(errno.ENOTEMPTY, "pending directory deletion")
+            return native(manager)
+
+        try:
+            with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", autospec=True, side_effect=cleanup), \
+                    mock.patch(__name__ + ".sleep"):
+                directory.cleanup()
+            self.assertEqual(calls, [directory, directory])
+            self.assertFalse(Path(directory.name).exists())
+        finally:
+            native(directory)
+
+    def test_persistent_nonempty_cleanup_still_fails(self):
+        directory = _SharedScratchDirectory()
+        native = tempfile.TemporaryDirectory.cleanup
+        try:
+            with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", autospec=True,
+                    side_effect=OSError(errno.ENOTEMPTY, "still nonempty")) as cleanup, \
+                    mock.patch(__name__ + ".sleep"):
+                with self.assertRaises(OSError):
+                    directory.cleanup()
+            self.assertEqual(cleanup.call_count, 3)
+            self.assertTrue(Path(directory.name).is_dir())
+        finally:
+            native(directory)
+
+    def test_other_cleanup_errors_are_not_retried_or_hidden(self):
+        directory = _SharedScratchDirectory()
+        native = tempfile.TemporaryDirectory.cleanup
+        try:
+            with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", autospec=True,
+                    side_effect=PermissionError("not permitted")) as cleanup, \
+                    mock.patch(__name__ + ".sleep") as wait:
+                with self.assertRaises(PermissionError):
+                    directory.cleanup()
+            cleanup.assert_called_once_with(directory)
+            wait.assert_not_called()
+        finally:
+            native(directory)
 
 
 class ResponseRepositoryTests(unittest.TestCase):
@@ -26,7 +102,8 @@ class ResponseRepositoryTests(unittest.TestCase):
     append = collection_tests.UsageCollectionTests.append
 
     def setUp(self):
-        collection_tests.UsageCollectionTests.setUp(self)
+        with mock.patch.object(collection_tests.tempfile, "TemporaryDirectory", _SharedScratchDirectory):
+            collection_tests.UsageCollectionTests.setUp(self)
         self.repository = UsageResponseRepository(self.repository.path, *self.repository.basis)
         self.repository.initialize()
         self.core_path = self.root / "core.sqlite"
@@ -42,11 +119,7 @@ class ResponseRepositoryTests(unittest.TestCase):
             """)
 
     def reader(self):
-        connection = sqlite3.connect(f"file:{self.core_path.as_posix()}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        return closing(connection)
+        return closing(connect_readonly(self.core_path))
 
     def acknowledgement(self, task, number, status, *, cycle=None):
         self.generation += 1

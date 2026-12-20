@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "task-governance-tool/scripts"))
 from task_governance_tool.review_answer import AnswerError, decode_answer
-from task_governance_tool.review_answer_collection import CollectionService, CollectionInvalidated, source
+from task_governance_tool.review_answer_collection import CollectionService, CollectionInvalidated, source, worker_source
 from task_governance_tool.review_answer_collection_repository import CollectionRepository
 from task_governance_tool import review_answer_values as values
 from task_governance_tool import review_handoff_transport as files
@@ -94,6 +94,16 @@ class TrackingCollectionTests(unittest.TestCase):
         self.assertEqual(self.repository.read(), saved)
         self.assertNotIn(b"not a review", self.repository.path.read_bytes())
 
+    def test_parent_tracked_answer_cannot_supply_a_worker_capacity_refusal(self):
+        before = self.repository.read()
+        observation = self.observed()
+        del observation["answer_bytes"]
+        observation["failure"] = {"class": "capacity_exceeded", "field": None, "reason": "bound"}
+        with self.assertRaises(AnswerError) as rejected:
+            self.service.observe(1, observation)
+        self.assertEqual(rejected.exception.failure["reason"], "shape")
+        self.assertEqual(self.repository.read(), before)
+
     def assert_negative_freezes(self, verdict):
         raw = self.observed(verdict=verdict)["answer_bytes"]
         self.service.observe(1, self.observed(raw=raw))
@@ -103,6 +113,23 @@ class TrackingCollectionTests(unittest.TestCase):
 
     def test_changes_requested_is_a_frozen_result(self):
         self.assert_negative_freezes("changes_requested")
+
+    def test_historical_readback_lends_the_frozen_source_registration_only(self):
+        self.service.observe(1, self.observed())
+        submission = "sha256:" + "a" * 64
+        receipt = "tg_review_receipt_" + "b" * 16
+        self.service.mark_registration((1,), submission)
+        dispatched = self.repository.read()[0]
+        self.assertEqual(dispatched["tracking_state"], "frozen")
+        self.assertEqual(self.service._readback_item(dispatched, 1, 0, historical=True).historical_registration,
+                         ("dispatched", submission, None))
+        self.service.confirm_registration(1, submission, receipt)
+        registered = self.repository.read()[0]
+        observed = self.service._readback_item(registered, 1, 0, historical=True)
+        self.assertEqual(observed.historical_registration, ("registered", submission, receipt))
+        self.assertIsNone(self.service.readback_item(1).historical_registration)
+        self.assertEqual(observed, self.service.readback_item(1))
+        self.assertEqual(self.repository.read(), (registered,))
 
     def test_unable_is_a_frozen_result(self):
         self.assert_negative_freezes("unable_to_review")
@@ -226,6 +253,127 @@ class TrackingCollectionTests(unittest.TestCase):
 
 
 class TrackingValueTests(unittest.TestCase):
+    def test_worker_uses_only_its_bound_first_turn_and_preserves_origin_on_readback(self):
+        metadata, answer = tracking_fixture()
+        binding = metadata["binding"]
+        binding["tracking"]["dispatch_id"] = "tg_review_launch_" + "a" * 32
+        binding["binding_source"] = worker_source("reviewer_tracking")
+        observation = dict(source_identity=metadata["source_identity"], answer_bytes=answer.raw,
+            complete=True, terminal="completed", answer_source=worker_source("answer_observation"),
+            terminal_source=worker_source("terminal_observation"))
+        with tempfile.TemporaryDirectory() as directory, patch.object(files, "require_ignored"):
+            root = Path(directory)
+            (root / ".tmp-review").mkdir()
+            journal = CollectionRepository(root / "collection.sqlite")
+            journal.initialize((metadata["basis"],))
+            service = CollectionService(root, journal, original_paths=(metadata["original"]["path"],),
+                                        admit_basis=lambda *_: None, check_worker_binding=lambda slot, actual:
+                                        self.assertEqual((slot, actual), (1, binding)))
+            service.bind(1, binding)
+            before = journal.read()
+            parent_host = Mock()
+            with self.assertRaises(AnswerError):
+                service.recover(1, parent_host)
+            parent_host.observe_latest_answer.assert_not_called()
+            for changes in (dict(source_identity={**observation["source_identity"], "turn_id": TURN2}),
+                            dict(answer_source=source("answer_observation", 2)),
+                            dict(terminal_source=source("terminal_observation", 2))):
+                with self.subTest(changes=changes), self.assertRaises(AnswerError):
+                    service.observe(1, {**observation, **changes})
+                self.assertEqual(journal.read(), before)
+            rejected_journal = CollectionRepository(root / "rejected.sqlite")
+            rejected_journal.initialize((metadata["basis"],))
+            rejected = CollectionService(root, rejected_journal,
+                original_paths=(metadata["original"]["path"],), admit_basis=lambda *_: None,
+                check_worker_binding=service.check_worker_binding)
+            rejected.bind(1, binding)
+            with self.assertRaises(AnswerError):
+                rejected.observe(1, {**observation, "answer_bytes": b"wrong format"})
+            failed = rejected_journal.read()[0]
+            self.assertEqual(failed["attempts"][0]["failure"]["class"], "format_invalid")
+            self.assertIsNone(failed["correction"])
+            self.assertIsNone(failed["attempts"][0]["publication"])
+            for action in (lambda: rejected.observe(1, observation), lambda: rejected.recover(1, parent_host)):
+                with self.assertRaises(AnswerError) as caught:
+                    action()
+                self.assertEqual(caught.exception.failure, failed["attempts"][0]["failure"])
+                self.assertEqual(rejected_journal.read()[0], failed)
+            service.observe(1, observation)
+            saved = journal.read()
+            raw, admitted = service.readback(1)
+            self.assertEqual(raw, answer.raw)
+            for field in ("answer_source", "terminal_source"):
+                self.assertEqual(admitted[field], observation[field])
+            self.assertEqual(service.recover(1, parent_host), (raw, admitted))
+            self.assertEqual(service.observe(1, observation), saved[0])
+            with self.assertRaises(AnswerError):
+                service.observe(1, {**observation, "source_identity": {**observation["source_identity"], "message_id": "other"}})
+            self.assertEqual(journal.read(), saved)
+            parent_host.observe_latest_answer.assert_not_called()
+
+    def test_duplicate_worker_intent_or_parent_binding_cannot_fill_another_worker_slot(self):
+        metadata, _ = tracking_fixture()
+        binding = metadata["binding"]
+        first = copy.deepcopy(binding)
+        first["tracking"]["dispatch_id"] = "tg_review_launch_" + "2" * 32
+        first["binding_source"] = worker_source("reviewer_tracking")
+        second = {**first, "slot": 2, "reviewer_key": "second",
+                  "reviewer_session_id": "00000000-0000-4000-8000-000000000003"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = CollectionRepository(root / "collection.sqlite")
+            journal.initialize((metadata["basis"], metadata["basis"]))
+            service = CollectionService(root, journal, original_paths=("reviews/one.json", "reviews/two.json"),
+                                        admit_basis=lambda *_: None, check_worker_binding=lambda *_: None)
+            service.bind(1, first)
+            before = journal.read()
+            for candidate, error in ((second, RepositoryError), ({**second, "binding_source": binding["binding_source"]}, AnswerError)):
+                with self.assertRaises(error):
+                    service.bind(2, candidate)
+                self.assertEqual(journal.read(), before)
+            second["tracking"] = {**first["tracking"], "dispatch_id": "tg_review_launch_" + "3" * 32}
+            self.assertEqual(service.bind(2, second)["binding"], second)
+
+    def test_worker_metadata_and_evidence_reject_mixed_sources_and_unassigned_turns(self):
+        from tests import evidence_reader_oracle as reader
+        from tests.review_continuation_evidence_oracle import _CollectedReader
+        from task_governance_tool.review_answer_provenance import provenance_digest
+
+        metadata, answer = tracking_fixture()
+        binding = metadata["binding"]
+        binding["tracking"]["dispatch_id"] = "tg_review_launch_" + "5" * 32
+        binding["binding_source"] = worker_source("reviewer_tracking")
+        metadata["answer_source"] = worker_source("answer_observation")
+        metadata["terminal_source"] = worker_source("terminal_observation")
+        public = values.source_metadata_projection(metadata)
+        independent = _CollectedReader(reader)
+        self.assertEqual(independent.metadata(public), public)
+        for mutate in (lambda m: m["source_identity"].update(turn_id=TURN2),
+                       lambda m: m["binding"]["tracking"].update(dispatch_id="dispatch-1"),
+                       lambda m: m["terminal_source"].update(adapter=values.PARENT_ADAPTER),
+                       lambda m: m["binding"]["tracking"].update(kind="continuation", boundary="exclusive", dispatch_id=None)):
+            bad = copy.deepcopy(public)
+            mutate(bad)
+            with self.subTest(mutate=mutate):
+                with self.assertRaises(AnswerError):
+                    values.validate_public_metadata(bad)
+                with self.assertRaises(reader.EvidenceConsumerError):
+                    independent.metadata(bad)
+        ctx = context(metadata)
+        provenance = build_provenance_v2(metadata=metadata, answer=answer, **ctx)
+        receipt = dict(review_receipt_id=ctx["review_receipt_id"], receipt_kind="independent",
+                       verdict=answer.payload["verdict"], summary=answer.payload["summary"].strip())
+        def read(provenance):
+            return reader._validate_review_provenance(provenance, project_id=ctx["project_id"],
+                task_id=ctx["task_id"], target=ctx["target"], receipt=receipt, allow_v2=True)
+        self.assertEqual(read(provenance), provenance)
+        provenance["host_observation"]["answer_source"]["adapter"] = values.PARENT_ADAPTER
+        provenance["digest"] = provenance_digest(provenance, **ctx)
+        with self.assertRaises(AnswerError):
+            validate_provenance_v2(provenance, **ctx)
+        with self.assertRaises(reader.EvidenceConsumerError):
+            read(provenance)
+
     def test_continuation_excludes_preserved_terminal_frontier(self):
         metadata, answer = tracking_fixture(continuation=True)
         self.assertIsNone(metadata["binding"]["tracking"]["dispatch_id"])

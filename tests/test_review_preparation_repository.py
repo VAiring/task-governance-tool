@@ -4,13 +4,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from unittest import mock
 
 from tests.test_review_continuation import basis, ident
-from task_governance_tool.review_preparation_repository import PreparationRecord, PreparationRepository, _encode
+from task_governance_tool.review_preparation_repository import PreparationPublication, PreparationRecord, PreparationRepository, _encode
 from task_governance_tool.review_wait_runtime.review_wait_repository import RepositoryError
 
 
@@ -33,6 +33,120 @@ class PreparationRepositoryTests(unittest.TestCase):
     def initialize(self):
         with self.repo.serial(initial=record()):
             pass
+
+    def test_initial_precommit_refusal_rolls_back_the_preparation_and_pointer(self):
+        current = record()
+        observations = []
+        load = self.repo._load
+
+        def provisional(connection):
+            saved = load(connection)
+            observations.append((saved, connection.in_transaction))
+            return saved
+
+        def refuse():
+            self.assertEqual(observations, [(((current,), current), True)])
+            raise RepositoryError("binding_mismatch")
+
+        with mock.patch.object(self.repo, "_load", side_effect=provisional):
+            with self.assertRaisesRegex(RepositoryError, "binding_mismatch"):
+                with self.repo.serial(initial=current, admit=lambda: nullcontext(refuse), recover_unissued=True):
+                    self.fail("the refused preparation reached publication")
+        self.assertTrue(self.repo.is_unissued())
+        self.assertEqual(self.path.read_bytes(), b"")
+        with self.repo.serial(initial=current, recover_unissued=True):
+            pass
+        self.assertEqual(self.repo.read(), ((current,), current))
+
+    def test_first_publication_reuses_only_its_confirmed_rollback(self):
+        planned = record()
+
+        def refuse():
+            raise RepositoryError("binding_mismatch")
+
+        for replace_database in (False, True):
+            with self.subTest(replace_database=replace_database):
+                repo = PreparationRepository(self.path.with_name(f"rollback-{replace_database}.sqlite"))
+                pending = PreparationPublication(repo, planned)
+                with (
+                    self.assertRaisesRegex(RepositoryError, "binding_mismatch"),
+                    repo.serial(initial=planned, publication=pending, admit=lambda: nullcontext(refuse)),
+                ):
+                    self.fail("a refused pre-commit must not publish")
+                self.assertFalse(pending.write_started)
+                self.assertTrue(repo.is_unissued())
+                db = repo.path.stat()
+                self.assertEqual(pending.empty_database_identity, (db.st_dev, db.st_ino))
+                for outsider in (None, PreparationPublication(repo, planned)):
+                    with self.assertRaises(RepositoryError), repo.serial(initial=planned, publication=outsider):
+                        self.fail("an unrelated normal publication cannot adopt the exact empty database")
+                if replace_database:
+                    other = repo.path.with_suffix(".replacement")
+                    other.write_bytes(b"")
+                    other.replace(repo.path)
+                    with self.assertRaises(RepositoryError), repo.serial(initial=planned, publication=pending):
+                        self.fail("the same invocation cannot adopt a replaced database")
+                    self.assertEqual(repo.path.read_bytes(), b"")
+                else:
+                    with repo.serial(initial=planned, publication=pending):
+                        pass
+                    self.assertEqual(repo.path.stat().st_ino, db.st_ino)
+                    self.assertEqual(repo.read(), ((planned,), planned))
+
+    def test_unconfirmed_transaction_or_release_never_authorizes_renewal(self):
+        class FailedRollback:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):
+                raise sqlite3.OperationalError("fixture rollback failure")
+
+        def refuse():
+            raise RepositoryError("binding_mismatch")
+
+        for mode in ("rollback", "close", "commit", "lease_release"):
+            with self.subTest(mode=mode):
+                planned = record()
+                repo = PreparationRepository(self.path.with_name(f"uncertain-{mode}.sqlite"))
+                pending = PreparationPublication(repo, planned)
+                connect, lease = repo._connection, repo._lease
+
+                @contextmanager
+                def connection(**options):
+                    wrote = options.get("write", False)
+                    try:
+                        with connect(**options) as raw:
+                            yield FailedRollback(raw) if mode == "rollback" and wrote else raw
+                    except RepositoryError as error:
+                        if mode == "close" and wrote:
+                            raise RepositoryError("state_unreadable") from error
+                        raise
+                    if mode == "commit" and wrote:
+                        raise RepositoryError("state_unreadable")
+
+                @contextmanager
+                def releasing(**options):
+                    try:
+                        with lease(**options) as held:
+                            yield held
+                    except RepositoryError as error:
+                        if mode == "lease_release":
+                            raise RepositoryError("state_unreadable") from error
+                        raise
+
+                admit = nullcontext if mode == "commit" else lambda: nullcontext(refuse)
+                with (mock.patch.object(repo, "_connection", connection), mock.patch.object(repo, "_lease", releasing),
+                      self.assertRaisesRegex(RepositoryError, "state_unreadable")):
+                    with repo.serial(initial=planned, publication=pending, admit=admit):
+                        self.fail("uncertain completion must not produce an accepted locator")
+                if mode != "lease_release":
+                    self.assertTrue(pending.write_started)
+                    self.assertIsNone(pending.empty_database_identity)
+                if mode == "commit":
+                    self.assertEqual(repo.read(), ((planned,), planned))
 
     def test_read_is_write_free_and_publish_retains_every_prior_location(self):
         self.initialize()
@@ -172,6 +286,74 @@ class PreparationRepositoryTests(unittest.TestCase):
             with self.repo.serial(admit=reject) as lease:
                 self.repo.publish(lease, record(2))
         self.assertEqual(self.repo.path.read_bytes(), before)
+
+    def test_retry_owns_only_its_exact_fresh_lock_before_database_creation(self):
+        planned = record()
+
+        def interrupt():
+            raise RepositoryError("binding_mismatch")
+
+        for mode in ("resume", "replacement_lock", "unexpected_sidecar"):
+            with self.subTest(mode=mode):
+                repo = PreparationRepository(self.path.with_name(mode + ".sqlite"))
+                pending = PreparationPublication(repo, planned)
+                with self.assertRaisesRegex(RepositoryError, "binding_mismatch"):
+                    with repo.serial(initial=planned, publication=pending, admit=interrupt):
+                        self.fail("no locator write may follow a rejected admission")
+                self.assertFalse(repo.path.exists())
+                self.assertFalse(pending.write_started)
+                initial_lock = repo.lock_path.stat()
+                self.assertEqual(pending.lock_identity, (initial_lock.st_dev, initial_lock.st_ino))
+                for unrelated in (None, PreparationPublication(repo, planned)):
+                    with (
+                        self.assertRaisesRegex(RepositoryError, "state_unreadable"),
+                        repo.serial(initial=planned, publication=unrelated),
+                    ):
+                        self.fail("an unrelated invocation cannot adopt a lock-only path")
+                if mode == "resume":
+                    with repo.serial(initial=planned, publication=pending):
+                        pass
+                    self.assertTrue(pending.write_started)
+                    self.assertEqual(repo.read()[1], planned)
+                    self.assertTrue(repo.lock_path.stat().st_ino == initial_lock.st_ino)
+                    continue
+                if mode == "replacement_lock":
+                    other = repo.lock_path.with_suffix(".replacement")
+                    other.write_bytes(repo.lock_path.read_bytes())
+                    other.replace(repo.lock_path)
+                else:
+                    repo.path.with_name(repo.path.name + "-journal").write_bytes(b"unrecognized transaction")
+                with (
+                    self.assertRaisesRegex(RepositoryError, "state_unreadable"),
+                    repo.serial(initial=planned, publication=pending),
+                ):
+                    self.fail("replaced locks and unknown sidecars cannot be adopted")
+                self.assertFalse(repo.path.exists())
+
+    def test_first_publication_reuses_only_proven_unissued_files(self):
+        with mock.patch.object(self.repo, "_connection", side_effect=RepositoryError("state_unreadable")):
+            with self.assertRaises(RepositoryError), self.repo.serial(initial=record()):
+                self.fail("interrupted initialization cannot publish")
+        empty = self.path.stat()
+        lock = self.repo.lock_path.stat()
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.assertTrue(self.repo.is_unissued())
+        with self.assertRaises(RepositoryError), self.repo.serial(initial=record()):
+            self.fail("ordinary initialization cannot take over an existing file")
+        sidecar = self.path.with_name(self.path.name + "-journal")
+        sidecar.write_bytes(b"unknown prior transaction")
+        with self.assertRaises(RepositoryError), self.repo.serial(initial=record(), recover_unissued=True):
+            self.fail("unknown journal prevents recovery")
+        self.assertEqual(sidecar.read_bytes(), b"unknown prior transaction")
+        self.assertEqual(self.path.read_bytes(), b"")
+        sidecar.unlink()
+        with self.repo.serial(initial=record(), recover_unissued=True):
+            pass
+        self.assertEqual(self.repo.read(), ((record(),), record()))
+        self.assertEqual((self.path.stat().st_ino, self.repo.lock_path.stat().st_ino), (empty.st_ino, lock.st_ino))
+        with self.assertRaises(RepositoryError), self.repo.serial(initial=record(2), recover_unissued=True):
+            self.fail("published preparation cannot be replaced by recovery")
+        self.assertEqual(self.repo.read(), ((record(),), record()))
 
     def test_integrated_identity_is_exact_and_cannot_promote_manual_route(self):
         value = basis()

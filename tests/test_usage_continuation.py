@@ -530,12 +530,77 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(self.repo.summary()["models"][0]["response_count"], 20)
         self.drain()
 
+    def stop_request(self):
+        from task_governance_tool import usage_lifecycle as lifecycle
+        with mock.patch.object(lifecycle, "_target", return_value=self.target), \
+                mock.patch.object(lifecycle, "collection_allowed", return_value=True):
+            return lifecycle.collect_event({**self.payload, "hook_event_name": "Stop"},
+                skill_root=self.root, repo=self.target.project.canonical_repo, environment=self.environment)
+
+    def test_stop_only_accepts_backlog_then_service_matches_full_replay(self):
+        self.write(count=1800)
+        self.repo.register_session(CallerIdentity(THREAD))
+        before = self.repo.path.read_bytes()
+        with mock.patch("task_governance_tool.usage_locator_collection._capture") as capture, \
+                mock.patch("task_governance_tool.usage_locator_collection.collect_located") as collect, \
+                mock.patch("task_governance_tool.usage_evidence_service.refresh_usage") as publish, \
+                mock.patch.object(UsageServiceObserver, "start") as launch, \
+                mock.patch.object(state, "lease", wraps=state.lease) as lease:
+            self.assertEqual(self.stop_request(), {"status": "pending", "collected_sources": 0, "diagnostics": []})
+            self.assertEqual([call.args[1] for call in lease.call_args_list], ["state"])
+            for operation in (capture, collect, publish, launch):
+                operation.assert_not_called()
+        first = self.read()
+        self.assertEqual(first["status"], "requested")
+        self.assertEqual(first["intakes"][0]["event"], "Stop")
+        self.assertEqual(self.repo.path.read_bytes(), before)
+        self.assertFalse(self.target.resolved_usage_index.exists())
+        # Supersede a partially completed service pass without rewinding its
+        # checkpoint or letting a late acknowledgement discard the new input.
+        partial = self.run_slice()
+        self.assertEqual(self.stop_request()["status"], "pending")
+        self.assertEqual(self.stop_request()["status"], "pending")
+        saved = self.read()
+        self.assertEqual(len(saved["intakes"]), 1)
+        self.assertEqual(saved["round"], partial["round"])
+        self.assertIsNone(state.update(self.target, partial, round_=None, status="pending", intakes=[]))
+        self.repo = repository_for(self.target)
+        self.assertEqual(self.drain()["request"], saved["request"])
+        self.assertEqual(self.repo.summary()["models"][0]["response_count"], 1800)
+        self.assertTrue(self.target.resolved_usage_index.is_file())
+        self.assert_full_replay()
+
+    def test_stop_at_intake_limit_rejects_only_new_work(self):
+        self.assertEqual(self.stop_request()["status"], "pending")
+        saved = self.read()
+        others = [dict(event="Stop", session=f"00000000-0000-4000-8000-{n:012x}", agent=None, locator=None)
+                  for n in range(1023)]
+        full = state.update(self.target, saved, round_=None, status="requested", intakes=saved["intakes"] + others)
+        self.assertEqual(self.stop_request()["status"], "pending")
+        duplicate = self.read()
+        self.assertNotEqual(duplicate["request"], full["request"])
+        self.assertEqual(duplicate["intakes"], full["intakes"])
+        self.payload.pop("transcript_path")
+        self.assertEqual(self.stop_request()["status"], "unknown")
+        self.assertEqual(self.read(), duplicate)
+
+    def test_failed_stop_intake_keeps_accepted_work(self):
+        self.intake()
+        saved = self.read()
+        with mock.patch.object(state, "write", side_effect=OSError), \
+                mock.patch("task_governance_tool.usage_locator_collection._capture") as capture:
+            self.assertEqual(self.stop_request(), {"status": "unknown", "collected_sources": 0,
+                                                  "diagnostics": ["usage_unavailable"]})
+            capture.assert_not_called()
+        self.assertEqual(self.read(), saved)
+        self.drain()
+
     def test_retained_explicit_hint_promotes_after_separate_participant_discovery(self):
         renamed = self.path.with_name("explicit-only.jsonl")
         self.path.rename(renamed)
         self.path = renamed
-        self.payload.update(hook_event_name="Stop", transcript_path=str(renamed))
-        self.intake()
+        self.payload.update(transcript_path=str(renamed))
+        self.assertEqual(self.stop_request()["status"], "pending")
         self.assertEqual(self.repo.registered_sessions((THREAD,)), set())
         with mock.patch("task_governance_tool.usage_locator_collection._participants", return_value={THREAD}):
             result = self.drain()
@@ -699,6 +764,9 @@ class ContinuationTests(unittest.TestCase):
     def test_continuation_matches_independent_full_replay(self):
         self.intake()
         self.drain()
+        self.assert_full_replay()
+
+    def assert_full_replay(self):
         oracle = UsageRepository(self.root / "oracle.sqlite", self.target.project.project_id,
                                  self.target.binding_path_hash, self.target.binding_generation)
         oracle.initialize()

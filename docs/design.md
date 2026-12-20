@@ -2,14 +2,14 @@
 
 Status: the immutable published product remains v0.10.0/schema v16/Viewer v4
 sources v5-v16/20 leaves; its identity is fixed in `docs/release-install.md`.
-The current unpublished candidate is v0.13.0 with SQLite schema v37, Viewer
-snapshot v4 accepting source schemas v5-v37, and 24 public command leaves. Its
+The current unpublished candidate is v0.13.0 with SQLite schema v40, Viewer
+snapshot v4 accepting source schemas v5-v40, and 24 public command leaves. Its
 active implementation includes tool-owned Verification Receipt subjects,
 versioned Review provenance, immutable Evidence References and completion
 Bundles, deterministic Evidence JSON, and the explicitly opted-in trusted-local
 verification Runner with a closed manual fallback. Schema v20 remains a
 supported migration source and
-audit-only Runner lineage; schema v37 is current persistence and retains the
+audit-only Runner lineage; schema v40 is current persistence and retains the
 schema-v21 Runner gate protocol unchanged.
 Select-Split-Merge-Register is active only in the Skill instruction layer.
 The Task database owns live state and evidence; completed execution narrative
@@ -44,6 +44,39 @@ engine:
 - external work never runs while a SQLite writer is held;
 - state and artifacts have one physical project-scoped owner; and
 - historical evidence cannot satisfy a current completion or review gate.
+
+### Passing Validated Data Between Internal Steps
+
+When successive steps need the same data under the same rules, pass the
+validated values the next step consumes. For example, pass parsed entries or
+canonical bytes and their digest instead of selecting the same rows, decoding
+the same JSON or hashing the same bytes again. Keep the values local to the
+operation that established their identity and scope. Public and standalone
+entry points validate their own inputs. A normalized request describes the
+requested change; only the writer can establish that the change is still valid.
+
+For a batch that registers Findings, the original answer fixes the list of
+reported Findings. Each insert changes which Findings are registered and can
+change the completion gate. Within the admitted writer, reuse the original
+list and account for successful inserts before a later step uses the registered
+set. Evaluate the final gate on the resulting state. Rollback discards batch
+progress. The [review registration design](review-completion-design.md#structured-result-registration)
+owns the atomicity and exact-source checks.
+
+A relevant write invalidates the affected state. A new transaction or connection
+establishes its own database basis. After external work, recheck the live facts
+required for the next effect. Fixed bytes can still describe their bound
+original where the feature permits it. Keep existing writer, recovery and audit
+checks at their owning boundaries. Passing a value inside its established scope
+requires no new confirmation query, full scan or long-lived lock.
+
+The [structural read lifetime](#structural-read-lifetime) and
+[Usage snapshot reader](database-design.md#immutable-usage-persistence) define
+their database scopes. [Evidence publication](evidence-design.md#schema-v19-bundle-and-evidence-publication)
+passes canonical content to rendering and checks freshness before publication.
+The [Viewer cache](viewer-design.md#incremental-cache-and-publication) exposes
+disposable display copies; eligibility for publication belongs to its validated
+source and publication guards.
 
 ## Conditional Response Usage Attribution Design
 
@@ -150,7 +183,7 @@ numerical schema-3 replay/links, and isolated publication/Task-detail reading,
 as specified in [immutable usage persistence](database-design.md#immutable-usage-persistence).
 Core completion never invokes that worker or opens its store.
 
-Current numerical factories select the schema-10 reconciliation repository,
+Current numerical factories select the schema-11 integer reconciliation repository,
 whose selected change propagation is owned by
 [reconciliation tracking](database-design.md#usage-reconciliation-tracking).
 Its preserved indexed attempt ordering and retained locators are owned by
@@ -189,7 +222,20 @@ The implementation keeps these narrow ownership boundaries:
 - `project_scope.py` validates the governed root, physical package layout,
   self-host exception, containment, and effective Git-ignore preflight.
 - `state_paths.py` defines fixed state names and shared containment and
-  physical-identity validation.
+  physical-identity validation. Exclusive durable file creation and opaque
+  copying share their closed-file adoption rule. Both retain their
+  no-clobber create, physical object checks, write bound and fsync. After the
+  writer closes, adoption requires the same created device/inode and rereads
+  the complete bounded file through
+  the normal physical hash validator. Only the expected size and exact payload
+  digest may produce a new closed-file identity. Copying also rechecks its
+  original source identity after destination adoption. Replacement, changed bytes,
+  unsafe paths or unstable rereads fail closed. This common rule applies to
+  every caller, including Setup, publication, configuration and worker records;
+  it is not a per-operation filesystem exception or a cached validity claim.
+  Equal size and timestamp do not waive this read: modified bytes with a
+  restored timestamp must also be refused. The additional read stays within
+  the caller's existing size bound and retains the raw-reader lifetime guard.
 - `no_replace.py` owns the OS-neutral no-replace entry using those shared
   validators and selecting `windows_no_replace.py`, `linux_no_replace.py`, or
   `macos_no_replace.py` for the native move; callers retain publication and
@@ -207,8 +253,14 @@ The implementation keeps these narrow ownership boundaries:
   and copying; neither introduces a general filesystem migration service.
 - `sqlite_connection.py` owns configured SQLite connections, registered SQL
   functions, journal/sidecar preflight, and sanitized low-level errors.
-- `sqlite_file_access.py` owns process-local POSIX descriptor lifetimes across
-  product SQLite connections and raw readers; it stores no validation proof.
+  Existing-file opens resolve paths non-strictly and preserve URI escaping.
+  UNC filenames use an empty URI authority (`file:////server/share/...`) so
+  SQLite builds without URI-authority support can open the same physical file.
+  The closed `ro`/`rw` modes, file guards and query-only read admission are
+  unchanged; existing-only opens never fall back to creating a missing file.
+- `sqlite_file_access.py` owns explicit product cursor/connection close on all
+  supported platforms and process-local POSIX descriptor lifetimes across
+  SQLite connections and raw readers; it stores no validation proof.
 - `sqlite_transaction_trace.py` observes SQLite transaction boundaries through
   an enabled-only Connection/Cursor subclass; `sqlite_diagnostics.py` owns the
   opt-in operation scope, sanitized bounded buffer and fixed diagnostic sink.
@@ -247,6 +299,7 @@ The implementation keeps these narrow ownership boundaries:
 - `schema_viewer_finding_index.py` owns the schema-36 migration and exact owned
   validation for unfiltered selected Findings under the
   [Viewer index migration](database-design.md#viewer-finding-index-migration).
+- `schema_integrated_subject.py` owns the [schema-38 migration](database-design.md#integrated-subject-reference-migration) and validates the nullable reservation reference on native Git manifests.
 - `schema_evidence_reference_index.py` owns the schema-37 migration and exact
   owned validation for [source reverse lookup](database-design.md#evidence-reference-source-index-migration).
 - `evidence_projection_metadata_repository.py` owns projection-state read/seed,
@@ -274,6 +327,9 @@ The implementation keeps these narrow ownership boundaries:
   definitions, versioned Bundle tables, criterion-link matrices, cycle
   Evidence-basis guards, and their immutable predecessor schema tags; storage
   retains migration, sealing, and Bundle/cycle transactions.
+- `schema_automatic_completion.py` and `automatic_completion_repository.py`
+  own [isolated automatic progress storage](database-design.md#conditional-automatic-completion-storage).
+  The service selects the next stage and owns the transaction.
 - `schema_verification_runner.py` owns versioned Runner table, index, and
   trigger SQL and pure SQL normalization support; storage retains schema
   recognition, migration composition/execution, and transaction ownership.
@@ -287,7 +343,10 @@ The implementation keeps these narrow ownership boundaries:
   predicate, and next-task selection.
 - `task_registration.py` decodes explicit Task batches and expands only supplied
   common values into existing Task inputs; `tasks.py` retains the shared row
-  writer and atomic registration boundary.
+  writer and atomic registration boundary. After commit the
+  [registration adapter](task-operation-design.md#registration-adapter-and-partial-add-recovery)
+  reuses [folder preparation](setup-state-design.md#task-work-folder-preparation)
+  for the new IDs only.
 - `task_show_projection.py` assembles Task detail on the caller's snapshot,
   including its result type, fixed normal/audit presentation, and internal
   latest-history text fallback. Normal presentation retains operational
@@ -427,6 +486,21 @@ manifest/package drift, release metadata, license, active command inventories,
 CI wiring, and generated-artifact exclusions without creating state or
 changing a target project.
 
+For the explicitly approved Task-specific verification procedure, the repository-only
+`tools/release_contract_entry.py` adapts a metadata-free fixed Runner copy. Its
+required expected tree comes from the original staged index after the adapter and
+all reviewed changes are staged, and is pinned in that Task's procedure and Plan.
+It reconstructs Git metadata only in a disposable directory outside the source,
+ignoring inherited Git configuration, and compares the complete reconstructed tree
+before passing its tracked paths to every unchanged release-contract check.
+A mismatch fails verification. It neither infers the expected tree from the copy
+nor adds a tree-input or Plan-registration prerequisite to normal automatic entry.
+An explicit `--scratch-root` may select an existing temporary parent outside
+the fixed source; only the newly created temporary child is removed. Without
+that option the adapter retains the ordinary OS temporary location. Each Git
+operation has a 180-second timeout to allow the approved shared-drive scratch;
+the Task's Runner step retains its separately approved overall resource limits.
+
 The root `tools/test_lanes.py` is the single repository-only owner for the
 module-level `fast`, `integration`, and `release` test manifest and the CI
 event/Python/lane matrix. It discovers with the same `unittest` start,
@@ -440,6 +514,12 @@ manifest and this allocation validate. `all` is a meta-lane over the unchanged
 standard suite, not a fourth maintained list.
 The runner disables bytecode generation, performs no network or repository
 write, and is not an installable package module or public CLI leaf.
+`test_lanes.isolated_cli_caller` supplies the existing deterministic caller for
+disposable CLI fixtures and restores only the prior caller value, including absence,
+on success or failure. `tools/unittest_entry.py` uses that same scope for explicit
+selections in a clean verification process. Identity-negative fixtures can
+remove or override the value. This is repository test setup; production Runner
+environment construction and genuine executor identity admission stay unchanged.
 The repository-only Windows comparison runner reuses that discovery. It writes
 per-shard test outcomes and timings to the job's explicitly selected result directory.
 
@@ -624,8 +704,18 @@ sidecar, or disclose a path/header/OS error. WAL maps to
 A short, invalid, or unknown header is not mislabeled as WAL and proceeds to
 normal schema validation.
 
-On POSIX, every product opener supplies its admitted physical path to the
-shared file-lifetime guard, independently of logging. Native SQLite open and
+Every product opener supplies its admitted physical path to the shared
+connection-lifetime wrapper, independently of logging. It tracks returned
+cursors with weak references. Explicit connection close first checks native
+thread/open eligibility and closes outstanding native cursors, then closes the
+connection. SQLite's deferred native close must not leave a live statement,
+database lock or last-write timestamp finalization waiting for cursor GC.
+This applies on Windows as well as POSIX; native SQL, transaction and context
+manager behavior remains unchanged. Owners still close explicitly in `finally`
+on their owning thread. Same-thread GC retains native connection cleanup as a
+fallback on every platform; it is not lifecycle authority.
+
+On POSIX, native SQLite open and
 close registration and raw-reader ownership share a short process mutex. The
 registry keys device/inode, not path spelling, and counts connections and active
 raw readers. Raw readers share one descriptor and use independent positional
@@ -634,11 +724,9 @@ hint or hash reader defers the native descriptor close until no product SQLite
 connection or raw reader remains for that inode. This protects other threads,
 not just the caller's own transaction. SQL and hashing run outside the mutex.
 
-The guard closes outstanding product cursors before the native connection;
-otherwise SQLite's deferred native close can retain locks behind an unconsumed
-cursor. Failed native close retains protection. Owners still close explicitly
-in `finally` on their owning thread; same-thread garbage collection is a fallback,
-not lifecycle authority. An abandoned wrong-thread connection fails closed by
+Failed native close retains POSIX file protection. Same-thread garbage
+collection is a fallback for its registration. An abandoned wrong-thread
+connection fails closed by
 retaining its raw descriptors until process exit. Repeated stable observations
 reuse the descriptor, not its contents. Exceptional replacement descriptors
 are retained against their actual inode; an unidentifiable descriptor is held
@@ -646,8 +734,8 @@ until all registered connections close. No failed OS close is retried.
 
 All core, numerical, operational and private-copy product openers participate;
 unmanaged external SQLite factories, forked live connections and independent
-SQLite libraries in one process are unsupported. Windows keeps native connection
-and descriptor lifetimes. Offline Setup copying and closed private-copy fsync
+SQLite libraries in one process are unsupported. Windows uses ordinary
+per-reader descriptors without the POSIX inode registry. Offline Setup copying and closed private-copy fsync
 retain their existing ownership; no live raw-copy fallback, WAL conversion,
 `immutable=1`, subprocess, retry or schema change is introduced.
 
@@ -692,8 +780,9 @@ observation before opening the writer. They then:
 backoff, copy, render, model call, or configured command runs while the writer
 is held. Residual SQLite busy/locked results map after the normal driver wait to
 `database_busy`, exit 2, with no raw SQLite text or retry question. Handoff
-record may retry its whole fresh local transaction once; no general automatic
-retry exists.
+record may retry its whole fresh local transaction once. The Runner's
+[terminal save](runner-execution-design.md#runner-parent-service-and-audit-graph)
+reuses its proven in-memory result after native busy contention.
 
 Asynchronous backup follows its private
 [live-control admission](database-specification.md#asynchronous-backup-admission):
@@ -751,6 +840,14 @@ created before the native change takes effect. A control change during probing c
 reusable basis. Separate connections cannot share
 facts, and no savepoint owned by a consumer is released to test validity.
 
+The Runner repository may separately batch fully validated historical domain
+records within one connection and one observed read epoch. This is the lexical
+[historical admission scope](runner-execution-design.md#delegated-verification-worker),
+not an additional `same_read_fact` return type. It retains full generation
+reconciliation, discards its records on exit, and opens a fresh scope for the
+final native recheck. Structural admission and physical-file readers retain
+their own validation and resource ownership.
+
 The same temporary native trace multiplexer can notify the separately owned
 [Usage component-registration reuse](database-design.md#usage-reconciliation-tracking)
 scope of statements and native control invalidation. That writer-local consumer
@@ -796,7 +893,11 @@ Current detail is owned by the [Database persistence and migration design](datab
 
 <a id="current-schema-v36-ownership-reviewer-binding-and-task-notes-design"></a>
 
-## Current Schema-v37 Ownership, Reviewer Binding, And Task Notes Design
+<a id="current-schema-v37-ownership-reviewer-binding-and-task-notes-design"></a>
+
+<a id="current-schema-v38-ownership-reviewer-binding-and-task-notes-design"></a>
+
+## Current Schema-v40 Ownership, Reviewer Binding, And Task Notes Design
 
 Current detail is owned by the [Database persistence and migration design](database-design.md#session-ownership-migration)
 and its [reviewer binding migration](database-design.md#conditional-reviewer-binding-migration)
@@ -1102,9 +1203,10 @@ exit, while admitted long waits may use the bounded intermediate checkpoints.
 Shared connection factories enable diagnostic observation only when a
 collector is active. Core connections also support the independent
 [structural read lifetime](#structural-read-lifetime), without enabling
-diagnostic observation or output. Other disabled connections retain the native
-factory on Windows and the [file-lifetime guard](#journal-and-connection-rules)
-on POSIX.
+diagnostic observation or output. Other disabled product connections with a
+physical path use the shared [connection-lifetime wrapper](#journal-and-connection-rules)
+on every supported platform. Calls without that path retain the native factory;
+explicit caller-supplied factories remain authoritative and uninstrumented.
 Connection and default Cursor execution, commit, rollback, close and context
 exit delegate to the original driver exactly once. In particular, context
 exit is observed around `sqlite3.Connection.__exit__`, not reimplemented with
@@ -1175,10 +1277,11 @@ Read-only commands do not create SQLite sidecars, locks, directories, state,
 Viewer output, Git changes, or target files, except for the separately opted-in
 local diagnostic files described above. Explicit `--read-only` and `doctor`
 retain their complete no-write guarantee. Atomic file publication and
-last-good preservation protect generated artifacts. The threat model covers
-ordinary misunderstanding, over-implementation, local races, crashes, and
-accidental path changes; it does not add signing, hostile-kernel protection, or
-general adversarial TOCTOU defense.
+last-good preservation protect generated artifacts. Apply the
+[trusted-local filesystem threat model](specification.md#trusted-local-filesystem-threat-model)
+at each operation's check and write boundaries. The design also accounts for
+ordinary misunderstanding and over-implementation. Signing and hostile-kernel
+protection remain outside its scope.
 
 ## Published Release Artifact And Compatibility Design
 
@@ -1273,7 +1376,17 @@ Current detail is owned by the [Runner execution design](runner-execution-design
 ## Validation And Test Design
 
 The suite is standard-library-first, offline, and isolated. It must not mutate
-a real consuming project or Git state. Review-finalization restore fixtures
+a real consuming project or Git state. The installed standard-entry fixture in
+[`test_delegated_verification_integration.py`](../tests/test_delegated_verification_integration.py)
+can observe the real Windows child creator and the registration, Git publication
+and completion writers without replacing their results. It distinguishes calls
+from normal returns and excludes completion readiness checks from writes.
+Native Runner records, registered Receipts, completion history and actual Git
+parent/tree/ref observations independently corroborate the counters. A fresh
+process replay and the replay within the original service must add no effects.
+The bounded Desktop peer remains controlled test input; these observations do
+not certify a live Desktop connection or a different OS process boundary.
+Review-finalization restore fixtures
 use `tests/setup_restore_environment_support.py` to probe hard-link permission
 with disposable closed files on their private filesystem before DB removal.
 Only permission denial from that probe is labeled an unmet environment
@@ -1519,8 +1632,10 @@ uncertain process proofs, cleanup-only restart, and pending/cleanup-only/stale
 completion refusal. These selected Linux/macOS tests are applicable and any
 SKIP makes that platform run unsuccessful. Base-lane and `all` execution retain
 legitimate OS-inapplicable skips, including POSIX-only tests on Windows.
-`PLATFORM_ORDINARY_TEST_IDS` adds selected existing physical-install, Task
-completion, Evidence, Viewer, Backup, and recovery cases on Linux and macOS. The host
+`PLATFORM_ORDINARY_TEST_IDS` adds selected physical-install, Task completion,
+Evidence, Viewer, Backup, and recovery cases on Linux and macOS. Both hosts
+also exercise parent substitution during Task folder creation and work-root
+lookup relative to the pinned project with native descriptors. The host
 selection also runs resolver admission's retained-reader subprocess locking
 regression and its full-validation fallback when physical-hash reuse is unsafe.
 These exercise the native host's SQLite behavior without substituting Windows.

@@ -17,6 +17,25 @@ from task_governance_tool.review_results import ReviewResultInputError
 from task_governance_tool.review_wait_runtime.review_wait_repository import RepositoryError
 
 
+@contextmanager
+def failing_unlock():
+    """Actually release the test lock but lose confirmation of that release."""
+    from task_governance_tool.review_wait_runtime import review_wait_repository as operational
+    lock = operational._lock
+    released = []
+
+    def unlock(descriptor, *, release=False):
+        lock(descriptor, release=release)
+        if release:
+            released.append(descriptor)
+            raise OSError("unconfirmed")
+
+    with mock.patch.object(operational, "_lock", side_effect=unlock):
+        yield
+    if len(released) != 1:
+        raise AssertionError("expected one release")
+
+
 class RegistrationTests(TestCase):
     def setUp(self):
         self.fixture = self.enterContext(review_fixture(schema_version=30, contract=None))
@@ -46,6 +65,44 @@ class RegistrationTests(TestCase):
         self.assertEqual(observed["status"], "recorded")
         self.assertEqual(observed["entries"], [dispatch_entry(item, receipt["receipt"]["review_receipt_id"], submitted.submission_digest)
             for item, receipt in zip(submitted.items, result["receipts"])])
+
+    def test_worker_sources_link_the_same_request_text_to_distinct_negative_and_unable_receipts(self):
+        from task_governance_tool.review_answer_collection import worker_source
+        from task_governance_tool.review_answer_values import basis_digest
+        from task_governance_tool.review_repository import read_review_receipt_with_provenance
+
+        items = []
+        for slot, verdict in enumerate(("changes_requested", "unable_to_review"), 1):
+            findings = [{"severity": "medium", "summary": "Recheck this route"}] if slot == 1 else []
+            metadata, answer = self.fixture.metadata(slot, verdict, findings=findings)
+            metadata["basis"].update(version=2, route="integrated")
+            binding = metadata["binding"]
+            binding.pop("dispatch_id")
+            first_turn = binding.pop("initial_turn_id")
+            binding.update(basis_digest=basis_digest(metadata["basis"]),
+                binding_source=worker_source("reviewer_tracking"),
+                tracking=dict(kind="initial", boundary="inclusive", boundary_turn_id=first_turn,
+                              dispatch_id=f"tg_review_launch_{slot:032x}"))
+            metadata.update(answer_source=worker_source("answer_observation"),
+                            terminal_source=worker_source("terminal_observation"))
+            metadata["original"]["path"] = f"reviews/result-{slot}.json"
+            items.append(CollectedItem(slot, answer.raw, metadata, answer))
+        self.assertEqual(items[0].metadata["basis"]["request_digest"], items[1].metadata["basis"]["request_digest"])
+        submission = decode_collected_submission(frame_collected_submission(items[0].metadata["basis"]["preparation_id"], items))
+        result = self.register(submission)
+        self.assertFalse(result["review_gate"]["satisfied"])
+        with closing(storage.connect_initialized_readonly(self.fixture.target)) as connection:
+            for item, row in zip(items, result["receipts"], strict=True):
+                receipt = row["receipt"]
+                self.assertEqual(receipt["verdict"], item.answer.payload["verdict"])
+                self.assertEqual([f["finding"]["summary"] for f in row["findings"]],
+                                 [f["summary"] for f in item.answer.payload["findings"]])
+                saved = read_review_receipt_with_provenance(connection, review_receipt_id=receipt["review_receipt_id"])
+                host = saved["provenance"]["host_observation"]
+                self.assertEqual(host["slot"], item.slot)
+                self.assertEqual({key: host[key] for key in item.metadata["source_identity"]}, item.metadata["source_identity"])
+                for name in ("binding_source", "answer_source", "terminal_source"):
+                    self.assertEqual(host[name]["adapter"], "codex-app-server-worker-review")
 
     def test_storage_and_dispatch_share_each_collected_receipt_only_within_one_read(self):
         from task_governance_tool import review_answer_repository as repository
@@ -179,7 +236,8 @@ class RetainedSourceAdmissionTests(TestCase):
             review_continuation_store=lambda *_: self.fixture.repo / "absent-transition.sqlite"))
         root = SimpleNamespace(basis=self.fixture.basis, preparation_id=self.submitted.preparation_id)
         admitted = []
-        def service_for(_repo, _resolution, _root, basis, *, retained=False):
+        def service_for(_repo, _resolution, _root, basis, *, retained=False, registration=False):
+            self.assertTrue(registration)
             items = tuple(item for item in self.submitted.items if item.metadata["basis"] == basis)
             admitted.append((basis["continuation"], retained))
             service = mock.Mock()
@@ -274,6 +332,7 @@ class UndispatchedRecoveryTests(TestCase):
             meta["source_identity"].update(reviewer_session_id=reviewer, message_id="message-"+str(slot))
             meta["original"]["path"] = f"reviews/result-{slot}.json"
             items.append(CollectedItem(slot, answer.raw, meta, answer))
+        self.source_items = tuple(items)
         self.submission = decode_collected_submission(frame_collected_submission(
             items[0].metadata["basis"]["preparation_id"], items))
         self.records = [dict(registration=dict(state="not_started", submission_digest=None,
@@ -297,17 +356,394 @@ class UndispatchedRecoveryTests(TestCase):
         finally:
             self.active = False
 
-    def recover(self):
+    def recover(self, *, observe_only=False, before_resume_write=None, basis=None):
         from task_governance_tool import review_answer_handoff
-        with mock.patch.object(review_answer_handoff, "registration_admission", self.admission):
+        with (mock.patch.object(review_answer_handoff, "registration_admission", self.admission),
+              mock.patch.object(review_answer_handoff, "registration_write_scope", side_effect=_observed_sources)):
             return registered_ids(self.core, self.submission.task_id, self.submission,
-                basis=object(), dispatched=True)
+                basis=basis or object(), dispatched=True, observe_only=observe_only,
+                before_resume_write=before_resume_write)
+
+    def test_continuation_framing_bounds_history_reads_and_checks_each_packet(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tests.test_review_answer_pure_values import metadata_fixture
+        from task_governance_tool import review_handoff_originals as originals, review_answer_handoff as handoff
+        from task_governance_tool import review_continuation_handoff_repository as core, review_continuation
+        from task_governance_tool.review_wait_runtime.continuation_transition_repository import TransitionRepository
+
+        repo = Path.cwd()
+        template = metadata_fixture()[0]["basis"]
+        basis = template["execution_basis"]
+        root = SimpleNamespace(version=2, packet_path="initial.json", result_paths=("missing.json",),
+            preparation_id=template["preparation_id"], basis=basis, packet_digest="a"*64,
+            route="integrated", collection_bases=(), worker_attempt_id=None)
+        paths = mock.Mock()
+        paths.review_continuation_store.return_value = repo / "rounds"
+        paths.review_answer_collection_store.side_effect = lambda *args: repo / args[-1]
+        resolution = SimpleNamespace(paths=paths, target=object())
+        packets, inventories, rounds, expected = {}, {}, [], []
+        for seq in range(1, 33):
+            cid = f"tg_review_continuation_{seq:016x}"
+            packet = f"round-{seq}/packet.json"
+            digest = sha256(packet.encode()).hexdigest()
+            results = tuple(f"round-{seq}/{slot}.json" for slot in range(1 if seq == 1 else 4))
+            selection = dict(continuation_id=cid, sequence=seq, selection_digest="e"*64)
+            issued = dict(template, version=2, continuation=selection, packet_digest="sha256:" + digest)
+            inventories[cid] = tuple(dict(basis=issued, correction=None, tracking_state="current", path=path)
+                                     for path in results)
+            packets[packet] = dict(review_session_context=dict(version=2, preparation_id=root.preparation_id,
+                project_id=basis["project_id"], execution_id=basis["execution_id"], continuation_id=cid,
+                continuation_sequence=seq))
+            rounds.append(SimpleNamespace(preparation_id=root.preparation_id, continuation_id=cid,
+                continuation_sequence=seq, selection_digest=selection["selection_digest"], phase="published",
+                packet_path=packet, packet_digest=digest, result_paths=results, rejected_answer_replacement=None,
+                basis=basis, basis_digest=review_continuation.basis_digest(basis), answer_protocol="review-answer-v1",
+                collection_basis_digests=(handoff.basis_digest(issued),)*len(results)))
+            expected.extend((packet, path) for path in results)
+        state = SimpleNamespace(basis=basis, records=tuple(rounds))
+
+        def item(row, slot, ordinal, **kwargs):
+            return SimpleNamespace(raw=row["path"].encode(), metadata={"original": {"path": row["path"]}})
+
+        with (mock.patch.object(originals, "path_lexically_exists", side_effect=lambda path: path.parent != repo),
+              mock.patch.object(originals.files, "checked_path", side_effect=lambda repo, name, **kw: name),
+              mock.patch.object(originals.files, "read_bounded", side_effect=lambda path, limit: path.encode()),
+              mock.patch.object(originals.files, "decode_packet", side_effect=lambda raw: packets[raw.decode()]),
+              mock.patch.object(originals, "_collected_original", side_effect=lambda packet, path, _: (packet, path)),
+              mock.patch.object(TransitionRepository, "read", return_value=tuple(rounds)) as history,
+              mock.patch.object(core, "read_state", return_value=state) as native,
+              mock.patch.object(handoff.CollectionRepository, "read", autospec=True,
+                                side_effect=lambda store: inventories[store.path.name]),
+              mock.patch.object(handoff.CollectionService, "_readback_item", side_effect=item) as slots,
+              mock.patch.object(handoff._CollectionAdmission, "_preparation"),
+              mock.patch.object(handoff, "connect_initialized_readonly"),
+              mock.patch.object(handoff, "read_review_basis", return_value=basis),
+              mock.patch.object(handoff, "_snapshot_basis", return_value=(
+                  basis["target_base_revision"], basis["target_value"])) as captures):
+            for historical in (False, True):
+                result = originals.read_sources(repo, root, rounds, resolution=resolution,
+                                                registered_state=state if historical else None)
+                self.assertEqual(result, expected)
+                self.assertEqual((history.call_count, native.call_count), (2, 0 if historical else 2))
+                self.assertEqual((slots.call_count, captures.call_count), (125, 0 if historical else 64))
+                for probe in (history, native, slots, captures):
+                    probe.reset_mock()
+            history.side_effect = [tuple(rounds), tuple(rounds[:-1])]
+            with self.assertRaisesRegex(HandoffError, "review_continuation_conflict"):
+                originals.read_sources(repo, root, rounds, resolution=resolution)
+            history.side_effect = None
+            native.side_effect = [state, SimpleNamespace(basis=basis, records=tuple(rounds[:-1]))]
+            with self.assertRaisesRegex(HandoffError, "review_continuation_conflict"):
+                originals.read_sources(repo, root, rounds, resolution=resolution)
+
+    def test_worker_origin_busy_during_preliminary_and_writer_dedication(self):
+        from task_governance_tool import delegated_review_history as history, review_resume, worker_review
+
+        reviewers = [item.session_binding.session_id for item in self.submission.items]
+        launch = SimpleNamespace(slots=[SimpleNamespace(reviewer_id=actor, slot=i, phase="bound")
+                                        for i, actor in enumerate(reviewers, 1)])
+        progress = mock.Mock(preparation_id=self.submission.preparation_id,
+                             settled_results=("binding_mismatch", "ok"))
+        self.admitted.worker_context = (".", mock.Mock(), mock.Mock())
+        with (mock.patch.object(worker_review, "_read_issued_launch", return_value=(progress, launch)),
+              mock.patch.object(history, "_issued_preparation", side_effect=RepositoryError("database_busy"))):
+            self.assertEqual(history.observe_original_review_slots(".", None, progress).state, "unavailable")
+            with review_resume.explicit_writes(mock.Mock(), mock.Mock()):
+                with self.assertRaisesRegex(RepositoryError, "database_busy"):
+                    self.recover()
+                self.assertFalse(self.active)
+                with self.assertRaisesRegex(RepositoryError, "database_busy"):
+                    with self.admitted.hold_new_worker_sources():
+                        self.fail("writer admitted without worker qualification")
+            self.assertEqual(history.observe_original_review_slots(".", None, progress).state, "unavailable")
+        self.core.register.assert_not_called()
+
+    def test_busy_prior_collected_original_is_unavailable_only_in_history(self):
+        from hashlib import sha256
+        from task_governance_tool import review_handoff_originals as originals, review_resume
+
+        raw = b"packet"
+        root = SimpleNamespace(version=2, packet_path="packet", packet_digest=sha256(raw).hexdigest(),
+                               preparation_id="prep", result_paths=("answer",))
+        with (mock.patch.object(originals.files, "checked_path"),
+              mock.patch.object(originals.files, "read_bounded", return_value=raw),
+              mock.patch.object(originals.files, "decode_packet", return_value={"review_session_context": {"version": 1}}),
+              mock.patch.object(originals.files, "require_ignored_material"),
+              mock.patch.object(originals.files, "original_absent", return_value=False),
+              mock.patch.object(originals, "read_original", side_effect=RepositoryError("database_busy"))):
+            observe = originals.observe_collected_initial_originals
+            self.assertEqual(observe(".", None, root).originals[0].state, "unavailable")
+            with review_resume.explicit_writes(mock.Mock(), mock.Mock()), self.assertRaisesRegex(RepositoryError, "database_busy"):
+                observe(".", None, root)
+
+    def test_nested_inventory_reads_preserve_only_confirmed_contention_on_resume(self):
+        from task_governance_tool import review_answer_repository as repository, review_resume
+
+        connection = mock.Mock()
+        error = sqlite3.OperationalError("busy")
+        selectors = dict(project_id="p", task_id="t", preparation_id="a", submission_digest="d")
+        connection.execute.side_effect = error
+        with review_resume.explicit_writes(mock.Mock(), mock.Mock()):
+            self.assertEqual(repository.read_registration(connection, **selectors)["status"], "unknown")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            with self.assertRaisesRegex(RepositoryError, "database_busy"):
+                repository.read_registration(connection, **selectors)
+        self.assertEqual(repository.read_registration(connection, **selectors)["status"], "unknown")
+
+        connection.execute.side_effect = None
+        connection.execute.return_value = []
+        with (mock.patch.object(repository, "_historical_dispatch_rows", side_effect=error),
+              mock.patch("task_governance_tool.review_continuation_repository.historical_continuation_rows", return_value={})):
+            self.assertEqual(repository.historical_registration_candidates(connection, "t", 1, 1).problem, "unavailable")
+            with review_resume.explicit_writes(mock.Mock(), mock.Mock()), self.assertRaisesRegex(RepositoryError, "database_busy"):
+                repository.historical_registration_candidates(connection, "t", 1, 1)
+
+    def test_resume_source_admission_preserves_native_preparation_contention(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from task_governance_tool import review_answer_finalization as answers, review_answer_handoff as handoff
+        from task_governance_tool import review_resume as recovery
+        from task_governance_tool.review_preparation_repository import PreparationRepository
+
+        repo = Path(self.enterContext(TemporaryDirectory()))
+        path = repo / "prep.sqlite"
+        journal = PreparationRepository(path)
+        journal.lock_path.write_bytes(b"1")
+        db = self.enterContext(closing(sqlite3.connect(path)))
+        db.execute("CREATE TABLE fixture (id INTEGER)")
+        db.execute("BEGIN EXCLUSIVE")
+        paths = mock.Mock()
+        paths.review_preparation_store.return_value = path
+        basis = self.submission.items[0].metadata["basis"]["execution_basis"]
+        resolution = SimpleNamespace(paths=paths, target=SimpleNamespace(project=SimpleNamespace(
+            project_id=basis["project_id"])))
+        self.core.repo = repo
+        self.core.caller.require.return_value = basis["parent_session_id"]
+        driver = SimpleNamespace(resolution=resolution, caller=self.core.caller, task_id=self.submission.task_id,
+                                 generation=basis["target_generation"])
+        record = SimpleNamespace(basis=dict(basis, parent_thread_id=basis["parent_session_id"]))
+        session = SimpleNamespace(closed=False, _worker_scope=nullcontext)
+        worker = recovery.ResumeWorker()
+        self.addCleanup(worker.close)
+
+        from task_governance_tool.review_wait_runtime.continuation_transition_repository import TransitionRepository
+        from task_governance_tool.review_wait_runtime.review_wait_repository import ObservationBusy
+        with self.assertRaises(ObservationBusy):
+            journal.read_current(observation=True)
+        with recovery.explicit_writes(driver, mock.Mock()), self.assertRaises(RepositoryError) as transition:
+            TransitionRepository(path).read()
+        self.assertEqual(transition.exception.code, "database_busy")
+
+        def execute():
+            with recovery.explicit_writes(driver, mock.Mock()):
+                recovery.stage(stage)
+                if stage == "originals":
+                    answers.original_preparation(driver, record)
+                else:
+                    registered_ids(self.core, driver.task_id, self.submission, basis=object(), dispatched=True)
+                return {"ok": True}
+
+        for stage in ("originals", "registration"):
+            with (self.subTest(stage=stage), mock.patch.object(handoff, "resolve", return_value=resolution),
+                  mock.patch.object(recovery, "_save") as save):
+                self.assertEqual(worker.start(session, driver, "b"*64, "basis", execute), "resume_accepted")
+                worker.thread.join(5)
+                self.assertFalse(worker.thread.is_alive())
+                self.assertTrue(save.call_args.args[2])
+                result = save.call_args.args[3]
+                self.assertEqual((result["stage"], result["reason"]), (stage, "database_busy"))
+                self.core.register.assert_not_called()
+        with self.assertRaises(ObservationBusy):
+            journal.read_current(observation=True)
+        db.rollback()
+        with recovery.explicit_writes(driver, mock.Mock()), self.assertRaises(RepositoryError) as invalid:
+            answers.original_preparation(driver, record)
+        self.assertEqual(invalid.exception.code, "state_unreadable")
+
+    def test_registration_recovery_distinguishes_source_and_native_stops(self):
+        from task_governance_tool import review_answer_finalization as answers, review_answer_handoff as handoff
+        from task_governance_tool import review_finalization as finalization, review_resume as recovery
+
+        driver = object.__new__(finalization.Finalizer)
+        driver.core, driver.repo, driver.task_id, driver.resolution = self.core, "repo", self.submission.task_id, mock.Mock()
+        basis = {key: "same" for key in finalization.FinalizationBasis.__dataclass_fields__}
+        record = SimpleNamespace(basis=basis, continuation_id=None, registration="dispatching")
+        root = SimpleNamespace(version=2, basis=dict(basis, parent_session_id="same"), collection_bases=[{}],
+            preparation_id=self.submission.preparation_id, result_paths=("one", "two"))
+        state = {"review_evidence": {"counts": {"receipts_current_generation": 1}}}
+        driver.observe_completion_basis = mock.Mock(return_value=(None, state))
+        offer = dict(task_id=driver.task_id, target_generation=1)
+        with (mock.patch.object(answers, "original_preparation", return_value=root),
+              mock.patch.object(handoff, "service_for", return_value=self.service)):
+            for case in ("source", "native", "absent"):
+                with self.subTest(case=case), recovery.observe_intake(offer, "a"*64):
+                    recovery.stage("task")
+                    self.service.readback_items.side_effect = HandoffError("collection_unavailable") if case == "source" else None
+                    self.service.readback_items.return_value = self.source_items
+                    if case == "native":
+                        self.core.collection_registration.return_value.update(status="conflict", reason="partial_inventory")
+                    elif case == "absent":
+                        self.core.collection_registration.return_value.update(status="absent", reason=None)
+                        self.assertIsNone(driver.observe_registration_recovery(record)[2])
+                        self.assertEqual(recovery._active.get().stage, "task")
+                        continue
+                    with self.assertRaises(HandoffError) as stopped:
+                        driver.observe_registration_recovery(record)
+                    recovery.failed(stopped.exception.code)
+                    trace = recovery._active.get()
+                    expected = ("originals", "collection_unavailable") if case == "source" else (
+                        "registration", "finalization_registration_incomplete")
+                    self.assertEqual((trace.stage, trace.failure), expected)
+        self.core.register.assert_not_called()
+
+    def test_resume_reconciles_a_confirmed_batch_without_attempting_a_new_registration(self):
+        from task_governance_tool.review_collected_results import dispatch_entry
+
+        with self.assertRaises(HandoffError) as absent:
+            self.recover(observe_only=True)
+        self.assertEqual(absent.exception.code, "reconciliation_required")
+        self.core.register.assert_not_called()
+        self.service.repository.read.assert_not_called()
+        ids = tuple(f"tg_review_receipt_{slot:016x}" for slot in (1, 2))
+        for record in self.records:
+            record["registration"].update(state="dispatched", submission_digest=self.submission.submission_digest)
+        observed = self.core.collection_registration.return_value
+        observed.update(status="recorded", current_basis=True,
+            entries=[dispatch_entry(item, receipt_id, self.submission.submission_digest)
+                for item, receipt_id in zip(self.submission.items, ids, strict=True)])
+        self.assertEqual(self.recover(observe_only=True), ids)
+        self.core.register.assert_not_called()
+        self.assertEqual(self.service.confirm_registration_locked.call_count, 2)
+
+    def test_unstarted_finalizer_cannot_acknowledge_an_inexact_native_batch(self):
+        from task_governance_tool.review_collected_results import dispatch_entry
+
+        entries = [dispatch_entry(item, f"tg_review_receipt_{slot:016x}", self.submission.submission_digest)
+                   for slot, item in enumerate(self.submission.items, 1)]
+        reserve = mock.Mock()
+        for status, current, rows in (
+            ("recorded", True, entries[:-1]),
+            ("recorded", True, list(reversed(entries))),
+            ("recorded", False, entries),
+            ("conflict", None, []),
+        ):
+            with self.subTest(status=status, current=current, rows=rows):
+                self.core.collection_registration.return_value.update(status=status, current_basis=current,
+                    entries=rows, reason="source_mismatch" if status == "conflict" else None)
+                with self.assertRaises(HandoffError) as refusal:
+                    registered_ids(self.core, self.submission.task_id, self.submission, basis=object(),
+                        dispatched=False, before_registration_write=reserve)
+                self.assertEqual(refusal.exception.code, "finalization_registration_unknown")
+        reserve.assert_not_called()
+        self.core.register.assert_not_called()
+        self.service.confirm_registration_locked.assert_not_called()
+
+    def test_resume_keeps_first_source_proof_failure_without_reauthorizing(self):
+        from task_governance_tool import review_resume
+        from task_governance_tool.review_answer_handoff import RegistrationAdmission
+        from task_governance_tool.review_answer import AnswerError
+
+        selectors = {"task_id": self.submission.task_id, "target_generation": 1}
+        self.records[0]["registration"].update(state="unknown", submission_digest=self.submission.submission_digest)
+        for error, code in ((RepositoryError("database_busy"), "database_busy"),
+                            (AnswerError("registration_unknown", reason="effect_unknown"), "registration_unknown"),
+                            (OSError("private"), "finalization_registration_unknown")):
+            with (mock.patch.object(RegistrationAdmission, "require_settled_recovery", side_effect=error),
+                  self.assertRaises(HandoffError) as refusal,
+                  review_resume.observe_intake(selectors, "b"*64)):
+                trace = review_resume._active.get()
+                self.recover()
+            self.assertEqual(refusal.exception.code, code if code == "database_busy" else "finalization_registration_unknown")
+            self.assertEqual(trace.failure, code)
+            self.core.register.assert_not_called()
+
+    def test_either_inventory_read_preserves_busy_after_leases_close_without_a_trace(self):
+        from task_governance_tool.review_finalization_basis import FinalizationBasis
+        basis = self.submission.items[0].metadata["basis"]["execution_basis"]
+        admitted = FinalizationBasis.from_record(SimpleNamespace(basis=dict(basis,
+            parent_thread_id=basis["parent_session_id"])))
+        for row in self.records:
+            row["registration"].update(state="dispatched", submission_digest=self.submission.submission_digest)
+        authorize = mock.Mock()
+        for read in (1, 2):
+            inventory = self.service.repository.read
+            inventory.reset_mock()
+            inventory.side_effect = [deepcopy(self.records)] * (read-1) + [RepositoryError("database_busy")]
+            with self.subTest(read=read), self.assertRaises(RepositoryError if read == 1 else HandoffError) as refusal:
+                self.recover(before_resume_write=authorize, basis=admitted)
+            self.assertEqual(refusal.exception.code, "database_busy")
+            self.assertEqual(inventory.call_count, read)
+            self.assertFalse(self.active)
+            authorize.assert_not_called()
+            self.core.register.assert_not_called()
+            self.service.mark_registration_locked.assert_not_called()
+
+    def test_both_inventory_reads_keep_busy_when_source_release_is_unconfirmed(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from task_governance_tool import review_resume
+        from task_governance_tool.review_answer_collection_repository import CollectionRepository
+        from task_governance_tool.review_finalization_basis import FinalizationBasis
+        from task_governance_tool.review_wait_runtime.review_wait_repository import classify_resume_reads
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "source.sqlite"
+        path.touch()
+        repository = CollectionRepository(path)
+        repository.lock_path.write_bytes(b"1")
+        basis = self.submission.items[0].metadata["basis"]["execution_basis"]
+        admitted = FinalizationBasis.from_record(SimpleNamespace(basis=dict(basis,
+            parent_thread_id=basis["parent_session_id"])))
+        for row in self.records:
+            row["registration"].update(state="dispatched", submission_digest=self.submission.submission_digest)
+
+        @contextmanager
+        def serial(*args):
+            with repository.serial_snapshot():
+                yield self.admitted
+
+        self.admission = serial
+        authorize = mock.Mock()
+        for read in (1, 2):
+            self.service.repository.read.side_effect = [deepcopy(self.records)] * (read-1) + [RepositoryError("database_busy")]
+            with (self.subTest(read=read), mock.patch.object(repository, "read", return_value=self.records),
+                  review_resume.observe_intake(dict(task_id=self.submission.task_id, target_generation=1), "b"*64),
+                  classify_resume_reads(), failing_unlock(), self.assertRaises((RepositoryError, HandoffError)) as refusal):
+                self.recover(before_resume_write=authorize, basis=admitted)
+            self.assertEqual(refusal.exception.code, "database_busy")
+            stopped = refusal.exception if read == 1 else refusal.exception.__cause__
+            self.assertEqual(stopped.__cause__.code, "state_unreadable")
+            authorize.assert_not_called()
+            self.core.register.assert_not_called()
+        with (mock.patch.object(repository, "read", return_value=self.records), classify_resume_reads(),
+              self.assertRaisesRegex(RepositoryError, "^state_unreadable$"), failing_unlock(), repository.serial_snapshot()):
+            pass
+
+    def test_resume_requires_complete_non_dispatch_proof_before_reauthorizing_a_writer(self):
+        authorized = mock.Mock(side_effect=lambda: self.assertFalse(self.active))
+        ids = tuple(f"tg_review_receipt_{slot:016x}" for slot in (1, 2))
+        self.core.register.return_value = dict(receipts=[dict(receipt=dict(review_receipt_id=rid)) for rid in ids])
+        before = deepcopy(self.records)
+        self.records[0]["registration"].update(state="unknown", submission_digest=self.submission.submission_digest)
+        with self.assertRaises(HandoffError):
+            self.recover(before_resume_write=authorized)
+        authorized.assert_not_called()
+        self.core.register.assert_not_called()
+        self.records[:] = before
+        with self.assertRaises(HandoffError):
+            self.recover(observe_only=True, before_resume_write=authorized)
+        authorized.assert_not_called()
+        self.core.register.assert_not_called()
+        self.assertEqual(self.recover(before_resume_write=authorized), ids)
+        authorized.assert_called_once_with()
+        self.core.register.assert_called_once()
 
     def test_complete_positive_proof_reenters_only_normal_writer_outside_leases(self):
         def register(*args, **kwargs):
             self.assertFalse(self.active)
-            self.admitted.dispatch()  # The real writer repeats this under new leases.
-            return dict(receipts=[dict(receipt=dict(review_receipt_id=value)) for value in ("one", "two")])
+            with self.admitted.dispatch():  # The real writer repeats this under new leases.
+                return dict(receipts=[dict(receipt=dict(review_receipt_id=value)) for value in ("one", "two")])
         self.core.register.side_effect = register
         before = deepcopy(self.records)
         self.assertEqual(self.recover(), ("one", "two"))
@@ -359,8 +795,8 @@ class UndispatchedRecoveryTests(TestCase):
             self.assertFalse(self.active)
             self.records[1]["registration"].update(state="dispatched",
                 submission_digest=self.submission.submission_digest)
-            self.admitted.dispatch()
-            self.fail("a raced source was dispatched twice")
+            with self.admitted.dispatch():
+                self.fail("a raced source was dispatched twice")
         self.core.register.side_effect = register
         with self.assertRaises(AnswerError):
             self.recover()
@@ -392,6 +828,7 @@ class RegistrationObservationTests(TestCase):
     def setUp(self):
         UndispatchedRecoveryTests.setUp(self)
         self.record = SimpleNamespace(continuation_id=None, packet_path="reviews/packet.json",
+            receipt_ids=(), retained_receipt_ids=(), original_locations=(),
             result_paths=("reviews/result-1.json", "reviews/result-2.json"),
             originals=tuple((b.binding.session_id, b.binding.original_result_digest)
                 for b in self.submission.bindings))
@@ -415,6 +852,13 @@ class RegistrationObservationTests(TestCase):
         self.finalizer.journal.serial.assert_called_once_with()
         self.service.mark_registration_locked.assert_not_called()
         self.service.confirm_registration_locked.assert_not_called()
+
+    def test_conflicting_dispatch_receipts_prevent_an_absence_observation(self):
+        self.record.receipt_ids = ("tg_review_receipt_" + "1"*16,)
+        result = self.observe()
+        self.assertEqual((result["classification"], result["reason"]), ("unavailable", "basis_changed"))
+        self.core.collection_registration.assert_not_called()
+        self.assert_readonly()
 
     def test_complete_sources_and_exact_public_audit_are_observed_without_mutation(self):
         before = deepcopy(self.records)
@@ -541,6 +985,12 @@ class RegistrationObservationTests(TestCase):
         self.service.repository.read.assert_not_called()
 
 
+@contextmanager
+def _observed_sources(_repo, _submission, _caller, write_scope, *, finalization_basis=None):
+    with write_scope():
+        yield lambda: None
+
+
 class RegistrationBoundaryTests(TestCase):
     """Keep the real atomic writer while injecting only lifecycle failures."""
 
@@ -554,11 +1004,14 @@ class RegistrationBoundaryTests(TestCase):
                 user_approved_reviewers=()))
         self.admitted = mock.Mock()
         self.admitted.manual_recovery.return_value = None
+        self.admitted.dispatch.return_value = mock.MagicMock()
         self.admission = mock.MagicMock()
         self.admission.__enter__.return_value = self.admitted
         self.admission.__exit__.return_value = False
         self.enterContext(mock.patch.object(review_answer_registration,
             "registration_admission", return_value=self.admission))
+        self.enterContext(mock.patch.object(review_answer_registration,
+            "registration_write_scope", side_effect=_observed_sources))
         self.writer = self.enterContext(mock.patch.object(review_answer_registration,
             "add_collected_review_results", wraps=add_collected_review_results))
         self.submitted = self.submission()
@@ -762,6 +1215,8 @@ class ManualRegistrationRecoveryTests(TestCase):
             review_continuation_store=lambda *_: self.fixture.repo / "absent-transition.sqlite"))
         self.enterContext(mock.patch.object(handoff, "root_for", return_value=(resolution, root)))
         self.enterContext(mock.patch.object(handoff, "service_for", return_value=self.service))
+        self.enterContext(mock.patch.object(review_answer_registration,
+            "registration_write_scope", side_effect=_observed_sources))
         self.context = SimpleNamespace(repo=self.fixture.repo, caller=self.fixture.caller,
             args=SimpleNamespace(task_id=self.fixture.task_id, user_approved_reviewers=()))
         self.writer = self.enterContext(mock.patch.object(review_answer_registration,
@@ -1017,8 +1472,305 @@ class ManualRegistrationRecoveryTests(TestCase):
         self.assert_originals_unchanged()
 
 
+def staged_material(repo):
+    from tests.test_m242_runner_git import git, commit
+    from task_governance_tool import git_snapshot
+    git(repo, "init", "--quiet")
+    (repo / ".gitignore").write_bytes(b"/reviews/\n/.taskgov/\n")
+    git(repo, "add", "--", ".gitignore")
+    commit(repo, "Initial review material")
+    (repo / "material.txt").write_bytes(b"reviewed\n")
+    git(repo, "add", "--", "material.txt")
+    return git_snapshot.capture_git_snapshot(repo)
+
+
+class RegistrationCheckoutTests(TestCase):
+    def test_final_dispatch_requires_original_checkout_even_at_identical_base(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tests.test_m242_runner_git import git
+        from task_governance_tool import review_finalization as final
+
+        repo = Path(self.enterContext(TemporaryDirectory())).resolve()
+        snapshot = staged_material(repo)
+        (repo / "reviews").mkdir(exist_ok=True)
+        driver = object.__new__(final.Finalizer)
+        driver.repo = repo
+        driver._matched_state = mock.Mock()
+        record = SimpleNamespace(branch=final.git.branch(repo), packet_path="reviews/packet.json",
+            result_paths=("reviews/a.json",), original_locations=(),
+            basis={"target_base_revision": snapshot.base_revision, "target_value": snapshot.fingerprint})
+
+        def observe(collected):
+            return driver._observe_dispatch_inputs(record, registration_locations=(), collected=collected)
+
+        checks = [observe(collected)[0] for collected in (False, True)]
+        for check in checks:
+            check()
+        for switch in (("-c", "same-base"), ("--detach",)):
+            git(repo, "switch", "-q", *switch)
+            for check in checks:
+                with self.assertRaises(final.files.HandoffIgnoreUnavailable):
+                    check()
+            for collected in (False, True):
+                with self.subTest(switch=switch, collected=collected), self.assertRaises(
+                        final.git.FinalizationGitError) as stop:
+                    observe(collected)
+                self.assertEqual(stop.exception.code, "review_target_mismatch")
+
+
 class SettledRecoveryTests(TestCase):
     """Actual storage, with only physical source admission replaced by a fixture."""
+
+    def test_split_index_refresh_preserves_only_identical_backing_material(self):
+        import os
+        from tests.test_m242_runner_git import git
+        from task_governance_tool import review_answer_handoff as handoff, review_finalization_git
+        from task_governance_tool.review_handoff_git_inputs import GitInputsChanged
+
+        repo = self.fixture.repo
+        snapshot = staged_material(repo)
+        git(repo, "update-index", "--split-index")
+        shared = review_finalization_git._shared_index_path(repo)
+        self.assertIsNotNone(shared)
+        basis = replace(self.basis, target_kind="git_snapshot", target_value=snapshot.fingerprint,
+                        target_base_revision=snapshot.base_revision)
+        paths = ("reviews/packet.json", "reviews/a.json", "reviews/b.json")
+        authority = mock.Mock(packet_path=paths[0], result_paths=paths[1:])
+        authority.root.basis = {"target_kind": "git_snapshot"}
+        observations = []
+
+        @contextmanager
+        def dispatch():
+            git(repo, "ls-files", "--stage")
+            os.utime(shared, (1234567890, 1234567890))
+            latest = handoff.files.observe_ignored_paths(repo, paths)
+            observations.append(latest.inputs)
+            yield latest
+
+        with (mock.patch.object(handoff, "_registration_groups", return_value=[(self.submitted.items, (None, None))]),
+              mock.patch.object(handoff, "service_for", return_value=SimpleNamespace(admit_basis=authority)),
+              handoff.registration_write_scope(repo, self.submitted, self.context.caller, dispatch,
+                                               finalization_basis=basis) as confirm):
+            confirm()
+            sealed = observations[0]
+            with self.assertRaises(GitInputsChanged):
+                sealed.after_dispatch_reads(replace(sealed, shared_digest=b"changed"))
+            os.utime(shared, (1234567891, 1234567891))
+            with self.assertRaises(handoff.files.HandoffIgnoreUnavailable):
+                confirm()
+        shared.rename(shared.with_suffix(".preserved"))
+        shared.write_bytes(shared.with_suffix(".preserved").read_bytes())
+        replaced = handoff.files.observe_ignored_paths(repo, paths)
+        self.assertEqual(sealed.shared_digest, replaced.inputs.shared_digest)
+        with self.assertRaises(GitInputsChanged):
+            sealed.after_dispatch_reads(replaced.inputs)
+
+    def test_eight_current_slots_capture_git_once_per_distinct_admission(self):
+        from uuid import uuid4
+        from task_governance_tool import review_continuation as continuation
+        from task_governance_tool.review_wait_runtime.continuation_transition_repository import (
+            RequestRound, TransitionRepository)
+        from tests.test_m242_runner_git import git
+        from task_governance_tool import git_snapshot, review_answer_handoff as handoff
+        from task_governance_tool.review_answer_collection import CollectionService, CollectionInvalidated, worker_source
+
+        repo = self.fixture.repo
+        snapshot = staged_material(repo)
+        execution = dict(self.fixture.basis, target_kind="git_snapshot", target_value=snapshot.fingerprint,
+                         target_base_revision=snapshot.base_revision)
+        paths = tuple(f"reviews/{slot}.json" for slot in range(8))
+        root = SimpleNamespace(basis=execution, preparation_id="tg_review_preparation_" + "c"*16)
+        repository = handoff.CollectionRepository(repo / "inventory.sqlite3")
+        basis = dict(self.fixture.metadata()[0]["basis"], version=2, route="integrated", execution_basis=execution)
+        repository.initialize((basis,) * len(paths))
+        setup = CollectionService(repo, repository, original_paths=paths, admit_basis=mock.Mock(),
+                                  check_worker_binding=mock.Mock())
+        reviewers = []
+        for slot in range(1, 9):
+            binding = self.fixture.metadata(slot)[0]["binding"]
+            reviewers.append(binding["reviewer_session_id"])
+            binding.pop("dispatch_id")
+            binding.update(basis_digest=handoff.basis_digest(basis), binding_source=worker_source("reviewer_tracking"),
+                tracking=dict(kind="initial", boundary="inclusive", boundary_turn_id=binding.pop("initial_turn_id"),
+                              dispatch_id=f"tg_review_launch_{slot:032x}"))
+            setup.bind(slot, binding)
+        records = repository.read()
+        stores = mock.Mock()
+        transitions = TransitionRepository(repo / "transitions.sqlite3")
+        stores.review_continuation_store.return_value = transitions.path
+        # A fenced selection of another reviewer still permits these eight initial answers.
+        selected = (continuation.SelectedReviewer(str(uuid4()), "supplement", None, "Follow up"),)
+        row = RequestRound(root.preparation_id, "tg_review_continuation_" + "c"*16, 1,
+            continuation.basis_digest(execution), "e"*64, continuation.selection_digest(selected),
+            0, None, None, None, packet_path="round/packet.json", result_paths=("round/answer.json",))
+        with transitions.serial(create=True) as lease:
+            transitions.fence(lease, row)
+        history = (SimpleNamespace(preparation_id=row.preparation_id, continuation_id=row.continuation_id,
+                                   basis=execution, selected=selected),)
+        admission = handoff._CollectionAdmission(repo, SimpleNamespace(target=self.fixture.target, paths=stores),
+            root, repository, (), "reviews/packet.json", "digest", paths, True, False, None)
+        service = CollectionService(repo, repository, original_paths=paths, admit_basis=admission)
+        with (mock.patch.object(repository, "read", wraps=repository.read) as reads,
+              mock.patch.object(handoff._CollectionAdmission, "_issued") as issued,
+              mock.patch.object(handoff._CollectionAdmission, "_preparation"),
+              mock.patch.object(handoff, "_admit_fresh_source", wraps=handoff._admit_fresh_source) as reviewer,
+              mock.patch.object(handoff._CollectionAdmission, "_packet"),
+              mock.patch.object(handoff, "read_review_basis", return_value=execution),
+              mock.patch("task_governance_tool.review_continuation_repository.read_continuations", return_value=history),
+              mock.patch.object(TransitionRepository, "read", autospec=True,
+                                side_effect=TransitionRepository.read) as rounds,
+              mock.patch.object(service, "_readback_item") as readback,
+              mock.patch.object(git_snapshot, "capture_git_snapshot", wraps=git_snapshot.capture_git_snapshot) as capture):
+            with service.admission_items() as (_, items):
+                self.assertEqual(len(items), 8)
+            self.assertEqual((capture.call_count, reads.call_count, rounds.call_count), (1, 2, 1))
+            self.assertEqual([call.args[4]["reviewer_session_id"] for call in reviewer.call_args_list], reviewers)
+            with service.admission(tuple(range(1, 9))) as (_, items):
+                self.assertEqual(len(items), 8)
+            self.assertEqual((capture.call_count, reads.call_count, rounds.call_count), (2, 4, 2))
+            self.assertEqual((issued.call_count, reviewer.call_count, readback.call_count), (16, 16, 16))
+            changed = deepcopy(records)
+            changed[-1]["binding"] = None
+            with (mock.patch.object(repository, "read", side_effect=[records, changed]),
+                  self.assertRaises(handoff.AnswerError), service.admission((1,))):
+                self.fail("change outside the selected slots went undetected")
+            (repo / "material.txt").write_bytes(b"changed\n")
+            git(repo, "add", "--", "material.txt")
+            with self.assertRaises(CollectionInvalidated), service.admission():
+                self.fail("stale Git material admitted")
+            self.assertEqual((capture.call_count, reads.call_count, rounds.call_count), (4, 5, 4))
+
+    def test_collected_writer_rechecks_git_after_connect_for_both_versions(self):
+        from tests.test_m242_runner_git import git, commit
+        from task_governance_tool import git_snapshot, review_answer_handoff as handoff
+
+        repo = self.fixture.repo
+        git(repo, "init", "--quiet")
+        (repo / ".gitignore").write_bytes(b"/reviews/\n/.taskgov/\n")
+        git(repo, "add", "--", ".gitignore")
+        commit(repo, "Initial review material")
+        authority = mock.Mock(packet_path="reviews/packet.json", result_paths=("reviews/a.json", "reviews/b.json"))
+        authority.root.basis = {"target_kind": "git_snapshot"}
+        actual = review_answer_registration.connect_initialized
+
+        for version in (1, 2):
+            items = deepcopy(self.submitted.items)
+            for item in items:
+                item.metadata["basis"]["version"] = version
+            for drift in ("index", "head"):
+                path = repo / "material.txt"
+                path.write_text(f"reviewed {version} {drift}\n", encoding="utf-8")
+                git(repo, "add", "--", path.name)
+                snapshot = git_snapshot.capture_git_snapshot(repo)
+                basis = replace(self.basis, target_kind="git_snapshot", target_value=snapshot.fingerprint,
+                                target_base_revision=snapshot.base_revision)
+
+                def delayed(*args, **kwargs):
+                    self.assertTrue(self.active)
+                    if drift == "index":
+                        path.write_bytes(b"changed during connection\n")
+                        git(repo, "add", "--", path.name)
+                    else:
+                        git(repo, "switch", "-q", "-c", f"other-{version}")
+                    return actual(*args, **kwargs)
+
+                with (self.subTest(version=version, drift=drift),
+                      mock.patch.object(review_answer_registration, "registration_write_scope",
+                                        handoff.registration_write_scope),
+                      mock.patch.object(handoff, "_registration_groups", return_value=[(items, (None, None))]),
+                      mock.patch.object(handoff, "service_for", return_value=SimpleNamespace(admit_basis=authority)),
+                      mock.patch.object(review_answer_registration, "connect_initialized", side_effect=delayed) as opened,
+                      self.assertRaises(ReviewResultInputError) as stopped):
+                    self.register(basis=basis)
+                opened.assert_called_once()
+                self.assertEqual(stopped.exception.code, "collection_unavailable")
+                self.writer.assert_not_called()
+                self.assertEqual(self.count(), 0)
+                self.service.confirm_registration_locked.assert_not_called()
+
+    def test_resume_retains_authority_reason_before_public_collection_translation(self):
+        from task_governance_tool import review_resume
+        selectors = {"task_id": self.context.args.task_id, "target_generation": 1}
+        for site in (1, 2):
+            for code in ("service_closed", "finalization_unavailable"):
+                confirm = mock.Mock(side_effect=[None] * site + [HandoffError(code)])
+                with (self.subTest(site=site, code=code), self.assertRaises(ReviewResultInputError) as stopped,
+                      review_resume.observe_intake(selectors, "a"*64),
+                      review_resume.registration_permission(confirm)):
+                    trace = review_resume._active.get()
+                    review_resume.stage("registration")
+                    self.register()
+                self.assertEqual(stopped.exception.code, "collection_unavailable")
+                self.assertEqual((trace.stage, trace.failure), ("registration", code))
+                self.assertEqual(confirm.call_count, site + 1)
+        self.writer.assert_not_called()
+        self.assertEqual(self.count(), 0)
+
+    def test_resume_preserves_distinct_collection_stops(self):
+        from task_governance_tool import review_resume
+        from task_governance_tool.review_answer import AnswerError
+        selectors = {"task_id": self.context.args.task_id, "target_generation": 1}
+        for code, reason in (("binding_mismatch", "identity"), ("registration_unknown", "effect_unknown"),
+                             ("collection_unavailable", "transport_unavailable")):
+            with (mock.patch.object(review_answer_registration, "registration_admission",
+                                    side_effect=AnswerError(code, reason=reason)),
+                  self.assertRaises(ReviewResultInputError) as stopped,
+                  review_resume.observe_intake(selectors, "b"*64)):
+                trace = review_resume._active.get()
+                self.register()
+            self.assertEqual((stopped.exception.code, trace.failure), (code, code))
+        self.writer.assert_not_called()
+
+    def test_integrated_writer_keeps_source_admission_contention_distinct(self):
+        from task_governance_tool.review_handoff_scope import ReviewHandoffScopeError
+        for code, failure in (("database_busy", ReviewHandoffScopeError),
+                              ("finalization_project_unavailable", ReviewResultInputError)):
+            with mock.patch.object(review_answer_registration, "registration_admission",
+                                   side_effect=ReviewHandoffScopeError(code)), self.assertRaises(failure) as stopped:
+                self.register()
+            if code == "database_busy":
+                self.assertEqual(stopped.exception.code, code)
+        self.writer.assert_not_called()
+        self.assertEqual(self.count(), 0)
+
+    def test_v1_integrated_writer_checks_staged_basis_before_entering_effect_scope(self):
+        from task_governance_tool import review_answer_handoff as handoff
+        from contextlib import nullcontext
+        from pathlib import Path
+
+        items = deepcopy(self.submitted.items)
+        for item in items:
+            item.metadata["basis"]["version"] = 1
+        basis = replace(self.basis, target_kind="git_snapshot", target_value="sha256:" + "1"*64,
+                        target_base_revision="2"*40)
+        authority = mock.Mock(packet_path="packet", result_paths=("a", "b"))
+        service = SimpleNamespace(admit_basis=authority)
+        observed = mock.Mock()
+        scope = mock.Mock(side_effect=nullcontext)
+        with (mock.patch.object(handoff, "_registration_groups", return_value=[(items, (None, None))]),
+              mock.patch.object(handoff, "service_for", return_value=service),
+              mock.patch.object(handoff, "observe_collection_git", return_value=observed) as capture,
+              mock.patch.object(handoff, "use_collection_git", side_effect=lambda value: nullcontext()),
+              mock.patch.object(handoff.files, "require_current_ignore")):
+            for snapshot in (None, (basis.target_base_revision, "sha256:" + "3"*64),
+                             ("4"*40, basis.target_value)):
+                observed.snapshot = snapshot
+                with self.assertRaises(ReviewResultInputError) as stopped:
+                    with handoff.registration_write_scope(Path("."), self.submitted, None, scope,
+                                                          finalization_basis=basis):
+                        self.fail("unproven snapshot admitted")
+                self.assertEqual(stopped.exception.code,
+                                 "collection_unavailable" if snapshot is None else "binding_mismatch")
+                self.assertTrue(capture.call_args.kwargs["snapshot_needed"])
+                scope.assert_not_called()
+            observed.snapshot = (basis.target_base_revision, basis.target_value)
+            with handoff.registration_write_scope(Path("."), self.submitted, None, scope,
+                                                  finalization_basis=basis):
+                scope.assert_called_once()
+            observed.snapshot = None
+            with handoff.registration_write_scope(Path("."), self.submitted, None, scope):
+                self.assertFalse(capture.call_args.kwargs["snapshot_needed"])
 
     def setUp(self):
         self.fixture = self.enterContext(review_fixture(schema_version=30, contract=None))
@@ -1046,6 +1798,8 @@ class SettledRecoveryTests(TestCase):
         self.admitted = RegistrationAdmission(self.submitted, [(self.service, object(), self.submitted.items)])
         self.active = False
         self.enterContext(mock.patch.object(review_answer_registration, "registration_admission", self.admission))
+        self.enterContext(mock.patch.object(review_answer_registration,
+            "registration_write_scope", side_effect=_observed_sources))
         self.writer = self.enterContext(mock.patch.object(review_answer_registration,
             "add_collected_review_results", wraps=add_collected_review_results))
 

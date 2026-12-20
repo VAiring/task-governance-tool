@@ -22,6 +22,10 @@ class AnswerError(Exception):
         super().__init__(classification)
 
 
+class ReviewDispatchRefused(AnswerError):
+    """The reserved review request was refused before its host invocation."""
+
+
 @dataclass(frozen=True)
 class DecodedAnswer:
     raw: bytes

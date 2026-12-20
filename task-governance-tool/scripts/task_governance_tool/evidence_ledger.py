@@ -14,9 +14,12 @@ from dataclasses import InitVar, dataclass, field
 from typing import Any, Mapping
 
 from task_governance_tool.verification_runner import (
+    RUNNER_CANDIDATE_POLICY_DIGESTS,
     RUNNER_PLAN_VERSIONS,
     RUNNER_POSIX_POLICY_DIGEST,
+    procedure_provenance_valid,
     runner_accounting_valid,
+    runner_source_keys,
 )
 
 AUTHORITY_SNAPSHOT_DOMAIN = b"taskgov-authority-snapshot-v1\0"
@@ -633,36 +636,6 @@ _COMPLETION_PROJECTION = frozenset(
         "completion_commit_hash",
     }
 )
-_RUNNER_OBSERVATION_PROJECTION = frozenset(
-    {
-        "observation_id",
-        "gate_eligibility_version",
-        "route",
-        "reason",
-        "outcome",
-        "launch_state",
-        "complete_plan",
-        "total_step_count",
-        "completed_step_count",
-        "failed_step_ordinal",
-        "started_at",
-        "finished_at",
-        "duration_ms",
-        "cpu_time_ms",
-        "peak_job_memory_bytes",
-        "total_process_count",
-        "plan_blob_object_id",
-        "plan_raw_digest",
-        "plan_id",
-        "plan_version",
-        "plan_semantic_digest",
-        "runner_implementation_version",
-        "runner_implementation_digest",
-        "runner_policy_digest",
-        "runtime_digest",
-        "sanitized_result_digest",
-    }
-)
 _COMPLETE_MANIFEST_PROJECTION = frozenset(
     {
         "artifact_manifest_id",
@@ -782,7 +755,7 @@ class EvidenceSource:
             self.source_kind == "runner_observation"
             and self.source_state == "recorded"
         ):
-            expected = _RUNNER_OBSERVATION_PROJECTION
+            expected = runner_source_keys(projection)
         else:
             raise _inconsistent()
         _identifier(self.source_id, _SOURCE_ID_PATTERNS[self.source_kind])
@@ -850,13 +823,25 @@ class EvidenceSource:
             ):
                 raise _inconsistent()
         elif self.source_kind == "runner_observation":
+            procedure = "procedure_version" in projection
+            if procedure:
+                if not procedure_provenance_valid(projection):
+                    raise _inconsistent()
+            elif (
+                projection["plan_blob_object_id"] is not None
+                or type(projection["plan_version"]) is not int
+                or projection["plan_version"] not in RUNNER_PLAN_VERSIONS
+                or type(projection["runner_policy_digest"]) is not str
+                or projection["runner_policy_digest"] in RUNNER_CANDIDATE_POLICY_DIGESTS
+            ):
+                raise _inconsistent()
             digest_fields = (
-                "plan_raw_digest",
-                "plan_semantic_digest",
                 "runner_implementation_digest",
                 "runner_policy_digest",
                 "sanitized_result_digest",
             )
+            if not procedure:
+                digest_fields += ("plan_raw_digest", "plan_semantic_digest")
             if (
                 projection["observation_id"] != self.source_id
                 or type(projection["gate_eligibility_version"]) is not int
@@ -872,9 +857,6 @@ class EvidenceSource:
                 or not 0
                 <= projection["completed_step_count"]
                 <= projection["total_step_count"]
-                or projection["plan_blob_object_id"] is not None
-                or type(projection["plan_version"]) is not int
-                or projection["plan_version"] not in RUNNER_PLAN_VERSIONS
                 or projection["runner_implementation_version"]
                 != "taskgov-verification-runner/1"
                 or projection["runtime_digest"] is not None
@@ -884,7 +866,7 @@ class EvidenceSource:
                     for field in digest_fields
                 )
                 or (
-                    projection["runner_policy_digest"] == RUNNER_POSIX_POLICY_DIGEST
+                    (procedure or projection["runner_policy_digest"] == RUNNER_POSIX_POLICY_DIGEST)
                     and (
                         _validated_runner_eligibility_version != 1
                         or not runner_accounting_valid(

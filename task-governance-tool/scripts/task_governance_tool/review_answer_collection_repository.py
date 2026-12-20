@@ -51,7 +51,8 @@ def _inventory(records):
     if not 1 <= len(records) <= 8:
         raise RepositoryError("state_unreadable")
     first = records[0]["basis"]
-    sessions, keys = set(), set()
+    sessions, keys, launches = set(), set(), set()
+    initial_adapter = None
     for slot, record in enumerate(records, 1):
         if any(record["basis"][key] != first[key] for key in first if key != "request_digest"):
             raise RepositoryError("binding_mismatch")
@@ -61,6 +62,16 @@ def _inventory(records):
                 raise RepositoryError("binding_mismatch")
             sessions.add(binding["reviewer_session_id"])
             keys.add(binding["reviewer_key"])
+            if first["continuation"] is None:
+                adapter = binding["binding_source"]["adapter"]
+                if initial_adapter is not None and adapter != initial_adapter:
+                    raise RepositoryError("binding_mismatch")
+                initial_adapter = adapter
+                if adapter == values.WORKER_ADAPTER:
+                    launch = binding["tracking"]["dispatch_id"]
+                    if launch in launches:
+                        raise RepositoryError("binding_mismatch")
+                    launches.add(launch)
 
 
 def _forward(old, new):
@@ -82,6 +93,8 @@ def _forward(old, new):
     for left, right in zip(old["attempts"], new["attempts"]):
         require(left["ordinal"] == right["ordinal"])
         if tracking and old["tracking_state"] == "watching":
+            if values.worker_terminal_failure(old) is not None:
+                require(left == right)
             # Rejected candidates are replaceable bounded diagnostics. Only
             # the first complete, valid result becomes an immutable source.
             continue
@@ -148,27 +161,34 @@ class CollectionRepository(ReviewWaitRepository):
 
     def read(self):
         self._observe("reading")
-        with self._connection() as connection:
+        with self._connection(classify_busy=True) as connection:
             records = self._load(connection)
         self._observe("observed", records)
         return records
 
-    def initialize(self, bases, *, admit=lambda: None):
+    def initialize(self, bases, *, admit=lambda: None, recover_unissued=False):
         if type(bases) not in (tuple, list):
             raise RepositoryError("invalid_snapshot")
         records = tuple(initial_record(basis) for basis in bases)
         _inventory(records)
         payloads = tuple(_encode(record) for record in records)
-        with self._lease(create_lock=True) as lease:
+        with self._lease(create_lock=not recover_unissued or _missing(self.path)) as lease:
             admit()
-            if not _missing(self.path):
+            missing = _missing(self.path)
+            empty = self._empty_initial_file() if recover_unissued and not missing else None
+            if not missing and empty is None:
                 existing = self.read()
                 if tuple(record["basis"] for record in existing) != tuple(bases):
                     raise RepositoryError("binding_mismatch")
                 return existing
-            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            os.close(descriptor)
+            if missing:
+                if recover_unissued and not self._initial_sidecars_absent():
+                    raise RepositoryError("state_unreadable")
+                descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.close(descriptor)
             with self._connection(write=True) as connection:
+                if empty is not None:
+                    self._recheck_empty_initial_file(connection, empty)
                 for sql in _SCHEMA.values():
                     connection.execute(sql)
                 connection.execute("PRAGMA user_version=1")
@@ -181,15 +201,21 @@ class CollectionRepository(ReviewWaitRepository):
 
     @contextmanager
     def serial(self):
+        with self.serial_snapshot() as (lease, _):
+            yield lease
+
+    @contextmanager
+    def serial_snapshot(self):
+        """Yield validated slots while keeping their existing writer lease."""
         self._observe("reading")
         body_error = None
         try:
             with self._lease() as lease:
                 lease._database_identity = _identity(self._inspect())
                 lease._check()
-                self.read()
+                records = self.read()
                 try:
-                    yield lease
+                    yield lease, records
                 except BaseException as error:
                     body_error = error
                     raise
@@ -207,7 +233,7 @@ class CollectionRepository(ReviewWaitRepository):
             raise RepositoryError("invalid_snapshot")
         self._observe("reading")
         lease._check()
-        with self._connection(write=True) as connection:
+        with self._connection(write=True, classify_busy=True) as connection:
             records = list(self._load(connection))
             for slot, transform in changes.items():
                 if type(slot) is not int or not 1 <= slot <= len(records):

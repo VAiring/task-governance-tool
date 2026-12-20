@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from typing import Iterable
 from task_governance_tool import __version__
 from task_governance_tool.completion import safe_git_command, safe_git_environment
 from task_governance_tool.self_status import PackageSelfStatus, inspect_local_package
+from task_governance_tool.state_paths import record_path_read_error
 from task_governance_tool.state_resolver import canonical_state_paths
 from task_governance_tool.strict_path import resolve_strict_path
 from task_governance_tool.storage import (
@@ -91,6 +94,16 @@ STATE_IGNORE_OPERANDS = {
     "ordinary": ".taskgov/",
     "source": ".taskgov/",
 }
+TASK_WORK_ROOT = "task-work"
+
+
+def task_folder_path(task_id: str) -> str:
+    """Derive the same relative destination for inspection, Setup and registration."""
+    # Older valid IDs may have separators, device names or case-only differences.
+    name = task_id if re.fullmatch(r"tg_task_[0-9a-f]{16}", task_id) else (
+        "id-" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+    )
+    return f"{TASK_WORK_ROOT}/{name}"
 
 
 @dataclass(frozen=True)
@@ -111,6 +124,7 @@ class ProjectScopeInspection:
     scope: ProjectScope | None
     package_status: PackageSelfStatus | None
     issues: tuple[ProjectScopeIssue, ...]
+    state_ignored: bool | None = None
 
     def first_issue(
         self,
@@ -161,7 +175,8 @@ def _is_linklike(path: Path) -> bool:
         details = os.lstat(path)
     except FileNotFoundError:
         return False
-    except OSError:
+    except OSError as exc:
+        record_path_read_error(exc)
         return True
     reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     attributes = getattr(details, "st_file_attributes", 0)
@@ -229,7 +244,8 @@ def _state_path_is_valid(skill_root: Path, repo: Path) -> bool:
         resolved_current = current_root.resolve(strict=False)
         resolved_state.relative_to(repo.resolve(strict=False))
         resolved_current.relative_to(resolved_state)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError) as exc:
+        record_path_read_error(exc)
         return False
 
     directory_candidates = (
@@ -244,7 +260,8 @@ def _state_path_is_valid(skill_root: Path, repo: Path) -> bool:
                 candidate.exists() and not candidate.is_dir()
             ):
                 return False
-        except OSError:
+        except OSError as exc:
+            record_path_read_error(exc)
             return False
     try:
         if _is_linklike(database_path) or (
@@ -256,7 +273,8 @@ def _state_path_is_valid(skill_root: Path, repo: Path) -> bool:
             transition_lock.exists() and not transition_lock.is_file()
         ):
             return False
-    except OSError:
+    except OSError as exc:
+        record_path_read_error(exc)
         return False
     return True
 
@@ -278,28 +296,25 @@ def _has_enclosing_git_marker(repo: Path) -> bool | None:
         candidate = parent
 
 
-def _state_is_ignored(repo: Path, layout: str) -> bool:
+def _state_is_ignored(repo: Path, layout: str) -> bool | None:
     git_candidate = _has_enclosing_git_marker(repo)
     if git_candidate is None:
-        return False
+        return None
     if not git_candidate:
         return True
 
     operand = STATE_IGNORE_OPERANDS.get(layout)
     if operand is None:
         return False
+    code = _git_path_check(repo, "check-ignore", "--quiet", "--no-index", "--", operand)
+    return None if code is None else code == 0
+
+
+def _git_path_check(repo: Path, *args: str) -> int | None:
+    """Accept only the documented yes/no exit codes. Never retain Git output."""
     try:
         result = subprocess.run(
-            [
-                *safe_git_command(repo),
-                "-c",
-                "core.fsmonitor=false",
-                "check-ignore",
-                "--quiet",
-                "--no-index",
-                "--",
-                operand,
-            ],
+            [*safe_git_command(repo), "-c", "core.fsmonitor=false", *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -309,8 +324,25 @@ def _state_is_ignored(repo: Path, layout: str) -> bool:
             shell=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        return None
+    return result.returncode if result.returncode in (0, 1) else None
+
+
+def work_folder_issue(repo: Path) -> str | None:
+    """Check the entire fixed area once, including any previously tracked descendants."""
+    name = TASK_WORK_ROOT
+    marker = _has_enclosing_git_marker(repo)
+    if marker is None:
+        return "git_unavailable"
+    if not marker:
+        return None
+    ignored = _git_path_check(repo, "check-ignore", "--quiet", "--no-index", "--", name + "/")
+    if ignored != 0:
+        return "git_ignore_required" if ignored == 1 else "git_unavailable"
+    tracked = _git_path_check(repo, "ls-files", "--error-unmatch", "--", ":(icase,literal)" + name)
+    if tracked != 1:
+        return "git_tracked" if tracked == 0 else "git_unavailable"
+    return None
 
 
 def inspect_project_scope(
@@ -396,6 +428,7 @@ def inspect_project_scope(
         add_issue("project_scope_required")
 
     scope: ProjectScope | None = None
+    state_ignored = None
     if canonical_repo is not None and layout is not None:
         if not _state_path_is_valid(physical_skill_root, canonical_repo):
             add_issue("state_path_invalid")
@@ -404,8 +437,10 @@ def inspect_project_scope(
             canonical_repo=canonical_repo,
             layout=layout,
         )
-        if include_ignore and not _state_is_ignored(canonical_repo, layout):
-            add_issue("state_ignore_required")
+        if include_ignore:
+            state_ignored = _state_is_ignored(canonical_repo, layout)
+            if not state_ignored:
+                add_issue("state_ignore_required")
 
     if package_status is not None and package_status.status == "modified":
         add_issue("package_core_modified")
@@ -416,4 +451,5 @@ def inspect_project_scope(
         scope=scope,
         package_status=package_status,
         issues=tuple(issues),
+        state_ignored=state_ignored,
     )

@@ -1,5 +1,6 @@
 """Physical Hook return followed by an actual independent MCP process lifetime."""
 
+from contextlib import closing
 import json
 import os
 import subprocess
@@ -53,19 +54,49 @@ class ContinuationInstallTests(unittest.TestCase):
             return None
 
     def test_real_entries_resume_after_hook_return_and_service_restart(self):
-        self.log({})
+        self.check_restart("SessionStart")
+
+    def test_parent_stop_survives_service_downtime_and_restart(self):
+        from task_governance_tool.session_identity import CallerIdentity
+        from tests.test_usage_collection import THREAD
+        self.repository.register_session(CallerIdentity(THREAD))
+        start = self.add()
+        self.check_restart("Stop", start)
+        # The service must reconstruct ownership from the real Core operation,
+        # including the first publication, without any subsequent event.
+        from task_governance_tool.storage import connect_initialized_readonly
+        from task_governance_tool.usage_evidence import snapshot
+        with closing(connect_initialized_readonly(self.target)) as core:
+            full = self.repository.attribution(core)
+        expected = [snapshot(self.repository.basis[0], item) for item in full["components"]]
+        self.assertEqual(sum(item["response_count"] for item in expected), 4)
+        index = json.loads(self.target.resolved_usage_index.read_bytes())
+        self.assertCountEqual(index["current_snapshot_ids"], [item["snapshot_id"] for item in expected])
+        for item in expected:
+            path = self.target.resolved_usage_snapshots / (item["snapshot_id"] + ".json")
+            self.assertEqual(json.loads(path.read_bytes()), item)
+        with self.repository.connection() as connection:
+            self.assertEqual(index["unattributed"], {kind: self.repository._totals(connection, full[field])
+                for kind, field in (("unknown", "unknown_response_keys"), ("unassigned", "unassigned_response_keys"))})
+
+    def check_restart(self, event, start=None):
+        self.log({2: [start]} if start else {})
         with state.lease(self.target, "execution", create=True):
-            self.hook("SessionStart")
+            self.hook(event)
             accepted = self.status()
             self.assertIsNotNone(accepted)
             self.assertEqual(accepted["status"], "requested")
+            self.assertEqual([item["event"] for item in accepted["intakes"]], [event])
             self.assertEqual(self.repository.summary()["models"], [])
             first, duplicate = self.launch(), self.launch()
             sleep(0.5)
             self.stop(first, interrupted=True)
             self.stop(duplicate, interrupted=True)
         # A Core revision after intake must be admitted with no additional Hook.
-        self.add("Concurrent Core revision")
+        if start:
+            self.cli("task", "edit", start["data"]["task"]["task_id"], "--title", "Concurrent Core revision")
+        else:
+            self.add("Concurrent Core revision")
         core = self.target.db_path.read_bytes()
         sealed = file_snapshot(self.target.resolved_evidence_root)
         process = self.launch()

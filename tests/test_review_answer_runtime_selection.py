@@ -146,16 +146,33 @@ class RuntimeSelectionTests(unittest.TestCase):
             with self.assertRaises(AnswerError):
                 runtime.sources_for_reviewers(self.fixture.repo, None, self.binding, (A, B))
 
+    def test_followup_source_group_checks_dedication_once_for_all_actual_reviewers(self):
+        from task_governance_tool import review_answer_handoff as handoff
+
+        fixture = self.ready(version=2)
+        self.bound_service()
+        fixture.raw = json.dumps(dict(version=1, reviewers=[dict(session_id=actor, action="supplement",
+            prior_receipt_id=None, reason="Continue both admitted slots") for actor in (A, B)])).encode()
+        issued = fixture.call()
+        self.assertTrue(issued["ok"], issued)
+        self.bound_service()
+        with patch.object(handoff, "_require_worker_dedication", wraps=handoff._require_worker_dedication) as check:
+            selected = runtime.sources_for_reviewers(fixture.repo, None, self.binding, (A, B))
+        self.assertEqual(selected[0].source_slots, (1, 2))
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[-1], (A, B))
+
     def test_later_source_read_cannot_hide_same_packet_replacement(self):
         from task_governance_tool import review_answer_handoff as handoff
         self.ready(version=2)
         self.bound_service()
-        original = handoff._CollectionAdmission._source
-        def replaced(admission, paths, value, slot, history):
-            original(admission, paths, value, slot, history)
+        original = handoff._CollectionAdmission._source_reviewer
+        def replaced(admission, paths, value, slot, history, latest_transition):
+            actor = original(admission, paths, value, slot, history, latest_transition)
             if slot == 2:
                 (self.fixture.repo / admission.packet_path).write_bytes(b'changed packet')
-        with patch.object(handoff._CollectionAdmission, "_source", autospec=True, side_effect=replaced):
+            return actor
+        with patch.object(handoff._CollectionAdmission, "_source_reviewer", autospec=True, side_effect=replaced):
             with self.assertRaises(AnswerError):
                 runtime.sources_for_reviewers(self.fixture.repo, None, self.binding, (A, B))
 
@@ -421,22 +438,36 @@ class RuntimeSelectionTests(unittest.TestCase):
         self.ready(version=2)
         service = self.bound_service()
         original_preparation_read, original_checked = PreparationRepository.read_current, files.checked_path
-        def preparation_read(repository):
+        original_packet_read = files.read_bounded
+
+        def assert_snapshot_closed(location):
+            self.assertEqual(len(self.admission_connections), expected_reads, location)
             self.assert_native_reads_closed()
-            return original_preparation_read(repository)
+
+        def preparation_read(repository, *, observation):
+            assert_snapshot_closed("Before reading the preparation store")
+            return original_preparation_read(repository, observation=observation)
+
         def checked(*args, **kwargs):
-            self.assert_native_reads_closed()
+            assert_snapshot_closed("Before checking the Packet path")
             return original_checked(*args, **kwargs)
+
+        def packet_read(path, limit):
+            assert_snapshot_closed("Before reading the Packet bytes")
+            return original_packet_read(path, limit)
+
         with patch.object(storage, "validate_current_database", wraps=storage.validate_current_database) as validate, \
-                patch.object(PreparationRepository, "read_current", new=preparation_read), \
+                patch.object(PreparationRepository, "read_current", autospec=True,
+                    side_effect=preparation_read) as read_preparation, \
                 patch.object(files, "checked_path", side_effect=checked), \
-                patch.object(files, "read_bounded", wraps=files.read_bounded) as packet_read:
-            for _ in range(2):
+                patch.object(files, "read_bounded", side_effect=packet_read) as read_packet:
+            for expected_reads in (1, 2):
                 service.admit_basis.check_hook(self.root.collection_bases[0], 1,
                     parent_id=self.binding.parent_thread_id)
-            self.assertEqual(validate.call_count, 2)
-            self.assertEqual(packet_read.call_count, 2)
-        self.assertEqual(len(self.admission_connections), 2)
+                self.assertEqual(validate.call_count, expected_reads)
+                self.assertEqual(len(self.admission_connections), expected_reads)
+                self.assertEqual(read_preparation.call_count, expected_reads)
+                self.assertEqual(read_packet.call_count, expected_reads)
         self.assertIsNot(self.admission_connections[0], self.admission_connections[1])
         self.assert_native_reads_closed()
 

@@ -10,7 +10,9 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -37,6 +39,12 @@ from task_governance_tool.verification_runner import (  # noqa: E402
 
 
 ATTEMPT_ID = "tg_verification_runner_attempt_0123456789abcdef"
+
+
+def _windows_environment(values):
+    return patch.object(
+        process_windows, "os", SimpleNamespace(environ=values, path=os.path, pathsep=os.pathsep),
+    )
 
 
 @dataclass(frozen=True)
@@ -223,6 +231,68 @@ def _execution(
 
 
 class RunnerProcessPureTests(unittest.TestCase):
+    def test_posix_step_rechecks_deployment_after_preparation_before_process_creation(self):
+        from task_governance_tool import _verification_runner_process_posix as posix
+
+        request = _posix_request()
+        prepared = []
+
+        def prepare(*_):
+            prepared.append(True)
+            return ("/runtime/python3",), "/private"
+
+        def guard():
+            self.assertEqual(prepared, [True])
+            raise process.RunnerProcessError("runtime_unavailable")
+
+        with (patch.object(posix, "_prepare_step", side_effect=prepare),
+              patch.object(posix.subprocess, "Popen") as create,
+              process._bind_deployment_launch_guard(guard)):
+            execution = posix._execute_step(request, request.steps[0])
+        create.assert_not_called()
+        self.assertEqual((execution.result.outcome, execution.result.reason, execution.result.launch_state),
+                         ("blocked_prelaunch", "runtime_unavailable", "no_launch"))
+        self.assertIsNone(process._current_deployment_launch_guard())
+
+    def test_posix_matching_deployment_check_does_not_spend_the_step_timeout(self):
+        from task_governance_tool import _verification_runner_process_posix as posix
+
+        request = _posix_request(steps=(_step(timeout_seconds=1),))
+        now = [0.0]
+        child = SimpleNamespace(pid=1, returncode=None, stdout=BytesIO(), stderr=BytesIO())
+        drain = SimpleNamespace(failed=False, overflow=False, complete=True, poll=lambda: None)
+        guarded = False
+
+        @contextmanager
+        def guard():
+            nonlocal guarded
+            now[0] += 2.0
+            guarded = True
+            try:
+                yield
+            finally:
+                guarded = False
+
+        def popen(*args, **kwargs):
+            self.assertTrue(guarded)
+            return child
+
+        def poll(state):
+            self.assertFalse(guarded)
+            state.child.returncode = 0
+            state.cpu_time_ms = 1
+
+        with (patch.object(posix, "_prepare_step", return_value=(("/runtime/python3",), "/private")),
+              patch.object(posix, "time", SimpleNamespace(monotonic=lambda: now[0])),
+              patch.object(posix.subprocess, "Popen", side_effect=popen) as create,
+              patch.object(posix, "_DiscardingPipes", return_value=drain),
+              patch.object(posix, "_poll_root", side_effect=poll),
+              patch.object(posix, "_group_absent", return_value=True),
+              process._bind_deployment_launch_guard(guard)):
+            execution = posix._execute_step(request, request.steps[0])
+        create.assert_called_once()
+        self.assertEqual((execution.result.outcome, execution.result.reason), ("pass", None))
+
     def test_exact_closed_record_fields_and_single_entry(self):
         expected = {
             process.RunnerProcessRequestV1: (
@@ -325,7 +395,7 @@ class RunnerProcessPureTests(unittest.TestCase):
             (("HOME", "one"), ("HOME", "two")),
             (("HOME", "\ud800"),),
             (("HOME", "x" * 4097),),
-            tuple((f"KEY{index}", "value") for index in range(12)),
+            tuple((f"KEY{index}", "value") for index in range(13)),
         )
         for entries in invalid_environments:
             with self.subTest(entries=entries), self.assertRaises(
@@ -348,11 +418,11 @@ class RunnerProcessPureTests(unittest.TestCase):
         ) as prepare_windows:
             self.assertIs(process.run_process_request(request), expected_result)
             self.assertEqual(
-                process.build_clean_environment(request.scratch_root),
+                process.build_clean_environment(request.scratch_root, repo=request.materialized_root),
                 expected_environment,
             )
         run_windows.assert_called_once_with(request)
-        prepare_windows.assert_called_once_with(request.scratch_root)
+        prepare_windows.assert_called_once_with(request.scratch_root, repo=request.materialized_root)
 
         for platform in ("linux", "darwin"):
             with self.subTest(platform=platform), patch.object(
@@ -374,7 +444,7 @@ class RunnerProcessPureTests(unittest.TestCase):
                 self.assertIs(result, expected_result)
                 run_posix.assert_called_once_with(request)
                 self.assertEqual(
-                    process.build_clean_environment(request.scratch_root),
+                    process.build_clean_environment(request.scratch_root, repo=request.materialized_root),
                     expected_environment,
                 )
                 prepare_posix.assert_called_once_with(request.scratch_root)
@@ -698,6 +768,79 @@ class RunnerProcessPureTests(unittest.TestCase):
             entrypoint="pkg.check",
         )
         self.assertEqual(module.entrypoint, "pkg.check")
+
+    def test_windows_runner_exposes_one_physical_host_git_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            layout = _make_layout(root)
+            repo = root / "governed"
+            first = root / "Git cmd"
+            later = root / "other-git"
+            quoted = root / "quoted-git"
+            for directory in (repo, layout.target, first, later, quoted):
+                directory.mkdir(exist_ok=True)
+                (directory / "git.exe").write_bytes(b"fixture")
+            path = os.pathsep.join((
+                ".", str(repo), str(layout.target), str(root / "missing"),
+                f'"{quoted}"', f'"missing{os.pathsep}{quoted}"', str(first), str(later),
+            ))
+            environment = {"SystemRoot": str(layout.windows), "PATH": path, "GIT_TOKEN": "fixture"}
+            with (
+                patch.object(process_windows._win32, "verified_windows_directory", return_value=layout.windows),
+                patch.object(process_windows._win32, "is_local_drive", return_value=True),
+                _windows_environment(environment),
+            ):
+                original = dict(process_windows.build_clean_environment(layout.windows, layout.scratch))
+                with_git = dict(process_windows.prepare_clean_environment(layout.scratch, repo=repo))
+                self.assertEqual(with_git, {**original, "PATH": str(first)})
+                with patch.dict(environment, {"PATH": os.pathsep.join((str(repo), str(layout.target)))}):
+                    self.assertEqual(
+                        dict(process_windows.prepare_clean_environment(layout.scratch, repo=repo)),
+                        original,
+                    )
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows drive-path semantics")
+    def test_windows_git_lookup_skips_remote_drive_before_file_observation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            local_git = root / "local-git"
+            local_git.mkdir()
+            (local_git / "git.exe").write_bytes(b"fixture")
+            remote_root = "Z:\\" if root.anchor.casefold() != "z:\\" else "Y:\\"
+            remote_git = Path(remote_root) / "Git" / "cmd"
+            with (
+                _windows_environment({"PATH": os.pathsep.join((str(remote_git), str(local_git)))}),
+                patch.object(process_windows._win32, "is_local_drive", side_effect=(False, True)) as drive_type,
+                patch.object(process_windows, "_observe_physical_path", wraps=process_windows._observe_physical_path) as observe,
+            ):
+                selected = process_windows._host_git_directory(root / "repo", root / "attempt")
+            self.assertEqual(selected, local_git)
+            self.assertEqual([call.args[0] for call in drive_type.call_args_list], [remote_root, root.anchor])
+            observe.assert_called_once_with(local_git / "git.exe", directory=False)
+
+    def test_optional_git_probe_preserves_native_prelaunch_error_classification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            layout = _make_layout(root)
+            unavailable = win32.RunnerWin32Error("sandbox_unavailable")
+            with (
+                _windows_environment({"SystemRoot": str(layout.windows), "PATH": str(root / "git")}),
+                patch.object(process_windows._win32, "is_local_drive", side_effect=unavailable),
+                patch.object(process_windows._win32, "verified_windows_directory", side_effect=unavailable),
+                self.assertRaises(process.RunnerProcessError) as failure,
+            ):
+                process_windows.prepare_clean_environment(layout.scratch, repo=root / "repo")
+            self.assertEqual(failure.exception.code, "runtime_unavailable")
+
+    def test_windows_runner_rejects_a_path_list_as_its_git_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            layout = _make_layout(root)
+            request = _request(layout)
+            entries = request.clean_environment
+            entries = (*entries[:3], ("PATH", f"{root / 'one'};{root / 'two'}"), *entries[3:])
+            with self.assertRaises(process.RunnerProcessError):
+                process_windows._validate_clean_environment_shape(entries, layout.scratch)
 
     def test_request_and_environment_validation_is_exact(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -9,6 +9,13 @@
       },
       "kind": "observed_connection"
     },
+    "automatic_completion_repository.py": {
+      "attributes": {
+        "execute": 13,
+        "fetchone": 4
+      },
+      "kind": "observed_connection"
+    },
     "backup.py": {
       "attributes": {
         "execute": 1,
@@ -40,15 +47,30 @@
     },
     "completion_history_repository.py": {
       "attributes": {
-        "execute": 6,
-        "fetchall": 5,
-        "fetchone": 1
+        "execute": 8,
+        "fetchall": 6,
+        "fetchone": 2
       },
       "kind": "observed_connection"
     },
     "contracts.py": {
       "attributes": {
         "execute": 10,
+        "fetchone": 2
+      },
+      "kind": "observed_connection"
+    },
+    "delegated_verification.py": {
+      "attributes": {
+        "execute": 3
+      },
+      "kind": "non_sql_finalizer"
+    },
+    "delegated_verification_repository.py": {
+      "attributes": {
+        "execute": 14,
+        "executemany": 1,
+        "fetchall": 2,
         "fetchone": 2
       },
       "kind": "observed_connection"
@@ -76,9 +98,9 @@
     },
     "evidence_repository.py": {
       "attributes": {
-        "execute": 27,
+        "execute": 28,
         "fetchall": 9,
-        "fetchone": 9
+        "fetchone": 10
       },
       "kind": "observed_connection"
     },
@@ -103,6 +125,13 @@
       "attributes": {
         "execute": 1,
         "fetchone": 1
+      },
+      "kind": "observed_connection"
+    },
+    "prior_notice_repository.py": {
+      "attributes": {
+        "execute": 8,
+        "fetchone": 2
       },
       "kind": "observed_connection"
     },
@@ -139,9 +168,9 @@
     },
     "review_answer_repository.py": {
       "attributes": {
-        "execute": 54,
-        "fetchall": 7,
-        "fetchone": 35
+        "execute": 63,
+        "fetchall": 8,
+        "fetchone": 37
       },
       "kind": "observed_connection"
     },
@@ -163,10 +192,10 @@
     },
     "review_continuation_repository.py": {
       "attributes": {
-        "execute": 38,
+        "execute": 40,
         "fetchall": 4,
         "fetchmany": 1,
-        "fetchone": 16
+        "fetchone": 17
       },
       "kind": "observed_connection"
     },
@@ -214,6 +243,12 @@
         "fetchone": 9
       },
       "kind": "observed_connection"
+    },
+    "review_resume.py": {
+      "attributes": {
+        "execute": 1
+      },
+      "kind": "non_sql_finalizer"
     },
     "review_session_repository.py": {
       "attributes": {
@@ -276,9 +311,9 @@
     },
     "review_wait_runtime/review_wait_repository.py": {
       "attributes": {
-        "execute": 12,
+        "execute": 15,
         "fetchall": 3,
-        "fetchone": 1
+        "fetchone": 4
       },
       "kind": "observed_connection"
     },
@@ -288,6 +323,13 @@
         "fetchall": 4,
         "fetchmany": 4,
         "fetchone": 4
+      },
+      "kind": "observed_connection"
+    },
+    "runner_procedure_store.py": {
+      "attributes": {
+        "execute": 2,
+        "fetchone": 1
       },
       "kind": "observed_connection"
     },
@@ -304,6 +346,14 @@
         "execute": 27,
         "fetchall": 1,
         "fetchone": 9
+      },
+      "kind": "observed_connection"
+    },
+    "schema_integrated_subject.py": {
+      "attributes": {
+        "execute": 30,
+        "fetchall": 1,
+        "fetchone": 10
       },
       "kind": "observed_connection"
     },
@@ -397,6 +447,14 @@
       },
       "kind": "observed_connection"
     },
+    "schema_verification_procedures.py": {
+      "attributes": {
+        "execute": 25,
+        "fetchall": 1,
+        "fetchone": 7
+      },
+      "kind": "observed_connection"
+    },
     "schema_viewer_finding_index.py": {
       "attributes": {
         "execute": 27,
@@ -429,7 +487,8 @@
     },
     "sqlite_connection.py": {
       "attributes": {
-        "execute": 3
+        "execute": 4,
+        "fetchone": 1
       },
       "kind": "observed_connection"
     },
@@ -443,7 +502,7 @@
     },
     "storage.py": {
       "attributes": {
-        "execute": 428,
+        "execute": 429,
         "executescript": 2,
         "fetchall": 106,
         "fetchmany": 2,
@@ -486,7 +545,7 @@
     "usage_attribution_repository.py": {
       "attributes": {
         "execute": 33,
-        "fetchall": 1,
+        "fetchall": 2,
         "fetchone": 7
       },
       "kind": "observed_connection"
@@ -523,6 +582,22 @@
       },
       "kind": "observed_connection"
     },
+    "usage_integer_keys.py": {
+      "attributes": {
+        "execute": 4,
+        "fetchone": 3
+      },
+      "kind": "observed_connection"
+    },
+    "usage_integer_migration.py": {
+      "attributes": {
+        "execute": 16,
+        "executemany": 1,
+        "fetchmany": 1,
+        "fetchone": 2
+      },
+      "kind": "observed_connection"
+    },
     "usage_locator_admission.py": {
       "attributes": {
         "execute": 11,
@@ -546,6 +621,13 @@
       },
       "kind": "observed_connection"
     },
+    "usage_range_membership.py": {
+      "attributes": {
+        "execute": 3,
+        "executemany": 2
+      },
+      "kind": "observed_connection"
+    },
     "usage_reconciliation_baseline.py": {
       "attributes": {
         "execute": 6,
@@ -555,7 +637,7 @@
     },
     "usage_reconciliation_basis.py": {
       "attributes": {
-        "execute": 13,
+        "execute": 14,
         "executemany": 1,
         "fetchone": 7
       },
@@ -601,15 +683,15 @@
     },
     "usage_reconciliation_membership.py": {
       "attributes": {
-        "execute": 46,
-        "executemany": 9,
-        "fetchone": 17
+        "execute": 44,
+        "executemany": 8,
+        "fetchone": 16
       },
       "kind": "observed_connection"
     },
     "usage_reconciliation_overlays.py": {
       "attributes": {
-        "execute": 19,
+        "execute": 18,
         "executemany": 1,
         "fetchone": 9
       },
@@ -640,8 +722,8 @@
     },
     "usage_reconciliation_ranges.py": {
       "attributes": {
-        "execute": 11,
-        "executemany": 2,
+        "execute": 9,
+        "executemany": 1,
         "fetchone": 2
       },
       "kind": "observed_connection"
@@ -654,7 +736,7 @@
     },
     "usage_reconciliation_repository.py": {
       "attributes": {
-        "execute": 6,
+        "execute": 7,
         "executemany": 1,
         "fetchone": 1
       },
@@ -741,6 +823,14 @@
       },
       "kind": "observed_connection"
     },
+    "usage_unknown_membership.py": {
+      "attributes": {
+        "execute": 6,
+        "executemany": 2,
+        "fetchone": 1
+      },
+      "kind": "observed_connection"
+    },
     "usage_wait_repository.py": {
       "attributes": {
         "execute": 15,
@@ -749,11 +839,25 @@
       },
       "kind": "observed_connection"
     },
+    "verification_entry.py": {
+      "attributes": {
+        "execute": 1
+      },
+      "kind": "non_sql_finalizer"
+    },
+    "verification_procedure_repository.py": {
+      "attributes": {
+        "execute": 5,
+        "fetchone": 2
+      },
+      "kind": "observed_connection"
+    },
     "verification_receipt_repository.py": {
       "attributes": {
-        "execute": 4,
+        "execute": 7,
+        "fetchall": 1,
         "fetchmany": 2,
-        "fetchone": 1
+        "fetchone": 3
       },
       "kind": "observed_connection"
     },
@@ -771,9 +875,9 @@
     },
     "verification_runner_repository.py": {
       "attributes": {
-        "execute": 31,
-        "fetchall": 13,
-        "fetchone": 12
+        "execute": 41,
+        "fetchall": 16,
+        "fetchone": 14
       },
       "kind": "observed_connection"
     },
@@ -797,6 +901,15 @@
         "fetchall": 2,
         "fetchmany": 1,
         "fetchone": 2
+      },
+      "kind": "observed_connection"
+    },
+    "worker_review_repository.py": {
+      "attributes": {
+        "execute": 9,
+        "executemany": 1,
+        "fetchall": 2,
+        "fetchone": 1
       },
       "kind": "observed_connection"
     }

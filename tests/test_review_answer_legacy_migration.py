@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from unittest import mock
 
 from tests import test_review_answer_tracking_installed as tracking
 from tests import test_review_handoff_preparation as fixtures
@@ -25,10 +26,12 @@ class LegacyMigrationFixture(fixtures.PreparationFixture):
         self.task_id = self.task("Focused legacy migration verification")
         (self.root / "source.py").write_text("value = 2\n", encoding="utf-8")
         self.git("add", "source.py")
-        targeted = self.invoke(self.preparation_command, "--repo", str(self.root),
-            "--directory", "reviews/g1", "target", self.task_id, "--kind", "git_snapshot")
+        subject = ["--commit-message", "Update the staged fixture"] if self.preparation_command == "prepare-finalization" else []
+        prepare = self.invoke_legacy_integrated if subject else self.invoke
+        targeted = prepare(self.preparation_command, "--repo", str(self.root),
+            "--directory", "reviews/g1", *subject, "target", self.task_id, "--kind", "git_snapshot")
         self.assertEqual(targeted.returncode, 0, targeted.stdout or targeted.stderr)
-        prepared = self.invoke(self.preparation_command, "--repo", str(self.root),
+        prepared = prepare(self.preparation_command, "--repo", str(self.root),
             "--directory", "reviews/g1", "receipt", self.task_id, "--result", "pass",
             "--duration-ms", "1", "--scope-coverage", "full", "--expected-target-generation", "1")
         self.assertEqual(prepared.returncode, 0, prepared.stdout or prepared.stderr)
@@ -42,10 +45,10 @@ class LegacyMigrationFixture(fixtures.PreparationFixture):
     def review_environment(index=0):
         return {**os.environ, "CODEX_THREAD_ID": tracking.reviewer(index)}
 
-    def save_legacy(self, index, verdict="pass"):
+    def save_legacy(self, index, verdict="pass", *, slot=None):
         document = json.loads(self.initial_packet)["result_template"]
         document["receipts"] = [receipt("legacy-reviewer-" + str(index), verdict=verdict)]
-        path = self.initial["review_requests"][index - 1]["result_path"]
+        path = self.initial["review_requests"][(slot or index) - 1]["result_path"]
         result = self.invoke("save", "--repo", str(self.root),
             "--packet", self.initial["packet_path"], "--output", path,
             raw=encode(document), reviewer=index)
@@ -132,16 +135,61 @@ class LegacyMigrationInstalledTests(LegacyMigrationFixture):
         self.assertEqual(checked["reported_receipts"], report["reported_receipts"])
 
     def test_migrated_selected_answer_keeps_late_unselected_legacy_original(self):
+        from tests.test_delegated_registration_history import observe_installed_registration
+
         self.supplement(migrate=True, reviewers=(1,))
-        originals = self.save_legacy(2)
+        originals = self.save_legacy(2, slot=1)
         self.assertTrue(self.collect_public([tracking.arrival(1)], action="arm")["response"]["ok"])
         self.assert_collected(self.collect_public([tracking.arrival(1, revision=2)]), [1])
+        ownership = self.cli("task", "show", self.task_id)["task"]["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
         completed, report = self.finalize(self.task_id)
         self.assertEqual(completed.returncode, 0, report)
         self.assertEqual(report["status"], "completed", report)
         self.assertEqual({path: (self.root / path).read_bytes() for path in originals}, originals)
         self.assertEqual({row["reviewer_key"] for row in self.current_receipts()},
                          {tracking.reviewer(1), "legacy-reviewer-2"})
+        observed = observe_installed_registration(self, parent)
+        self.assertEqual(observed.state, "recorded", observed)
+        self.assertEqual([row.state for row in observed.rounds], ["not_started", "recorded"])
+        self.assertEqual(len(observed.rounds[-1].receipt_ids), 2)
+        wrong_slot = observe_installed_registration(self, parent, location_fault="initial_slot")
+        self.assertEqual((wrong_slot.state, wrong_slot.reason), ("unresolved", "registration_mismatch"))
+
+    def test_resume_reuses_publicly_submitted_mixed_batch_after_manual_publication(self):
+        from task_governance_tool import review_finalization
+        from tests.test_review_answer_installed_finalization import InstalledAnswerFinalizationTests
+
+        self.supplement(migrate=True, reviewers=(1,))
+        originals = self.save_legacy(2, slot=1)
+        self.assertTrue(self.collect_public([tracking.arrival(1)], action="arm")["response"]["ok"])
+        self.assert_collected(self.collect_public([tracking.arrival(1, revision=2)]), [1])
+        service = InstalledAnswerFinalizationTests.service(self, self.task_id)
+        intent = service.journal.read()
+        submitted = self.invoke("submit", "--repo", str(self.root), "--packet", self.handoff["packet_path"],
+                                "--", *intent.result_paths)
+        self.assertEqual(submitted.returncode, 0, submitted.stdout or submitted.stderr)
+        self.assertEqual(service.journal.read(), intent)
+        self.git("commit", "-m", "Publish the mixed-format reviewed tree")
+        revision = self.git("rev-parse", "HEAD").decode("ascii").strip()
+        reflog = self.git("reflog", "show", "--format=%H", "HEAD")
+        authorize = mock.Mock()
+        with (mock.patch.object(service.core, "register") as register,
+              mock.patch.object(service.core, "complete", wraps=service.core.complete) as complete,
+              mock.patch.object(review_finalization.git, "publish_candidate") as publish):
+            report = service.execute(resume_registered=True, authorize_unstarted_registration=authorize,
+                                     expected_resume_basis=review_finalization.resume_basis_digest(intent))
+        for writer in (authorize, register, publish):
+            writer.assert_not_called()
+        self.assertEqual(sum(not call.kwargs.get("check", False) for call in complete.call_args_list), 1)
+        self.assertEqual((report["status"], report["commit_id"]), ("completed", revision), report)
+        self.assertEqual(report["registered_receipt_ids"], report["observed_registered_receipt_ids"])
+        self.assertEqual(len(report["registered_receipt_ids"]), 2)
+        self.assertEqual({row["reviewer_key"] for row in self.current_receipts()},
+                         {tracking.reviewer(1), "legacy-reviewer-2"})
+        self.assertEqual(self.cli("task", "show", self.task_id)["completion_history"]["total"], 1)
+        self.assertEqual(self.git("reflog", "show", "--format=%H", "HEAD"), reflog)
+        self.assertEqual({path: (self.root / path).read_bytes() for path in originals}, originals)
 
     def test_missing_opt_in_or_declaration_cannot_publish_then_partial_arm_recovers(self):
         selected = [dict(session_id=tracking.reviewer(index), action="supplement",
@@ -203,6 +251,8 @@ class LegacyMigrationManualTests(LegacyMigrationFixture):
     preparation_command = "prepare"
 
     def test_manual_migration_keeps_old_original_and_completes(self):
+        from tests.test_delegated_registration_history import observe_installed_registration
+
         originals = self.save_legacy(2)
         self.supplement(migrate=True, reviewers=(1,))
         self.assertEqual(self.handoff["route"], "manual")
@@ -214,6 +264,18 @@ class LegacyMigrationManualTests(LegacyMigrationFixture):
         self.assertEqual(submitted.returncode, 0, submitted.stdout or submitted.stderr)
         self.assertEqual(len(self.current_receipts()), 2)
         self.assertEqual({path: (self.root / path).read_bytes() for path in originals}, originals)
+        ownership = self.cli("task", "show", self.task_id)["task"]["ownership"]
+        parent = ownership["owner_session_id"] or ownership["completion_session_id"]
+        observed = observe_installed_registration(self, parent)
+        self.assertEqual(observed.state, "recorded", observed)
+        self.assertEqual(len(observed.rounds[-1].receipt_ids), 2)
+        for path in originals:
+            (self.root / path).unlink()
+        missing = observe_installed_registration(self, parent)
+        self.assertEqual((missing.state, missing.reason), ("unresolved", "registration_mismatch"))
+        self.assertEqual(missing.native_receipt_ids, observed.native_receipt_ids)
+        for path, raw in originals.items():
+            (self.root / path).write_bytes(raw)
         self.git("commit", "-m", "Complete explicit legacy migration fixture")
         revision = self.git("rev-parse", "HEAD").decode().strip()
         self.cli("task", "complete", self.task_id, "--verification-complete", "--review-complete",

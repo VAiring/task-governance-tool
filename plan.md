@@ -102,6 +102,13 @@ gates. It is not the product contract, execution ledger, or evidence store:
   integrated host verification. [Review/completion](docs/review-completion-specification.md#host-owned-review-waiting)
   owns these boundaries. Importing, testing or enabling local policy alone
   does not configure, trust or connect a host controller.
+- Under the [conditional reviewer chat plan](docs/automatic-completion-redesign-plan.md#reviewer-archive),
+  reviewers launched by Taskgov must perform their own review without
+  delegating to subagents. Withdrawal may interrupt a dedicated review turn
+  when doing so preserves required answers and registration. Archiving after
+  closure is independent of review eligibility, completion and notification.
+  This plan grants no permission to change host settings, interrupt live
+  reviews or archive chats.
 - Durable project identity is separate from mutable filesystem binding. A path
   mismatch is not move/copy/fork intent; only explicit setup confirmation may
   advance a binding.
@@ -163,12 +170,14 @@ gates. It is not the product contract, execution ledger, or evidence store:
   Runner-process selection owned by `tools/test_lanes.py` on Ubuntu 24.04 x86-64
   and macOS 15 Apple Silicon with
   Python 3.12. It retains complete discovery and lane validation before
-  selection. Both hosts also select existing physical-install, Task completion,
-  Evidence, Viewer, Backup, and representative recovery integration tests by
+  selection. Both hosts also select physical-install, Task folder parent
+  substitution, Task completion, Evidence, Viewer, Backup, and recovery tests by
   exact identity through the same entry. Published support remains with the
   release/install contract; Runner preparation follows its current
   [design](docs/runner-execution-design.md#typed-process-value-boundary), and
   private process tests follow their [execution owner](docs/runner-execution-design.md#private-posix-process-execution).
+  The isolated [Runner candidate](docs/runner-execution-design.md#conditional-runner-execution-design)
+  also runs its native argument and budget comparisons on both hosts.
   Both hosts additionally select the public Runner-to-completion/Evidence module
   and the portable state-separation record, resolver and explicit setup
   cutover/retry modules,
@@ -181,6 +190,13 @@ gates. It is not the product contract, execution ledger, or evidence store:
   without the Windows full matrix or release-candidate gate. It is an explicit
   platform-check route, never a substitute for full candidate qualification.
   The platform-only selection takes precedence over other manual selections.
+- Manual `r3_only=true` takes precedence over both Windows diagnostics. It
+  runs policy and the isolated Runner's focused checks on the same Ubuntu
+  and macOS hosts with Python 3.12. Require the fixed native argument,
+  process, budget, cleanup and CI checks to pass in full on each host.
+  Compare both results with the selected verification commit and its tree
+  in one workflow attempt. Reconcile an uncertain dispatch before any
+  further request. This route skips Windows suites and the release gate.
 - Manual `serial_diagnostic=true` keeps the ordered single-process `all` on
   each version for diagnosis, including cross-shard order dependencies. It
   takes precedence over `compare_shards=true`, which measures the six shards.
@@ -304,6 +320,42 @@ leaf, network/live-model action, or target mutation. Gate integration adds only
 the closed `verification_route` and nullable `blocking_code` fields to the
 existing target-set JSON success response, so the Skill selects the branch
 without inference or a second `task show`.
+
+### Conditional Review And Verification Restart
+
+The [redesign](docs/automatic-completion-redesign-plan.md#restart) aims to make
+it easy to restart work at any stage. The working LLM manages progress and chooses
+how to resume within existing permissions. The user decides requirements,
+design, quality and approvals. Taskgov is responsible for safe execution and
+evidence integrity. [Maintainability criteria](docs/automatic-completion-redesign-plan.md#maintainability)
+require removing unnecessary barriers to restarting and reusing existing stop
+and cleanup mechanisms. Assess any major recovery mechanism separately.
+An unknown verification verdict cannot
+qualify as a pass. Once prior execution and cleanup are settled, the verdict
+alone does not prevent a fresh request. The [restart tests](docs/automatic-completion-redesign-plan.md#restart-tests)
+cover both blocking conflicts and successful recovery.
+
+Of the three deferred Tasks, only the [registered supplement repair](docs/automatic-completion-redesign-plan.md#supplement-first)
+moves ahead of R1 resumption. Its independent completion
+and separately authorized limited deployment must be confirmed first.
+The [two remaining earlier Tasks](docs/automatic-completion-redesign-plan.md#deferred-work)
+retain their post-cutover order. This decision grants no runtime or Task changes.
+
+### Conditional Runner Redesign
+
+The [revised D plan](docs/automatic-completion-redesign-plan.md#runner-redesign)
+places R1–R4 before shared admission. A single explicit project Runner choice
+covers automation. Each Task uses its approved database procedure and a
+separate setting that identifies the applicable basis. The Runner builds
+one in-memory Plan per execution. Manual selection and evidence requirements
+remain in force. A run reaching the internal 30-minute limit is incomplete.
+Keep the separate [OS CPU protection](docs/runner-execution-specification.md#run-limits-and-results).
+Reuse of a legacy procedure requires [explicit reapproval](docs/task-operation-specification.md#conditional-procedure-approval)
+of its stored steps under the new limits at next use.
+The [migration and activation gates](docs/automatic-completion-redesign-plan.md#migration)
+apply before adoption. The active Plan and Setup contracts continue to govern
+the running version, including verification of its replacement. The plan
+grants no permission to remove entries from the current Plan.
 
 <a id="runner-plan-authoring"></a>
 
@@ -536,6 +588,13 @@ copy live Task progress into this section.
 These items are not implementation authority. Each needs a separately approved
 contract and execution unit.
 
+- Cross-call reuse of settled historical admission is explicitly deferred.
+  The adopted boundary is schema40 batching within one connection and read
+  snapshot, retaining full historical reconciliation and the fresh final check.
+  The [S2 decision](docs/investigations/delegated-verification-redesign-2026-12-05/design.md)
+  owns the native/physical continuity gap, retained experiment references and
+  conditions for reconsideration. No schema41 migration, persistent proof cache,
+  additional rights or always-running observer is activated by this decision.
 - Decide separately whether to approve the still-proposed verification-
   guardrail successor inventory before reconsidering that Skill-only guidance.
 - Decide whether later product scope should add project-profile detection,

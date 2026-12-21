@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -76,7 +76,25 @@ REVIEW_FOCUS = (
     "state-transition and completion-gate integrity",
     "privacy and target-project safety",
     "verification sufficiency and regression risk",
+    "performance as input or history grows: trace repeated reads, validation and full scans in the changed operation",
 )
+# Retain this exact focus for preparations that already bind it to a request.
+SNAPSHOT_EXPORT_FOCUS = (
+    "If the fixed reader or live Git is inaccessible, read the saved Packet and the "
+    "owner-supplied ../material.json relative to its directory, when available. "
+    "Independently verify the Task and generation, base commit and tree, stage-0 "
+    "fingerprint, complete changed paths, diffs and required source blobs. Report "
+    "inaccessible live evidence. A confirmed mismatch or insufficient material precludes PASS."
+)
+
+
+def snapshot_export_packet_digest(packet, packet_digest):
+    """An issued Packet opts into the export instructions when it carries this focus."""
+    if packet["review_target"]["kind"] == "git_snapshot" and SNAPSHOT_EXPORT_FOCUS in packet["review_focus"]:
+        return packet_digest
+    return None
+
+
 TARGET_INSPECTION_FOCUS = {
     "git_snapshot": (
         "Exact target: inspect only the matching stage-0 index against "
@@ -166,11 +184,13 @@ def _read_basis(
     runner_selection=None,
     continuation_id=None,
 ) -> ReviewPacketBasis:
+    from .review_wait_runtime.review_wait_repository import review_read
+
     try:
         manager = (
             nullcontext(connection)
             if connection is not None
-            else closing(connect_initialized_readonly(target, operation_local=True))
+            else review_read(connect_initialized_readonly(target, operation_local=True))
         )
         with manager as active_connection:
             stored = read_internal_task(
@@ -311,6 +331,7 @@ def _read_basis(
                 review_target["value"],
                 review_target["base_revision"],
                 review_target["generation"],
+                stored.get("review_target_artifact_manifest_id"),
             )
             session_context = None
             if current_schema_version(active_connection) >= 25:
@@ -327,7 +348,7 @@ def _read_basis(
                     # A new pending round cannot race Packet construction even
                     # though Task material and target generation stay unchanged.
                     stability_token += (json.dumps(continued_context, sort_keys=True, separators=(",", ":")),)
-            return ReviewPacketBasis(
+            packet_basis = ReviewPacketBasis(
                 task=task,
                 contract=contract,
                 review_target=review_target,
@@ -343,6 +364,10 @@ def _read_basis(
                     row_to_show_task(stored), current_contract["revision"],
                 ),
             )
+            if include_verification and session_context is not None:
+                from .review_finalization_capture import record_packet_proof
+                record_packet_proof(active_connection, target, stored, ownership, packet_basis, runner_selection)
+            return packet_basis
     except ReviewPacketError:
         raise
     except StorageError as exc:
@@ -428,6 +453,7 @@ def _observe_git_commit(
         )
         _, parents = parse_commit_tree_and_parents(
             commit_payload,
+            object_id_length=len(canonical_commit),
             code="invalid_review_evidence",
             field="review_target_value",
             message="Git review target topology is unsupported",
@@ -556,8 +582,13 @@ def prepare_review_packet(
     verification_receipt_id: Any = None,
     expected_binding: Any = None,
     _continuation_id: str | None = None,
+    require_observed_git: bool = False,
+    _runner_selection=None,
+    _observe_local_basis=None,
 ) -> dict[str, Any]:
     normalized_task_id = validate_task_id(task_id)
+    if _runner_selection is not None and (expected_binding is None or not require_observed_git):
+        raise packet_error("invalid_review_evidence", "invalid review preparation binding")
     if expected_binding is not None and (
         not isinstance(expected_binding, str)
         or DIFF_FINGERPRINT.fullmatch(expected_binding) is None
@@ -583,11 +614,13 @@ def prepare_review_packet(
 
     # Reuse the existing no-launch selector outside SQLite, only for a live
     # Runner target. Its current-basis check is repeated by the evidence reader.
-    runner_selection = None
-    if (basis.internal_task.get("status") != "done"
+    runner_selection = _runner_selection
+    if (runner_selection is None and basis.internal_task.get("status") != "done"
             and basis.internal_task.get("review_target_runner_basis_version") == 2):
         from task_governance_tool.verification_runner_selection import select_current_verification_runner_basis
-        runner_selection = select_current_verification_runner_basis(target, task=basis.internal_task)
+        runner_selection = select_current_verification_runner_basis(
+            target, task=basis.internal_task, require_observed_git=require_observed_git,
+        )
 
     observation_error: ReviewPacketError | None = None
     changed_paths_available = False
@@ -619,6 +652,8 @@ def prepare_review_packet(
         )
     if observation_error is not None:
         raise observation_error
+    if _observe_local_basis is not None:
+        _observe_local_basis(current, runner_selection)
 
     changed_paths, changed_paths_total, changed_paths_truncated = (
         project_changed_paths(raw_paths)
@@ -640,6 +675,7 @@ def prepare_review_packet(
         "changed_paths_truncated": changed_paths_truncated,
         "review_focus": [
             *REVIEW_FOCUS,
+            *([SNAPSHOT_EXPORT_FOCUS] if basis.review_target["kind"] == "git_snapshot" else []),
             TARGET_INSPECTION_FOCUS[basis.review_target["kind"]],
         ],
         "required_output": list(REQUIRED_OUTPUT),

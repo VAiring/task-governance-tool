@@ -7,6 +7,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import unittest
@@ -36,6 +37,71 @@ CI_LANE_INVOCATION = (
     '--expected-python "${{ matrix.python-version }}"'
 )
 CI_PLATFORM_SMOKE_INVOCATION = "python tools/test_lanes.py --repo . --platform-smoke"
+CI_R3_PLATFORM_INVOCATION = "python tools/test_lanes.py --repo . --r3-platform"
+
+# Pin the accepted R3 cases individually so dropping a method from a
+# still-present module cannot silently narrow the two platform runs.
+R3_PLATFORM_TEST_IDS = (
+    "test_os_runner_process.PosixRunnerProcessTests.test_actual_sigxcpu_is_resource_exceeded",
+    "test_os_runner_process.PosixRunnerProcessTests.test_cancellation_stops_a_ready_root",
+    "test_os_runner_process.PosixRunnerProcessTests.test_cancellation_stops_the_ordinary_group_and_reaps_child",
+    "test_os_runner_process.PosixRunnerProcessTests.test_inheritable_parent_descriptor_is_not_passed_to_target",
+    "test_os_runner_process.PosixRunnerProcessTests.test_nonzero_and_output_cap_keep_only_closed_results",
+    "test_os_runner_process.PosixRunnerProcessTests.test_parent_waits_and_reaps_ordinary_child",
+    "test_os_runner_process.PosixRunnerProcessTests.test_prelaunch_cancellation_acquires_no_process_result",
+    "test_os_runner_process.PosixRunnerProcessTests.test_root_success_waits_for_ordinary_child_to_finish",
+    "test_os_runner_process.PosixRunnerProcessTests.test_script_and_module_keep_fixed_argv_cwd_environment_and_limits",
+    "test_os_runner_process.PosixRunnerProcessTests.test_steps_stop_on_first_failure_and_aggregate_only_executed_prefix",
+    "test_os_runner_process.PosixRunnerProcessTests.test_wall_timeout_stops_a_waiting_root",
+    "test_os_runner_process_failures.PosixAdmissionFailureTests.test_physical_admission_rejects_owned_executable_changed_env_and_missing_entry",
+    "test_os_runner_process_failures.PosixAdmissionFailureTests.test_wrong_native_host_policy_or_non_native_paths_are_rejected",
+    "test_os_runner_process_failures.PosixRequestFailureTests.test_cancel_observer_interruption_is_not_success",
+    "test_os_runner_process_failures.PosixRequestFailureTests.test_cancellation_before_and_between_steps_never_launches_the_next_step",
+    "test_os_runner_process_failures.PosixRequestFailureTests.test_each_launched_nonpass_stops_before_the_next_step",
+    "test_os_runner_process_failures.PosixRequestFailureTests.test_prelaunch_failure_is_empty_but_later_failure_keeps_exact_prefix",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_drain_failure_is_nonpass_even_when_closure_proves_discard",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_loop_interruption_and_unmeasured_cpu_never_become_pass",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_other_group_probe_errors_remain_sanitized_failures",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_persistent_permission_error_exhausts_bounds_without_process_zero",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_process_zero_or_pipe_closure_uncertainty_cannot_pass",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_root_success_requires_fresh_absence_after_transient_probe_errors",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_setup_and_proven_creation_failure_are_no_launch",
+    "test_os_runner_process_failures.PosixStepFailureTests.test_unproved_creation_interruption_is_launched_cleanup_failure",
+    "test_os_runner_process_failures.PosixSyscallFailureTests.test_only_cpu_signal_is_a_cpu_limit_not_an_unknown_sigkill",
+    "test_os_runner_process_failures.PosixSyscallFailureTests.test_pipe_drain_bounds_counts_discards_bytes_and_reports_read_failure",
+    "test_os_runner_process_failures.PosixSyscallFailureTests.test_retirement_interruption_never_proves_process_zero",
+    "test_os_runner_process_failures.PosixSyscallFailureTests.test_root_wait_accounting_uses_user_cpu_not_system_cpu",
+    "test_os_runner_process_failures.PosixSyscallFailureTests.test_wait_failure_and_invalid_cpu_are_sanitized_and_unmeasured",
+    "test_release_contract.ReleaseContractCheckerTests.test_ci_initial_platform_and_full_candidate_boundaries_fail_closed",
+    "test_release_contract.ReleaseContractCheckerTests.test_ci_policy_wiring_event_and_candidate_drift_fail",
+    "test_release_contract.ReleaseContractCheckerTests.test_manual_shard_comparison_keeps_matrix_history_reports_and_candidate_isolation",
+    "test_release_contract.ReleaseContractCheckerTests.test_r3_dispatch_isolated",
+    "test_runner_native_candidate.NativeArgumentTests.test_native_child_receives_ordered_literals_and_fixed_limits",
+    "test_runner_native_candidate.NativeArgumentTests.test_only_candidate_policy_takes_literal_steps_without_time_overrides",
+    "test_runner_native_candidate.NativeArgumentTests.test_posix_final_bytes_and_pointer_slots_include_empty_args_and_environment",
+    "test_runner_native_candidate.NativeArgumentTests.test_posix_overflow_in_later_step_blocks_request_before_first_creation",
+    "test_runner_native_candidate.NativeArgumentTests.test_windows_final_utf16_bound_including_paths_and_empty_quoted_args",
+    "test_runner_native_candidate.NativeBudgetTests.test_cpu_exhaustion_differs_from_wall_and_unattributed_kill",
+    "test_runner_native_candidate.NativeBudgetTests.test_cumulative_budget_charges_descendants_without_per_step_rounding",
+    "test_runner_native_candidate.NativeBudgetTests.test_failed_exit_observation_at_cumulative_deadline_preserves_timeout",
+    "test_runner_native_candidate.NativeBudgetTests.test_next_launch_denial_cannot_relabel_an_earlier_launch",
+    "test_runner_native_candidate.NativeBudgetTests.test_timeout_cannot_clear_an_unproved_retirement",
+    "test_runner_native_candidate.NativeBudgetTests.test_unbound_guard_and_withdrawal_immediately_after_creation",
+    "test_runner_native_candidate.NativeBudgetTests.test_windows_completed_job_limit_survives_drain_failure",
+    "test_runner_native_candidate.NativeBudgetTests.test_windows_native_cleanup_failure_preserves_creation_and_job_observation",
+    "test_runner_native_candidate.NativeCreationTests.test_cancellation_during_final_confirmation_prevents_creation",
+    "test_runner_native_candidate.NativeCreationTests.test_creation_reports_the_service_refusal_independently_of_native_accounting",
+    "test_runner_native_candidate.NativeCreationTests.test_deployment_change_during_authorization_prevents_creation",
+    "test_runner_native_candidate.NativeCreationTests.test_interruption_during_final_confirmation_preserves_only_prior_launches",
+    "test_runner_native_candidate.NativeCreationTests.test_posix_interruption_before_and_after_receiving_child",
+    "test_runner_native_candidate.NativeCreationTests.test_refusal_precedes_native_setup_and_preserves_earlier_launch",
+    "test_runner_native_candidate.NativeCreationTests.test_windows_interruption_and_post_creation_failure_are_distinct",
+    "test_skill_self_containment.SkillSelfContainmentTests.test_ci_uses_the_shared_release_checker_and_keeps_runtime_smokes",
+    "test_test_lanes.TestLanePolicyTests.test_r3_platform_cli",
+    "test_test_lanes.TestLanePolicyTests.test_r3_platform_outcomes",
+    "test_test_lanes.TestLanePolicyTests.test_r3_platform_selection",
+)
+
 PLATFORM_SMOKE_MODULES = (
     "test_async_backup_mcp_process",
     "test_async_backup_opportunity",
@@ -47,6 +113,7 @@ PLATFORM_SMOKE_MODULES = (
     "test_os_runner_preparation",
     "test_os_runner_process",
     "test_os_runner_process_failures",
+    "test_runner_native_candidate",
     "test_setup_state_separation",
     "test_state_resolver",
     "test_state_separation",
@@ -79,6 +146,10 @@ PLATFORM_ORDINARY_TEST_IDS = (
     "test_current_v1_null_bundles_and_report_consumer_are_consistent",
     "test_setup.SetupCommandTests."
     "test_git_project_requires_effective_canonical_state_ignore",
+    "test_task_work_folders.WorkFolderBoundaryTests."
+    "test_parent_substitution_at_mkdir_cannot_redirect_creation",
+    "test_task_work_folders.WorkFolderBoundaryTests."
+    "test_posix_work_root_stays_bound_to_the_pinned_project",
     "test_setup_recovery.SetupManagedBackupRecoveryTests."
     "test_setup_preview_and_write_restore_current_managed_generation",
     "test_setup_recovery.SetupManagedBackupRecoveryTests."
@@ -111,6 +182,8 @@ MANUAL_TIMING_QUALIFICATION_TEST_IDS = (
 # validation until this repository policy is reviewed and updated.
 LANE_MODULES: dict[str, tuple[str, ...]] = {
     "fast": (
+        "test_automatic_completion_destination",
+        "test_automatic_completion_repository",
         "test_checkpoint_cli",
         "test_checkpoints",
         "test_cli_envelope",
@@ -179,7 +252,9 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_wait_continuation_transition",
         "test_review_wait_request_continuation",
         "test_review_workspace",
+        "test_runner_procedure_input",
         "test_runner_query_scaling",
+        "test_runner_terminal_contention",
         "test_selection",
         "test_sequential_transitions",
         "test_session_identity",
@@ -220,6 +295,9 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_usage_evidence_repository",
         "test_usage_incremental",
         "test_usage_incremental_lifecycle",
+        "test_usage_integer_keys",
+        "test_usage_integer_ranges",
+        "test_usage_integer_unknown",
         "test_usage_legacy_review_attribution",
         "test_usage_lifecycle",
         "test_usage_locator_admission",
@@ -276,6 +354,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_backup_validation",
         "test_backup_validation_reuse",
         "test_collected_finding_mutations",
+        "test_collection_task_index_migration",
         "test_completion_cycle_activation",
         "test_completion_cycle_history",
         "test_completion_review_scope",
@@ -286,11 +365,18 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_debug_log_entry",
         "test_debug_log_metrics",
         "test_debug_log_processing",
+        "test_delegated_finalization",
+        "test_delegated_registration_history",
+        "test_delegated_verification",
+        "test_delegated_verification_host",
+        "test_delegated_verification_integration",
+        "test_delegated_verification_runner",
         "test_doctor",
         "test_evidence_incremental_publication",
         "test_evidence_projection_capture",
         "test_evidence_source_index_migration",
         "test_evidence_source_lookup_scaling",
+        "test_integrated_subject_migration",
         "test_integrity_consumer_closure",
         "test_legacy_cleanup_pending",
         "test_live_read_consistency",
@@ -330,7 +416,10 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_m243c_runner_gate",
         "test_m244a_runner_acceptance",
         "test_m244b_legacy_fresh_acceptance",
+        "test_manual_capture_transition",
+        "test_manual_review_settlement",
         "test_operation_admission",
+        "test_original_runner_origin",
         "test_os_artifact_operations",
         "test_os_runner_gate",
         "test_os_runner_preparation",
@@ -373,6 +462,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_continuation_registration",
         "test_review_continuation_retirement",
         "test_review_continuation_snapshot",
+        "test_review_effect_scope",
         "test_review_finalization",
         "test_review_finalization_continuation",
         "test_review_finalization_restore",
@@ -415,8 +505,15 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_review_wait_tracking_observation",
         "test_routine_backup",
         "test_runner_application",
+        "test_runner_choice",
+        "test_runner_execution_choice",
+        "test_runner_execution_service",
         "test_runner_inventory_scope",
         "test_runner_lookup_migration",
+        "test_runner_native_candidate",
+        "test_runner_procedure_edit",
+        "test_runner_procedure_store",
+        "test_runner_provenance_candidate",
         "test_schema_admission_reuse",
         "test_session_slot_index_migration",
         "test_session_slot_migration",
@@ -434,6 +531,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_sqlite_file_access",
         "test_sqlite_observation_coverage",
         "test_sqlite_sql_trace",
+        "test_state_file_creation",
         "test_state_resolver",
         "test_state_resolver_validation_reuse",
         "test_state_separation",
@@ -443,10 +541,14 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_task_ownership_install",
         "test_task_ownership_migration",
         "test_task_ownership_runner",
+        "test_task_work_folder_registration",
+        "test_task_work_folders",
         "test_usage_attribution_install",
         "test_usage_continuation_install",
         "test_usage_evidence_install",
         "test_usage_hook_setup",
+        "test_usage_integer_comparison",
+        "test_usage_integer_migration",
         "test_usage_legacy_review_repository",
         "test_usage_lifecycle_install",
         "test_usage_normal_output",
@@ -457,6 +559,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_usage_wait_install",
         "test_verification_declaration",
         "test_verification_declaration_migration",
+        "test_verification_procedure",
         "test_verification_receipts",
         "test_verification_results",
         "test_viewer_capture_admission",
@@ -470,6 +573,10 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_viewer_review_inventory",
         "test_viewer_snapshot",
         "test_viewer_targeted_admission",
+        "test_worker_review_app_server",
+        "test_worker_review_flow",
+        "test_worker_review_repository",
+        "test_worker_reviewer_host",
         "test_write_contention",
     ),
     "release": (
@@ -486,6 +593,7 @@ LANE_MODULES: dict[str, tuple[str, ...]] = {
         "test_migration_acceptance",
         "test_migration_history_validation",
         "test_release_contract",
+        "test_runner_redesign_contract",
         "test_self_status",
         "test_skill_self_containment",
         "test_test_lanes",
@@ -795,6 +903,48 @@ def platform_smoke_suite(
     )
 
 
+def r3_platform_suite(inventory: DiscoveredTests) -> unittest.TestSuite:
+    """Select the fixed R3 cases from validated standard discovery, in order."""
+    required = frozenset(R3_PLATFORM_TEST_IDS)
+    cases = [case for case in inventory.cases if case.id() in required]
+    if (not required or len(required) != len(R3_PLATFORM_TEST_IDS)
+            or tuple(test.id() for test in cases) != R3_PLATFORM_TEST_IDS):
+        raise TestLaneError("r3_platform_invalid")
+    return unittest.TestSuite(cases)
+
+
+class _R3Result(unittest.TextTestResult):
+    """Keep successful IDs separate from skips and expected failures."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.started = []
+        self.passed = []
+
+    def startTest(self, test):
+        self.started.append(test.id())
+        super().startTest(test)
+
+    def addSuccess(self, test):
+        self.passed.append(test.id())
+        super().addSuccess(test)
+
+
+def _run_r3_platform(suite: unittest.TestSuite) -> int:
+    expected = [test.id() for test in _flatten_suite(suite)]
+    if not expected or len(expected) != len(set(expected)):
+        raise TestLaneError("r3_platform_invalid")
+    with isolated_cli_caller():
+        result = unittest.TextTestRunner(verbosity=2, resultclass=_R3Result).run(suite)
+    if not result.wasSuccessful():
+        return 1
+    if (result.shouldStop or result.skipped or result.expectedFailures
+            or result.started != expected or result.passed != expected):
+        raise TestLaneError("r3_platform_incomplete")
+    print(json.dumps({"r3_platform_passed": result.passed}, separators=(",", ":")))
+    return 0
+
+
 def validate_ci_policy() -> None:
     """Fail closed when the repository CI policy loses its exact coverage."""
 
@@ -869,6 +1019,23 @@ def validate_ci_selection(
         raise TestLaneError("ci_runtime_mismatch")
 
 
+@contextmanager
+def isolated_cli_caller():
+    """Model one caller for disposable CLI fixtures; restore the caller's environment."""
+    # Missing/malformed/cross-session tests override or remove this value
+    # explicitly. This is test setup, never production Runner authentication.
+    key = "CODEX_THREAD_ID"
+    previous = os.environ.get(key)
+    os.environ[key] = "00000000-0000-4000-8000-000000000001"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate or run deterministic repository test lanes."
@@ -879,6 +1046,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--lane", choices=(*BASE_LANES, ALL_LANE))
     mode.add_argument("--matrix-event", choices=CI_EVENTS)
     mode.add_argument("--platform-smoke", action="store_true")
+    mode.add_argument("--r3-platform", action="store_true")
     parser.add_argument("--ci-event", choices=CI_EVENTS)
     parser.add_argument("--expected-python", choices=CI_PYTHON_VERSIONS)
     return parser
@@ -915,8 +1083,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if (args.ci_event is None) != (args.expected_python is None):
             raise TestLaneError("test_lane_arguments_invalid")
-        if (args.check or args.platform_smoke) and args.ci_event is not None:
+        if (args.check or args.platform_smoke or args.r3_platform) and args.ci_event is not None:
             raise TestLaneError("test_lane_arguments_invalid")
+        if args.r3_platform and (sys.platform not in PLATFORM_RUNNER_GATE_HOSTS or sys.version_info[:2] != (3, 12)):
+            raise TestLaneError("r3_platform_host_invalid")
         if args.lane is not None and args.ci_event is not None:
             validate_ci_selection(
                 event=args.ci_event,
@@ -929,6 +1099,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_check(inventory.plan)
             return 0
 
+        if args.r3_platform:
+            return _run_r3_platform(r3_platform_suite(inventory))
         if args.platform_smoke:
             suite = platform_smoke_suite(inventory)
             expected_count = suite.countTestCases()
@@ -945,10 +1117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_count = len(selected_ids)
             label = f"test lane: {lane} ({expected_count} tests)"
         print(label, file=sys.stderr)
-        # Ordinary isolated CLI fixtures model one valid Codex caller, including
-        # child processes on CI hosts. Missing/malformed/cross-session tests
-        # override or remove this value explicitly; product admission is unchanged.
-        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000001"}):
+        with isolated_cli_caller():
             result = unittest.TextTestRunner(verbosity=1).run(suite)
         if not result.wasSuccessful():
             return 1

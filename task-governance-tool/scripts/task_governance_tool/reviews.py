@@ -434,14 +434,18 @@ def persist_prepared_review_target_capture(
         caller=caller, ownership=ownership,
     )
     reject_concurrent_review_basis_change(observed_task, task)
+    generation = next_review_target_generation(task)
+    from .review_finalization_capture import require_expected_capture
+    require_expected_capture(database_target, task, ownership, caller, observation, generation)
     return _persist_review_target_capture(
         connection,
         project,
         task,
         observation=observation,
-        generation=next_review_target_generation(task),
+        generation=generation,
         now=now or utc_now(),
         runner_basis_version=runner_basis_version,
+        database_target=database_target,
         caller=caller,
     )
 
@@ -455,6 +459,7 @@ def _persist_review_target_capture(
     generation: int,
     now: str,
     runner_basis_version: int = 0,
+    database_target: DatabaseTarget | None = None,
     caller: CallerIdentity = CallerIdentity(None),
 ) -> ReviewTargetResult:
     """Persist one complete schema-v18 target capture in the active writer."""
@@ -511,7 +516,10 @@ def _persist_review_target_capture(
             verification_criterion_id=criteria.get("verification"),
         )
         manifest = build_artifact_manifest(observation, binding)
+        from .review_effect_scope import mark_target_capture
+        mark_target_capture(database_target, task, generation)
         manifest_id = generate_review_id("tg_artifact_manifest")
+        from .review_finalization_capture import captured_subject_reference
         manifest_row = {
             "artifact_manifest_id": manifest_id,
             "project_id": project.project_id,
@@ -547,10 +555,16 @@ def _persist_review_target_capture(
             }
             for entry in manifest.entries
         )
+        capture_reference = captured_subject_reference(database_target, manifest_id)
+        if (capture_reference is None and runner_basis_version == 0
+                and binding.verification_criterion_id is not None):
+            from .review_capture_origin import manual_capture_reference
+            capture_reference = manual_capture_reference(manifest_row)
         persist_artifact_manifest_locked(
             connection,
             manifest=manifest_row,
             entries=entry_rows,
+            integrated_subject_reference=capture_reference,
         )
         source_projection = (
             {
@@ -1621,6 +1635,19 @@ def _read_owned_review_finding(
 FINDING_RESOLUTION_BATCH_LIMIT = 64
 
 
+def read_finding_effect_basis(connection, project_id, finding_id):
+    """Locate the immutable Task and target generation of a Finding's Receipt."""
+    finding_id = validate_text("review_finding_id", finding_id, required=True, limit=128)
+    row = _read_owned_review_finding(connection, finding_id=finding_id, project_id=project_id)
+    if row is None:
+        raise TaskRepositoryError("not_found", "review finding was not found")
+    receipt = _read_unique_owned_review_receipt(connection, project_id=project_id,
+        task_id=row["task_id"], receipt_id=row["review_receipt_id"])
+    if receipt is None:
+        raise StorageError("evidence_ledger_inconsistent", "stored evidence ledger is inconsistent")
+    return row["task_id"], receipt["target_generation"]
+
+
 def resolve_review_findings(
     connection: sqlite3.Connection,
     project: ProjectIdentity,
@@ -2076,6 +2103,24 @@ def read_review_evidence(
     )
 
 
+def read_historical_review_gate(connection, basis):
+    """Use the normal review gate at a validated historical preparation basis."""
+    from .review_continuation_evidence_repository import effective_for_bound_target
+    from .review_continuation_repository import read_continuations
+
+    project_id, task_id = basis["project_id"], basis["task_id"]
+    keys = ("kind", "value", "base_revision", "generation")
+    target = {"review_target_" + key: basis["target_" + key] for key in keys}
+    history = read_continuations(connection, project_id=project_id, task_id=task_id)
+    matching = tuple(row for row in history if all(row.basis["target_" + key] == basis["target_" + key] for key in keys))
+    view = effective_for_bound_target(connection, basis, history, matching)
+    selected = dict(project_id=project_id, task_id=task_id, review_tier=basis["review_tier"], **target)
+    evidence = _read_review_evidence(connection, project_id, task_id, validated_task=selected,
+        source_schema_version=current_schema_version(connection), _continuation_view=view if matching else None,
+        _historical_gate=True)
+    return evidence["gate"], view
+
+
 _UNSET_CONTINUATION_VIEW = object()
 
 
@@ -2109,6 +2154,7 @@ def _read_review_evidence_with_materials(
     task_show_details: TaskShowReviewDetails | None = None,
     finding_stream: _ViewerFindingStream | None = None,
     _continuation_view=_UNSET_CONTINUATION_VIEW,
+    _historical_gate=False,
     _materials=None,
 ) -> dict[str, Any]:
     if not 1 <= recent_limit <= 10:
@@ -2516,6 +2562,8 @@ def _read_review_evidence_with_materials(
                     value=finding,
                     limit=recent_limit,
                 )
+                if _historical_gate and finding["target_generation"] > generation:
+                    continue  # Later findings cannot change the earlier gate.
                 if severity in {"high", "medium"} and (
                     status == "open"
                     or (

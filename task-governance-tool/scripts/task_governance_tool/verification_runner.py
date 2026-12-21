@@ -21,9 +21,22 @@ RUNNER_POLICY_DIGEST = (
 RUNNER_POSIX_POLICY_DIGEST = (
     "sha256:37872a1957f5428b3b18014dbb447722731f91aec86e88c324354a72d7fbffa4"
 )
-RUNNER_POLICY_DIGESTS = frozenset({RUNNER_POLICY_DIGEST, RUNNER_POSIX_POLICY_DIGEST})
+RUNNER_EXECUTION_SECONDS = 1_800
+RUNNER_CPU_SECONDS = 1_800
+RUNNER_CANDIDATE_POLICY_DIGEST = (
+    "sha256:ec919b8d9b72ae40f61a72e9abec230e3ebfcb67cb97741881d71d951532d888"
+)
+RUNNER_CANDIDATE_POSIX_POLICY_DIGEST = (
+    "sha256:2f3921567b8eb36ae1bc3a7e5e53d12b7b901c30725d0472bbe9370927534605"
+)
+RUNNER_CANDIDATE_POLICY_DIGESTS = frozenset({
+    RUNNER_CANDIDATE_POLICY_DIGEST, RUNNER_CANDIDATE_POSIX_POLICY_DIGEST,
+})
+RUNNER_POSIX_POLICY_DIGESTS = frozenset({RUNNER_POSIX_POLICY_DIGEST, RUNNER_CANDIDATE_POSIX_POLICY_DIGEST})
+RUNNER_POLICY_DIGESTS = RUNNER_CANDIDATE_POLICY_DIGESTS | {RUNNER_POLICY_DIGEST, RUNNER_POSIX_POLICY_DIGEST}
 
 RESOLUTION_DIGEST_DOMAIN = b"taskgov-verification-runner-resolution-v1\0"
+PROCEDURE_RESOLUTION_DOMAIN = b"taskgov-verification-runner-resolution-v2\0"
 ATTEMPT_DIGEST_DOMAIN = b"taskgov-verification-runner-attempt-v1\0"
 SANDBOX_EVENT_DIGEST_DOMAIN = b"taskgov-verification-runner-sandbox-event-v1\0"
 OBSERVATION_DIGEST_DOMAIN = b"taskgov-verification-runner-observation-v1\0"
@@ -118,6 +131,10 @@ _OBSERVATION_DIGEST_KEYS = frozenset(
         "total_step_count",
     }
 )
+_PLAN_FIELDS = (
+    "plan_blob_object_id", "plan_raw_digest", "plan_id", "plan_version", "plan_semantic_digest",
+)
+PROCEDURE_FIELDS = ("procedure_version", "procedure_digest", "binding_digest", "grant_revision")
 _RUNNER_OBSERVATION_SOURCE_KEYS = (
     "observation_id",
     "gate_eligibility_version",
@@ -135,17 +152,19 @@ _RUNNER_OBSERVATION_SOURCE_KEYS = (
     "cpu_time_ms",
     "peak_job_memory_bytes",
     "total_process_count",
-    "plan_blob_object_id",
-    "plan_raw_digest",
-    "plan_id",
-    "plan_version",
-    "plan_semantic_digest",
+    *_PLAN_FIELDS,
     "runner_implementation_version",
     "runner_implementation_digest",
     "runner_policy_digest",
     "runtime_digest",
     "sanitized_result_digest",
 )
+_PLAN_SOURCE = frozenset(_RUNNER_OBSERVATION_SOURCE_KEYS)
+_PROCEDURE_SOURCE = _PLAN_SOURCE.difference(_PLAN_FIELDS).union(PROCEDURE_FIELDS)
+
+
+def runner_source_keys(projection: Mapping[str, Any]) -> frozenset[str]:
+    return _PROCEDURE_SOURCE if "procedure_version" in projection else _PLAN_SOURCE
 
 
 class VerificationRunnerModelError(ValueError):
@@ -167,8 +186,11 @@ def runner_accounting_valid(
     """Check measurement shape; each consumer retains its policy admission."""
 
     accounting = (cpu_time_ms, peak_job_memory_bytes, total_process_count)
+    native = policy_digest in RUNNER_POLICY_DIGESTS
     if any(
-        value is not None and (type(value) is not int or value < 0)
+        value is not None and (
+            type(value) is not int or value < 0 or (native and value > 0x7FFFFFFFFFFFFFFF)
+        )
         for value in accounting
     ):
         return False
@@ -176,11 +198,10 @@ def runner_accounting_valid(
         value is not None for value in accounting
     ):
         return False
-    if policy_digest == RUNNER_POSIX_POLICY_DIGEST:
+    if policy_digest in RUNNER_POSIX_POLICY_DIGESTS:
         return (
             peak_job_memory_bytes is None
             and total_process_count is None
-            and (cpu_time_ms is None or cpu_time_ms <= 0x7FFFFFFFFFFFFFFF)
             and (outcome != "pass" or cpu_time_ms is not None)
         )
     # Standalone legacy Evidence accepts any well-formed policy digest. Do not
@@ -299,6 +320,29 @@ def _is_labeled_digest(value: object) -> bool:
     )
 
 
+def procedure_provenance_valid(values: Mapping[str, Any]) -> bool:
+    """Check the same immutable procedure identity in a resolution or its Reference."""
+    revision = values.get("grant_revision")
+    return (
+        type(values.get("procedure_version")) is int and values["procedure_version"] == 3
+        and _is_labeled_digest(values.get("procedure_digest"))
+        and _is_labeled_digest(values.get("binding_digest"))
+        and type(revision) is str and len(revision) == 32
+        and all(character in _LOWER_HEX for character in revision)
+        and type(values.get("runner_policy_digest")) is str
+        and values["runner_policy_digest"] in RUNNER_CANDIDATE_POLICY_DIGESTS
+        and type(values.get("gate_eligibility_version")) is int
+        and values["gate_eligibility_version"] == 1
+        and "runtime_digest" in values and values["runtime_digest"] is None
+    )
+
+
+def _check_procedure_resolution(values: Mapping[str, Any]) -> None:
+    if (not procedure_provenance_valid(values)
+            or any(values[field] is not None for field in (*_PLAN_FIELDS, "selected_entry_digest"))):
+        raise VerificationRunnerModelError()
+
+
 def _exact_mapping(values: Mapping[str, Any], keys: frozenset[str]) -> dict[str, Any]:
     if not isinstance(values, Mapping):
         raise VerificationRunnerModelError()
@@ -315,7 +359,9 @@ def _exact_mapping(values: Mapping[str, Any], keys: frozenset[str]) -> dict[str,
 
 
 def resolution_idempotency_digest(values: Mapping[str, Any]) -> str:
-    copied = _exact_mapping(values, _RESOLUTION_DIGEST_KEYS)
+    procedure = isinstance(values, Mapping) and values.get("plan_state") == "procedure"
+    keys = _RESOLUTION_DIGEST_KEYS.union(PROCEDURE_FIELDS) if procedure else _RESOLUTION_DIGEST_KEYS
+    copied = _exact_mapping(values, keys)
     if (
         copied["sandbox_provider"] is not None
         or copied["sandbox_policy_digest"] is not None
@@ -325,6 +371,9 @@ def resolution_idempotency_digest(values: Mapping[str, Any]) -> str:
         )
     ):
         raise VerificationRunnerModelError()
+    if procedure:
+        _check_procedure_resolution(copied)
+        return _domain_digest(PROCEDURE_RESOLUTION_DOMAIN, copied)
     return _domain_digest(RESOLUTION_DIGEST_DOMAIN, copied)
 
 
@@ -359,6 +408,11 @@ def runner_observation_source_projection(
     if not isinstance(observation, Mapping) or not isinstance(resolution, Mapping):
         raise VerificationRunnerModelError()
     try:
+        if resolution.get("plan_state") == "procedure":
+            _check_procedure_resolution(resolution)
+            fields = PROCEDURE_FIELDS
+        else:
+            fields = _PLAN_FIELDS
         source = {
             "observation_id": observation["verification_runner_observation_id"],
             "gate_eligibility_version": observation["gate_eligibility_version"],
@@ -376,11 +430,7 @@ def runner_observation_source_projection(
             "cpu_time_ms": observation["cpu_time_ms"],
             "peak_job_memory_bytes": observation["peak_job_memory_bytes"],
             "total_process_count": observation["total_process_count"],
-            "plan_blob_object_id": resolution["plan_blob_object_id"],
-            "plan_raw_digest": resolution["plan_raw_digest"],
-            "plan_id": resolution["plan_id"],
-            "plan_version": resolution["plan_version"],
-            "plan_semantic_digest": resolution["plan_semantic_digest"],
+            **{field: resolution[field] for field in fields},
             "runner_implementation_version": resolution[
                 "runner_implementation_version"
             ],
@@ -392,7 +442,7 @@ def runner_observation_source_projection(
             "sanitized_result_digest": observation["sanitized_result_digest"],
         }
         if (
-            tuple(source) != _RUNNER_OBSERVATION_SOURCE_KEYS
+            source.keys() != runner_source_keys(source)
             or (
                 source["runtime_digest"] is not None
                 and not _is_labeled_digest(source["runtime_digest"])

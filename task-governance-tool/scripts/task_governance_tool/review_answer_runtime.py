@@ -29,6 +29,7 @@ def bind_initial(service, host, reviewer_ids, *, creation_context=False,
     A restarted caller can reuse saved bindings but cannot construct missing ones.
     Null launch fields are deliberately unknown; no execution is inferred.
     """
+    service.require_parent_dispatch()
     records = service.repository.read()
     if type(reviewer_ids) not in (tuple, list) or len(reviewer_ids) != len(records):
         _fail()
@@ -428,7 +429,7 @@ def bind_sources(group, host, *, creation_context=False):
 def arm_sources(group, host, *, repo, skill, binding):
     """Arm only a newly issued tracking continuation before its follow-up send.
 
-    Dedication is native initial proof or an explicit saved legacy declaration.
+    Dedication comes from initial proof, the exact worker launch or saved legacy migration.
     Repeating arm reuses the immutable baseline without another host read.
     """
     context = _source_context(repo, skill, binding)
@@ -436,6 +437,7 @@ def arm_sources(group, host, *, repo, skill, binding):
         _fail()
     resolution, root, transition = context
     migrated = None
+    worker_assignments = None
     if getattr(root, "version", 2) == 1:
         from .review_answer_dedication import current, assignment
         from .review_continuation_handoff_repository import read_state
@@ -453,6 +455,13 @@ def arm_sources(group, host, *, repo, skill, binding):
         if initial is None:
             _fail()
         originals = initial.repository.read()
+        if root.worker_attempt_id is not None:
+            from .worker_review import read_launched_reviewers
+            worker_assignments = read_launched_reviewers(resolution.paths, root)
+            if (tuple(item["basis"] for item in originals) != root.collection_bases
+                    or any(saved != worker_assignments.get(saved["reviewer_session_id"])
+                           for item in originals if (saved := item["binding"]) is not None)):
+                _fail()
     records = group.service.repository.read()
     candidates = []
     for child, slot in zip(group.reviewer_ids, group.source_slots):
@@ -465,6 +474,10 @@ def arm_sources(group, host, *, repo, skill, binding):
             if dedication is None:
                 _fail()
             previous = dict(reviewer_key=dedication.reviewer_key, assignment=assignment())
+        elif worker_assignments is not None:
+            previous = worker_assignments.get(child)
+            if previous is None:
+                _fail()
         else:
             prior = [(original_slot, item) for original_slot, item in enumerate(originals, 1)
                      if item["binding"] is not None and item["binding"]["reviewer_session_id"] == child]

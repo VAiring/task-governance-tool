@@ -21,6 +21,52 @@ reuses the managed backup repository's recovery normalization and current Usage
 reconciliation in isolated copies. It creates no new durable SQL tables,
 migrations or live managed-generation rows.
 
+## Conditional Automatic Completion Storage
+
+The [isolated storage contract](database-specification.md#conditional-automatic-completion-persistence)
+uses one DDL delta in `schema_automatic_completion.statements()`. Creation
+and migration share it. Neither current Setup nor the standard entry installs it.
+
+- `automatic_attempts` references the existing project, Task and execution.
+  A partial unique index on project and Task covers exactly `reserved`,
+  `admitted` and `running`. The same predicate selects the current holder.
+  The request digest covers the validated offer except the allocated
+  attempt and notification IDs.
+- Before the writer, `review_handoff_transport.destination_key` checks
+  physical ancestors. Existing Windows components must match their
+  resolved long names under the parent's case rule. Reject any component
+  with a stem of at most eight characters ending in a tilde and digits
+  and an extension of at most three characters, even before creation.
+  File identifiers guard this observation only. The existing handoff
+  comparator can still identify aliases for other callers.
+- Keep the unique original spelling per project. A second unique index
+  orders each project's destinations by name digest and `case_path`.
+  POSIX hashes the exact name. Windows hashes its ordinal uppercase form
+  independently of parent settings. In `case_path`, keep each component
+  under a sensitive parent and leave the other components empty. Missing
+  descendants inherit the nearest observed rule.
+  Within a digest, only a first difference between two nonempty components
+  proves separate branches. A changed rule at a shared prefix blocks the
+  request. Equal prefixes are contiguous in the index, so the repository
+  needs only the nearest entry on each side of the requested position.
+- `automatic_operations` has one primary key per issue and one unique
+  position per origin, stage, round and slot. An origin is either a
+  same-Task attempt foreign key or a shared record reference. Unused
+  round and slot positions use zero. A null result reference selects
+  the pending index by project, Task and stage. Reservation probes only
+  business stages so outstanding notices need no traversal.
+- Notification IDs retain the original UUID format. The repository
+  checks the notice against its owning attempt. All business stages use
+  `tg_operation_` followed by sixteen lowercase hexadecimal digits. The
+  two tables enforce disjoint formats without a cross-table lookup.
+- `automatic_completion_repository` borrows the service writer. A savepoint
+  protects each change. An advance compares the active row and its revision,
+  resolves any predecessor, inserts any successor and increments the revision
+  together. A conflict requires rollback of the outer business transaction.
+  A late result can only reconcile the exact issued operation. A digest
+  binds a reference for comparison. The stage owner must still resolve
+  the original record using the operation or origin identity.
+
 ## Conditional Review Continuation Storage
 
 This is the schema-29 continuation foundation, preserved and extended by the
@@ -275,7 +321,7 @@ the object inventory, schema fingerprints and all compatible read consumers.
 
 `completion_evidence_bundles.continuation_basis_json` is nullable TEXT with
 valid JSON and a 16,777,216 UTF-8 byte bound. It is null for formats one/two and
-non-null for source-schema-29 format three or source-schema-30/31/32/33/34/35/36/37 format four
+non-null for source-schema-29 format three or source-schema-30 through 40 format four
 when a continuation graph exists. Format four without a continuation keeps it
 null. The existing immutable Bundle
 guards protect this column. It stores the closed sanitized continuation graph
@@ -295,7 +341,7 @@ validation across reads, and do not change the caller's transaction ownership.
 ## Collected Answer Value Schemas
 
 These are the current closed schemas introduced by schema 30 and retained by
-schema 37, the public writer
+schema 38, the public writer
 and Evidence; the [review owner](review-completion-specification.md#collected-review-answers)
 owns answer and operation behavior. Keys are mandatory unless explicitly
 optional, including mandatory keys that allow null. Objects admit only the
@@ -339,7 +385,7 @@ Basis digest is SHA-256 over `taskgov-review-answer-basis-v1\0` plus the complet
 canonical CollectionBasis.
 
 Version one retains exact dispatch/turn collection. New issuance selects
-version two for dedicated-reviewer first-valid-answer tracking. The version
+version two for dedicated-reviewer tracking under the applicable adapter. The version
 is inside the immutable basis and its digest; reopening an older preparation
 does not upgrade it. Both versions use the same five-field answer protocol.
 
@@ -373,7 +419,7 @@ Version-two `SlotBinding` is exactly:
 The common identity/assignment fields keep the bounds above. `tracking` is
 exactly `{kind,boundary,boundary_turn_id,dispatch_id}`. Initial kind uses
 `kind="initial"`, `boundary="inclusive"`, the admitted sole own turn UUID,
-and the actual initial dispatch ID. Continuation kind uses
+and the initial dispatch identifier defined by its adapter below. Continuation kind uses
 `kind="continuation"`, `boundary="exclusive"`, the latest terminal own turn
 observed before the additional request, and null dispatch ID. It records an
 observation boundary, not a proven additional-request dispatch. The actual
@@ -401,6 +447,22 @@ authority. Version two uses the same source shape, with
 it cannot be labelled `dispatch_binding`. Answer and terminal source versions
 must agree with the collection basis. `SourceIdentity` is exactly
 `{reviewer_session_id,turn_id,message_id}`, all non-null and exactly bound.
+
+An initial integrated slot launched by the worker uses the distinct adapter
+`codex-app-server-worker-review`, version two. The binding, answer and terminal
+observations must all name the same adapter. Its inclusive boundary is the
+verified first turn of the actual reviewer. Its dispatch ID is the durable
+pre-launch slot intent, `tg_review_launch_` followed by 32 lowercase hex
+digits. Each worker slot has a distinct intent. The [published preparation](review-completion-design.md#integrated-review-finalization)
+selects the assignment source before any slot is bound. Registration confirms
+the worker's dispatch ID, reviewer and first turn against the selected attempt's
+launch record. Every bound slot of the initial preparation uses the selected adapter.
+Worker bindings carry no parent dispatch
+item observation. The worker admits the original from its assigned turn and
+keeps that turn and source when the original is read or captured later.
+If the completed assigned response fails answer admission, the worker retains
+the bounded failure and source for the parent. The attempt stays unregistered.
+Existing parent and continuation bindings retain their own tracking rules.
 
 Native `OriginalRef` is exactly `{path,byte_length,digest,payload_start,
 payload_length,payload_digest}`. Its public form removes only `path`. Path is a
@@ -537,7 +599,7 @@ Verification Receipt and no-event continuation writes mark in their caller's
 writer. Confirmed binding changes invalidate without scanning Tasks.
 
 `schema_preservation.py` owns the read-only predecessor snapshot and comparison
-used by migrations 29, 30, 31, 32, 33, 34, 35, 36 and 37. Each caller fixes its exact allowed object
+used by migrations 29 through 40. Each caller fixes its exact allowed object
 changes before the delta. The helper captures all predecessor tables, typed
 column/row-identity projections, unaffected objects and the complete
 `(rowid,version,name,applied_at)` migration history. It performs no DDL, marker
@@ -598,7 +660,7 @@ Receipt version two uses its separate relation; the former v1-only Receipt FK
 is replaced by exact union admission, without creating a v1 row for v2. Legacy
 v1 code rows and bytes remain unchanged. Read admission rejects orphan/multiple
 arms, invalid kind/version/source/target/digest matrices, missing Findings or
-normalization mismatches. Bundle 4 uses source 30, 31, 32, 33, 34, 35, 36 or 37 and the existing nullable
+normalization mismatches. Bundle 4 uses sources 30 through 40 and the existing nullable
 `continuation_basis_json` for graph 2; the coupled native-cycle guard requires
 null graph with ordinary gate basis one and a graph with continuation basis two.
 
@@ -678,6 +740,9 @@ Current sequential migrations are:
 | 35 | `runner_closure_lookup_indexes`: eight non-unique selected Runner/Evidence lookup indexes and native source-35 Bundle/cycle discriminators |
 | 36 | `viewer_finding_lookup_index`: Finding-by-Receipt and cycle-by-Task lookup and native source-36 Bundle/cycle discriminators |
 | 37 | `evidence_reference_source_index`: project/source identity reverse lookup and native source-37 Bundle/cycle discriminators |
+| 38 | integrated commit subject reference on the native artifact manifest |
+| 39 | approved verification procedures bound to their Task and Contract basis |
+| 40 | Task lookup indexes on collected dispatch entries and collection sources |
 
 Every migration is ordered, idempotent on reentry, transactional, and
 rollback-tested. Reentry validates rather than synthesizing missing data.
@@ -690,10 +755,10 @@ checkpoint, maintenance, identity, and completion traces. The sole current
 exception is migration 20's Bundle-rebuild retirement of the
 unsupported attached residue defined below; it changes no other migration.
 
-The fixed-state setup migrator accepts complete source schemas v1-v36 and
-treats v37 as current. Legacy `state/projects` discovery is intentionally
+The fixed-state setup migrator accepts complete source schemas v1-v39 and
+validates v40 on reentry. Legacy `state/projects` discovery is intentionally
 narrower: v1-v13 plus the explicit schema-v14 legacy-layout transition.
-Viewer compatibility is independent and accepts source schemas v5-v37.
+Viewer compatibility is independent and accepts source schemas v5-v40.
 Incomplete history, a missing required object/row, a later marker, too-new
 state, unsupported layout, foreign identity, or corrupt integrity fails closed.
 
@@ -720,7 +785,7 @@ actor UUID, optional sanitized recovery reason and timestamp. `task_execution_cy
 links one exact native cycle to its unique execution; its insert guard checks the
 cycle's project/Task and immutable triggers prevent rewriting the relation.
 The shared ownership row validator also rejects missing links for native Bundle
-sources 24 through 37 in ordinary global and recovery admission. Earlier retained
+sources 24 through 40 in ordinary global and recovery admission. Earlier retained
 completion history remains valid without an invented execution/cycle link.
 No prompt, response body, environment, cost, session liveness or caller-specific
 flags are retained. This schema does not create the later numerical usage store
@@ -822,6 +887,45 @@ same union; criterion links seek by global Reference ID before checking owners.
 Exact-current schema admission checks all new definitions. Earlier source
 schemas retain their own validators and do not require a future index.
 
+### Integrated Subject Reference Migration
+
+`schema_integrated_subject.py` owns the 37-to-38 Setup migration. An
+`ALTER TABLE` adds the nullable reference to the existing immutable manifest
+table. The Bundle table and its cycle trigger retain their versioned
+definitions and admit source 38. The standard preservation checks compare all
+predecessor columns and row identities before and after the final marker.
+Within that transaction, Setup sets `migrated_schema_37` on the predecessor's
+complete Git snapshot manifests. It temporarily disables connection-local
+triggers for the one update of the added column and restores the prior setting
+before admitting the migration marker. A final check compares the added column
+on every row to its preserved capture kind and state. A new insertion trigger
+reserves the origin value for this migration. Native capture stores its digest
+or NULL during the manifest insert. Core backup and recovery use the same
+exact schema and validate the existing Evidence relationships.
+
+### Approved Verification Procedure Migration
+
+`schema_verification_procedures.py` creates the empty
+`task_verification_procedures` relation and admits source schema 39 in the
+existing Bundle and cycle definitions. Its row key is the project and Task;
+each approved draft is bound to the Task Contract revision and a verification
+criterion. The canonical Plan Draft bytes and their digest are retained with
+the optional scoped shared-source reference. The Setup migration checks the
+same predecessor row identities, projections and markers and derives no
+procedure from legacy Task text.
+
+### Collected Registration Task Index Migration
+
+`schema_collection_task_indexes.py` owns migration 40 and its catalog fingerprint.
+`idx_review_dispatch_entry_task` indexes `json_extract(entry_json,'$.task_id')`
+on `review_collection_dispatch_entries`. `idx_review_collection_source_task`
+indexes `json_extract(basis_json,'$.execution_basis.task_id')` on
+`review_collection_sources`. Independent entry and source readers use those
+same expressions. The generation reader unions Task-scoped ranges from
+Manifest, Reference, Runner, verification and review records. Under the common Setup transaction, the
+Bundle discriminator advances alongside both indexes. Backup, relocation and
+reentry validate the destination catalog and its retained review records.
+
 ### Evidence Reference Source Index Migration
 
 `schema_evidence_reference_index.py` owns the exact 36-to-37 Setup-only delta
@@ -831,7 +935,7 @@ It uses the admitted predecessor, shared preservation comparison before and
 after the marker, one marker-last transaction, rollback and flag restoration.
 Earlier migration definitions and owned fingerprints remain immutable.
 
-Schemas 29 through 37 validate the owned DDL fingerprint first. In that
+Schemas 29 through 40 validate the owned DDL fingerprint first. In that
 same read, each version supplies its own rebuilt table names and suffixes
 to two catalog queries. The first finds any object occupying a retired
 name using SQLite's NOCASE collation. The second returns only explicit
@@ -844,7 +948,7 @@ applicable checks, including reads after Git observation or backup locking.
 `evidence_repository._read_owner_indexed_evidence_references` and
 `evidence_validation_repository._validate_selected_reference_source_chunk`
 share the same source-row selector. An empty selection returns before reading
-References on every supported schema. On schema 37 it seeks References by exact
+References on every supported schema. From schema 37 it seeks References by exact
 project/kind/ID for each selected source. A left join on the actual project/Task
 identity preserves missing owners for rejection. Each consumer then validates
 its expected ownership, types and duplicates within the expected-count-plus-one
@@ -861,7 +965,7 @@ exact source-first index and never falls back to that compatibility path.
 
 `verification_receipt_repository.read_verification_receipt_snapshot` uses the
 Task-first `(task_id,source_kind)` index for its Reference inventory on schema
-37. The query retains its TEXT/BLOB alias selection and excludes no project
+37 and 38. The query retains its TEXT/BLOB alias selection and excludes no project
 before validation. Earlier schemas retain their admitted inventory query.
 
 ### Viewer Finding Index Migration
@@ -887,7 +991,7 @@ transaction, rollback and connection-flag restoration use the established
 migration protocol. Earlier migration code and fingerprints remain immutable.
 
 Current admission in `storage._validate_current_schema_contract` obtains one
-complete current-schema owned result (33, 34, 35, 36 or 37), passes it only through the synchronous
+complete current-schema owned result (33 through 40), passes it only through the synchronous
 Evidence schema checks and invalidates it on every exit. This closed read-only
 call chain performs no DDL or transaction transition. The private result also
 checks connection identity, transaction state and the schema cookie before
@@ -929,6 +1033,97 @@ recovery; it is not the Task-local verification rejection exception. The
 numerical schema and frozen predecessor schema definitions remain unchanged.
 
 ## Numerical Collection Persistence
+
+### Integer-key numerical layout
+
+`usage_integer_repository.UsageIntegerReconciliationRepository` owns current
+numerical schema 11 (`integer_reconciliation_keys`). Setup and ordinary
+factories select it. The frozen schema-10 repository remains a predecessor
+validator and isolated comparison implementation; it never admits schema 11.
+
+`usage_integer_keys` owns three shared dictionaries: `usage_reason_keys` maps
+`(kind, origin)` to `reason_id`, `usage_response_keys` maps `(provider,
+response_id)` to `response_key`, and `usage_thread_keys` maps the exact stored
+`thread_id` to `thread_key`. Natural tuples have unique constraints; IDs are
+positive SQLite integers local to that database. Thread values also include
+the existing internal range-dependency namespaces. Domain validation remains
+with the admitting caller; the dictionaries preserve text without normalization.
+Dependent unknown-membership and range-bin tables use these same dictionaries,
+with foreign keys for their integer references, rather than independent maps.
+The dictionary names are outside the derived `usage_reconcile_` reset namespace.
+
+Forward lookup defaults to read-only and returns no ID for a missing key;
+reverse lookup returns the exact natural tuple or no value. Even a requested
+allocation first reads the key and writes nothing when it already exists.
+Creating a missing key requires the caller's existing write transaction. Only
+the exact natural-key uniqueness conflict is suppressed, and the stored winner
+is read back instead of inferring an ID from a prior insertion. The caller
+commits or rolls back dictionary and consumer rows together. There is no mapping
+cache across connections, transactions, rollbacks, or database restoration.
+`tests/test_usage_integer_keys.py` exercises these invariants, the isolated
+candidate admission, and unchanged legacy admission on disposable stores.
+
+The candidate's `usage_reconcile_unknown` stores only `(reason_id,
+response_key)`, with foreign keys to the shared dictionaries, a unique pair,
+and a response-first reverse index. `usage_unknown_membership` returns exact
+natural tuples for origin lookup, response lookup, existence and the existing
+pre-overlay base/order/uncertainty union. Contribution replacement, response
+classification and overlay selection all use this same boundary. The admitted
+candidate repository selects its layout on each fresh connection; that private
+connection flag never replaces schema/binding validation or survives as a
+persisted admission fact. Other connections retain the schema-10 SQL path.
+Allocation and whole-origin replacement share the existing caller transaction;
+equal-contribution detection, dependent work and phase ordering stay upstream.
+Deleting the last reason does not delete shared dictionary identities. The
+existing finite derived reset clears membership while preserving dictionaries,
+original counters and immutable evidence. Candidate dictionary writes retain
+the existing conservative component-reuse invalidation; no new reuse allowance
+or unchanged-row rewrite optimization belongs to this change.
+
+The candidate's `usage_reconcile_range_bins` stores `(thread_key, level,
+prefix, reason_id)` with foreign keys to those same dictionaries. Its primary
+key serves the finite 64-ancestor point lookup; the reason-first reverse index
+serves whole-origin replacement across the old thread's bins.
+`usage_range_membership` selects the connection's repository-owned layout and
+decodes the selected reasons to their original `(kind, origin)` pairs. The
+existing `replace_range` and `consumers` boundaries keep dyadic partitioning,
+clock validation, exact-turn union and empty replacement behavior. Internal
+uncertainty dependency namespaces remain exact thread text. Dictionary
+allocation shares the caller's transaction, missing lookups allocate nothing,
+and clearing bins retains shared dictionary rows. The candidate remains
+separate from core schema 40; Setup and ordinary lifecycle factories select it.
+
+`usage_integer_migration.py` owns Setup-only conversion. Exact schemas 1–9
+first use the frozen schema-10 migration engine and replay policy. Schema 10
+then opens an existing-only connection in exclusive locking mode, obtains
+`BEGIN EXCLUSIVE`, and revalidates physical identity, DDL, binding and integrity.
+It creates a private sibling with schema-11 tables, copying unaffected rows in
+bounded buffers with explicit original rowids (INTEGER PRIMARY KEY values
+already alias them). The two converted tables retain their insertion rowids
+and natural pairs through shared dictionaries. After all business rows are
+copied, the sibling's generated `sqlite_sequence` rows are replaced with the
+source rows, including rowids and deleted-row allocation frontiers. No input
+trigger runs during copy: indexes/triggers are created afterward, followed by marker 11 and full
+admission, quick check and FK check. The sibling is committed and flushed.
+
+Exclusive locking mode retains the source lock after its read transaction
+commits, spanning the gap required by Python's SQLite backup destination.
+The sibling's backup API then atomically replaces the original's pages while
+preserving its physical file identity. It can shrink real file size without
+VACUUM renumbering hidden rowids or changing saved baseline/audit positions.
+Failure before publication leaves schema 10; SQLite rolls back an interrupted
+backup. Failure after a completed backup leaves exact 11, whose next Setup is
+validation-only. Temporary files are closed and physically validated before
+bounded cleanup. A process crash may leave an unused sibling; it is never a
+recovery source or an ordinary-write fallback. Existing native hot-journal
+recovery retains its separate permission-aware boundary.
+
+The sibling plus destination rollback journal determine required extra space;
+the migration does not report freed pages as recovered bytes. A numerical
+schema mismatch still invokes the existing capture/baseline reestablishment;
+no persisted admission or cross-transaction reuse certificate is introduced.
+
+### Current numerical admission
 
 `usage_repository.py` owns independent schema 1 (`response_collection`), its
 exact owned DDL and shared numerical connection/project/binding admission.
@@ -979,8 +1174,8 @@ physical changes, nor authorize semantic repair.
 actual connection and its observed transaction epoch. `usage_repository._structure`
 compares exact DDL and all migration rows once per unchanged read; the separate
 `_project_binding` fact retains the complete singleton binding. `_validate`
-returns immutable `UsageAdmission` values. All ten numerical repository layers
-inherit this boundary; schema-10 reconciliation still validates its mutable
+returns immutable `UsageAdmission` values. All numerical repository layers
+inherit this boundary; schema-11 reconciliation still validates its mutable
 revision control separately. Unknown/native connections do not reuse facts.
 Standalone reads and writers perform one fresh admission without creating a
 reuse scope solely for their single validation. The private `_connection` owner
@@ -1168,7 +1363,7 @@ and immutable predecessor overlap handle splits/merges without summing old
 totals. Dirty marks and bases are adopted with snapshots, cycle links and capture
 fingerprint. Core restore or delayed boundaries/reviewer/receipt bindings cannot
 reuse a different geometry. That retained structural pass is global; current
-schema-10 [reconciliation](#usage-reconciliation-tracking) selects changed inputs
+schema-11 [reconciliation](#usage-reconciliation-tracking) selects changed inputs
 and their dependencies. Selected snapshot validation still reads membership/counters. Historical Evidence and
 file integrity use the resumable publication sweep below. Test work counters
 distinguish aggregation from these integrity operations.
@@ -1193,7 +1388,7 @@ no Task operation, completion callback or host-settings writer is added here.
 The numerical reconciliation extension is separate from collection cursors,
 fair source discovery, immutable snapshots and the publication-audit cursor.
 `usage_reconciliation_repository.py` owns its schema-10 migration and dirty-work
-repository, selected by the current Setup and lifecycle factories. It requires
+repository, inherited by the schema-11 Setup and lifecycle factories. It requires
 the core schema-34 Task revision inventory; ordinary collection never migrates.
 
 Its `usage_reconcile_state` stores one random database epoch and a nonnegative
@@ -1258,6 +1453,24 @@ which move beyond the current capture fence are consumed in the next fence;
 neither a page limit nor a deadline acknowledges unseen revisions. Participant
 discovery reuses these admitted projections and retains existing registered
 sessions. An incomplete baseline cannot certify a current numerical publication.
+
+Both participant discovery and the continuation service capture the revision
+frontier before resetting numerical work. They capture native ownership and
+cycle rows for up to eight selected Tasks and copy collected-answer evidence
+in batches of up to sixteen Receipts. The
+Core reader closes before validating the copied answer payloads, deriving the
+structural projection or updating the numerical store. The cursor advances
+through the last fully processed Task. A new Core read checks the same physical
+identity and watermarks before consuming another batch and at numerical commit.
+A concurrent review registration or Task edit therefore invalidates a stale
+page and remains available to the next capture.
+
+When a restore or identity change invalidates the derived data, clearing it
+also commits in finite pages outside the Core read. Each page removes up to
+4,096 obsolete rows in batches of at most 128. The absent Core cursor keeps
+partial results unavailable across interruptions until clearing finishes and
+the new capture advances. Original observations, immutable snapshots, pending
+input marks and their generations survive the reset.
 
 The selection phase keeps old participation ranges until replacement is
 adopted. Changed Task histories and numerical identities seed old/new ranges;
@@ -1347,7 +1560,10 @@ For each of `operations`, `participants`, `turn_inputs`, `allocation`,
 the first unit in each reconciliation run commits alone. Subsequent pages use
 one admitted numerical writer for at most 128 units of that phase.
 Core discovery, Task operation resolution, interval reconstruction and turn
-input qualification use a consistent Core snapshot to resolve their inputs.
+input qualification read their native inputs at the same validated Core
+revision. Operation and wait lookups acquire a Core reader only for the
+selected batch. Response qualification, interval construction and range
+updates proceed after releasing it.
 Baseline, changes, source expansion, participant queues, turn allocation and
 base contributions use numerical inputs alone. The effect phases, snapshot
 construction and index preparation also release their Core read before
@@ -1495,9 +1711,9 @@ Turn observations, response observations and source cursor commit atomically.
 `usage_review_boundaries` and `usage_review_receipt_turns`
 to numerical schema 1. Explicit initialization migrates the migration-marker
 table and adds the new relations in one short transaction, recording version 2
-last. No ordinary read or collector migrates. The setup factory selects schema 10
+last. No ordinary read or collector migrates. The setup factory selects schema 11
 for the current package. Preview returns `migration_required` and planned `usage_migrate` for
-an exact schema-1 through schema-9 store; explicit setup returns `migrated` and that completed
+an exact schema-1 through schema-10 store; explicit setup returns `migrated` and that completed
 write on success. Fresh-store creation keeps `usage_initialize`. Failure remains
 a separate numerical outcome, not rollback or rejection of core setup.
 
@@ -1596,7 +1812,7 @@ value is supplied. It validates direct and legacy handoff bindings as well as
 native collected endpoints; endpoint-only validation cannot stand in for the
 Receipt-to-Reference and execution/session checks required by the basis.
 
-The current schema-10 consumer applies that complete reader to its changed
+The current schema-11 consumer applies that complete reader to its changed
 Task set and persists only closed structural metadata under the consumed core
 revision. Its endpoint/legacy-policy versions participate in the reconciliation
 identity. Read-only display and final publication compare fresh admitted
@@ -1844,7 +2060,7 @@ per admitted numerical read, using it for both boundary identity comparison and
 response read. This local reuse does not cross a call, connection, or the fresh
 publication guard.
 In the retained full-replay implementation the geometry pass remains global;
-current schema-10 selection follows [reconciliation tracking](#usage-reconciliation-tracking).
+current schema-11 selection follows [reconciliation tracking](#usage-reconciliation-tracking).
 Exact partition identity, metadata basis and
 dirty turns select model aggregation; validated unchanged snapshots reuse their
 totals. Changed partitions preserve predecessor overlap through original keys.
@@ -1883,7 +2099,7 @@ metadata; the response repository carries those paired origins into fallback.
 Repeated same-turn segments of one execution therefore do not borrow another
 segment's start or disable its cutoff. The legacy `owner_intervals` projection
 retains its existing interval shape and meaning. The retained full-replay path
-stores no segment metadata. Current schema-10 reconciliation persists only the
+stores no segment metadata. Current schema-11 reconciliation persists only the
 closed structural segment inputs and their revision under
 [reconciliation tracking](#usage-reconciliation-tracking).
 Unordered original keys may retain
@@ -1897,7 +2113,7 @@ organization releases are excluded. Empty carried state does not permit an
 organization update to certify an unassigned interval. Terminal-result replay
 uses the unchanged call identity and original response, never its arrival time.
 These pure attribution rules introduce no core write or result-body retention;
-schema-10 derived storage follows [reconciliation tracking](#usage-reconciliation-tracking).
+schema-11 derived storage follows [reconciliation tracking](#usage-reconciliation-tracking).
 Source diagnostics are merged into each execution's final admitted response
 membership, after preparation, fallback and additional participation allocation.
 Qualified operation/receipt boundary sources also supply diagnostics when the
@@ -1905,7 +2121,7 @@ final owner set includes the execution but counters are missing or conflicting.
 They are also merged from each admitted additional interval's source, including
 intervals without numerical observations. An internal interval flag separates
 source admission from unknown coverage. It is process-local in full replay and
-part of the closed structural inputs in schema-10 reconciliation: committed exact reviewer
+part of the closed structural inputs in schema-11 reconciliation: committed exact reviewer
 bindings admit their reviewer source; wait intervals admit only a validated,
 uniquely ordered sender/turn. Invalid-anchor or ambiguous-sender wait placeholders
 retain boundary diagnostics without admitting any source. Existing active-work
@@ -1925,7 +2141,7 @@ Task totals and work-unit parts union original keys; shared parts name actual
 Task/execution identities instead of displaying another period's shared total
 as an exclusive value. The v2 index exposes known-unassigned versus unknown
 observed values without a completion gate or new hook/LLM action. Current
-factories select the schema-10 reconciliation subclass through `usage_collection.py` and
+factories select the schema-11 integer reconciliation subclass through `usage_collection.py` and
 `usage_evidence_service.py`; lifecycle composition and source discovery stay
 with their existing owners.
 
@@ -2065,7 +2281,7 @@ shares these same local inputs with its freshly computed base-reader basis.
 Standalone attribution/basis calls and every final publication guard load their
 own inputs; none is retained on a repository or passed across calls, transactions,
 connections or events. Snapshot and public classification contracts are unchanged.
-Current schema-10 selection and freshness instead follow
+Current schema-11 selection and freshness instead follow
 [change tracking](#usage-reconciliation-tracking); full replay remains the
 differential oracle.
 `usage_snapshot_read.py` owns an
@@ -2085,7 +2301,7 @@ The publication basis also includes
 closed turn, operation, reviewer, conflict and source-diagnostic inputs, plus
 actual operation resolutions, so changed source/capture/restore state cannot
 silently reuse an earlier index. Structural metadata is a whole pass in the
-retained full-replay implementation; current schema-10 publication uses the
+retained full-replay implementation; current schema-11 publication uses the
 fresh generation and pending-work fence described in
 [reconciliation tracking](#usage-reconciliation-tracking).
 
@@ -2110,7 +2326,7 @@ The published flag is saved afterward; an interruption at
 that boundary permits idempotent index replay. No core writer spans this work.
 
 After successful publication, continuation confirmation can borrow the current
-schema-10 guard's numerical reader within its lexical lifetime. It re-reads the
+schema-11 guard's numerical reader within its lexical lifetime. It re-reads the
 published cursor and bounded index on each opportunity, checks the complete
 admitted participant set and operational completion conditions, then rechecks
 physical identity and full index bytes before acknowledgment under the same
@@ -3024,3 +3240,54 @@ schema-v21 Task `verification` 1,000/1,001 boundaries; source-v21 candidate-
 local privacy/capacity rejection with later-candidate selection; set-fatal
 handling for every other Task/relationship/Runner/Bundle fault; and public
 schema/setup activation without a new CLI leaf or Skill/Runner/gate behavior.
+
+## Conditional Runner Storage
+
+Under the [candidate persistence contract](database-specification.md#conditional-runner-persistence)
+the isolated `runner_procedure_store` extends the empty
+`task_verification_procedures` table. This fixture leaves supported
+migrations and their version markers unchanged. The project and Task
+primary key still identifies the only canonical draft. Its version is
+in the draft and `draft_digest` still hashes those exact bytes.
+
+Keep the Contract revision, criterion reference, active flag and source
+reference. Add the mutation revision, selection (`unbound`, `selected`
+or `invalidated`), pending flag and ordered shared criteria (compact
+JSON array, empty for inline input). Active and pending are exclusive.
+The binding digest covers the keyed revision, basis including criterion
+digest, draft digest, source and scope, selection and approval state.
+Revalidate these together with the canonical draft on restore and on
+the indexed read. A decode failure cannot represent absence.
+
+The [edit coordinator](task-operation-design.md#conditional-procedure-update)
+supplies the expected record and installs the new Task basis before
+the repository compares and updates the record on that connection.
+Initial selection compares the same state at authenticated capture.
+Keep transaction ownership with each caller. Neither operation resolves
+the shared file again, opens another connection or processes other Tasks.
+
+The new attempt stores its own immutable identification of the procedure
+and execution policy. Key it to the existing resolution and attempt graph.
+In the isolated schema, `ProcedureResolution` uses `plan_state=procedure`.
+The Plan blob, raw digest, ID, version, semantic digest and selected entry
+digest are null. Store the [four procedure fields](evidence-specification.md#conditional-runner-provenance)
+on that resolution. Its idempotency domain is
+`taskgov-verification-runner-resolution-v2\0`. Each legacy row retains
+its original domain and has no values in the extension. The fixture adds
+the columns only in a disposable database. It does not advance the live
+schema or implement a migration.
+
+Changing the current definition cannot rewrite historical identity.
+Intent, initial selection, target and attempt link commit together. The
+terminal, operation resolution and progress update share a later transaction.
+Keep launch, waiting and cleanup outside both transactions.
+
+Reuse the migration inventory once to classify old records. Validate
+all candidate definitions in memory with the shared draft privacy
+validator before writing any part of the import. Apply this same
+boundary on restore and retry. Leave the legacy Plan reader unchanged.
+Legacy rows
+keep their original comparison semantics. The new definition and policy
+require versioned validation, migration and independent Evidence coverage
+before activation. Do not reuse legacy digest fields with changed meanings
+or invent a second Plan store.

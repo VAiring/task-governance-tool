@@ -261,6 +261,8 @@ class InstalledAnswerTests(fixtures.PreparationFixture):
         read=self.invoke('read','--repo',str(self.root),'--packet',self.packet,reviewer=0)
         self.assertEqual(read.returncode,0,read.stdout or read.stderr)
         view=json.loads(read.stdout)
+        saved_packet = json.loads((self.root / self.packet).read_bytes())
+        self.assertEqual(view['review_focus'], saved_packet['review_focus'])
         self.assertEqual(set(view['result_template']),{'verdict','summary','findings','checks','limitations'})
         self.assertNotIn('review_wait_inspect',' '.join(view['result_instructions']))
         observed=self.collect('collect-parent')

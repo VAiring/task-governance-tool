@@ -8,9 +8,11 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from tools import test_lanes
 from tools import windows_ci_shards as shards
 from tools.ci_candidate import verify_candidate_jobs
 from tools.test_lanes import (
@@ -679,6 +681,7 @@ class TestLanePolicyTests(unittest.TestCase):
                 "test_cli_help", "test_os_artifact_operations",
                 "test_os_runner_preparation",
                 "test_os_runner_process", "test_os_runner_process_failures",
+                "test_runner_native_candidate",
                 "test_setup_state_separation", "test_state_resolver",
                 "test_state_separation",
                 "test_state_transition_primitives", "test_review_handoff",
@@ -726,6 +729,12 @@ class TestLanePolicyTests(unittest.TestCase):
             "test_qualified_old_executables_refuse_real_setup_retirement_barrier",
             PLATFORM_ORDINARY_TEST_IDS,
         )
+        folder_cases = {
+            "test_task_work_folders.WorkFolderBoundaryTests."
+            "test_parent_substitution_at_mkdir_cannot_redirect_creation",
+            "test_task_work_folders.WorkFolderBoundaryTests."
+            "test_posix_work_root_stays_bound_to_the_pinned_project",
+        }
         for platform in ("win32", "linux", "darwin"):
             with self.subTest(platform=platform):
                 expected = tuple(
@@ -744,11 +753,13 @@ class TestLanePolicyTests(unittest.TestCase):
                         )
                     )
                 )
+                selected = tuple(case.id() for case in flatten_suite(
+                    platform_smoke_suite(inventory, runtime_platform=platform)
+                ))
+                self.assertEqual(selected, expected)
                 self.assertEqual(
-                    tuple(case.id() for case in flatten_suite(
-                        platform_smoke_suite(inventory, runtime_platform=platform)
-                    )),
-                    expected,
+                    folder_cases.intersection(selected),
+                    folder_cases if platform in ("linux", "darwin") else set(),
                 )
         with mock.patch("tools.test_lanes.PLATFORM_ORDINARY_TEST_IDS", ("missing.test",)):
             assert_lane_error(
@@ -850,6 +861,117 @@ class TestLanePolicyTests(unittest.TestCase):
                 self.assertEqual(
                     stderr.getvalue(), f"test lane: {lane} ({len(selected_ids)} tests)\n",
                 )
+
+    def test_r3_platform_selection(self):
+        inventory = discover_tests(ROOT)
+        modules = {
+            "test_os_runner_process", "test_os_runner_process_failures",
+            "test_runner_native_candidate",
+        }
+        checks = {
+            "test_test_lanes.TestLanePolicyTests.test_r3_platform_selection",
+            "test_test_lanes.TestLanePolicyTests.test_r3_platform_outcomes",
+            "test_test_lanes.TestLanePolicyTests.test_r3_platform_cli",
+            "test_release_contract.ReleaseContractCheckerTests.test_r3_dispatch_isolated",
+            "test_release_contract.ReleaseContractCheckerTests.test_ci_initial_platform_and_full_candidate_boundaries_fail_closed",
+            "test_release_contract.ReleaseContractCheckerTests.test_ci_policy_wiring_event_and_candidate_drift_fail",
+            "test_release_contract.ReleaseContractCheckerTests.test_manual_shard_comparison_keeps_matrix_history_reports_and_candidate_isolation",
+            "test_skill_self_containment.SkillSelfContainmentTests.test_ci_uses_the_shared_release_checker_and_keeps_runtime_smokes",
+        }
+        expected = tuple(
+            name for name in inventory.plan.test_ids
+            if name.partition(".")[0] in modules or name in checks
+        )
+        self.assertTrue(checks.issubset(expected))
+        self.assertEqual(len(expected), 50 + len(checks))
+        self.assertEqual(test_lanes.R3_PLATFORM_TEST_IDS, expected)
+        suite = test_lanes.r3_platform_suite(inventory)
+        self.assertEqual(tuple(case.id() for case in flatten_suite(suite)), expected)
+        for missing in sorted(checks):
+            with self.subTest(missing=missing):
+                cases = tuple(case for case in inventory.cases if case.id() != missing)
+                incomplete = replace(inventory, cases=cases)
+                assert_lane_error(
+                    self, "r3_platform_invalid",
+                    lambda: test_lanes.r3_platform_suite(incomplete),
+                )
+        for invalid in ((), expected + expected[:1], expected + ("missing.Case.test_x",)):
+            with mock.patch.object(test_lanes, "R3_PLATFORM_TEST_IDS", invalid):
+                assert_lane_error(
+                    self, "r3_platform_invalid",
+                    lambda: test_lanes.r3_platform_suite(inventory),
+                )
+
+    def test_r3_platform_outcomes(self):
+        class Fixture(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            def test_failure(self):
+                self.fail()
+
+            def test_skip(self):
+                self.skipTest("skipped")
+
+            def test_partial_skip(self):
+                with self.subTest():
+                    self.skipTest("skipped")
+
+            @unittest.expectedFailure
+            def test_expected_failure(self):
+                self.fail()
+
+            def test_interrupt(self):
+                raise KeyboardInterrupt
+
+        def run(case):
+            return test_lanes._run_r3_platform(unittest.TestSuite([case]))
+
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            self.assertEqual(run(Fixture("test_failure")), 1)
+            for name in ("test_skip", "test_partial_skip", "test_expected_failure"):
+                assert_lane_error(self, "r3_platform_incomplete", lambda: run(Fixture(name)))
+            omitted = Fixture("test_ok")
+            with mock.patch.object(omitted, "run"):
+                assert_lane_error(self, "r3_platform_incomplete", lambda: run(omitted))
+            with self.assertRaises(KeyboardInterrupt):
+                run(Fixture("test_interrupt"))
+            self.assertEqual(output.getvalue(), "")
+            passed = Fixture("test_ok")
+            self.assertEqual(run(passed), 0)
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertEqual(json.loads(output.getvalue()), {"r3_platform_passed": [passed.id()]})
+
+    def test_r3_platform_cli(self):
+        with (
+            mock.patch.object(test_lanes, "discover_tests") as discover,
+            mock.patch.object(test_lanes, "r3_platform_suite") as select,
+            mock.patch.object(test_lanes, "_run_r3_platform", return_value=0) as run,
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                lane_main(["--r3-platform", "--platform-smoke"])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertEqual(lane_main([
+                "--r3-platform", "--ci-event", "push", "--expected-python", "3.12",
+            ]), 2)
+            self.assertIn("test_lane_arguments_invalid", errors.getvalue())
+            for host, version in (("win32", (3, 12)), ("linux", (3, 14))):
+                with (
+                    mock.patch.object(sys, "platform", host),
+                    mock.patch.object(sys, "version_info", version),
+                    redirect_stderr(io.StringIO()) as error,
+                ):
+                    self.assertEqual(lane_main(["--r3-platform"]), 2)
+                    self.assertIn("r3_platform_host_invalid", error.getvalue())
+            discover.assert_not_called()
+            run.assert_not_called()
+            for host in ("linux", "darwin"):
+                with mock.patch.object(sys, "platform", host), mock.patch.object(sys, "version_info", (3, 12, 1)):
+                    self.assertEqual(lane_main(["--r3-platform"]), 0)
+            self.assertEqual(discover.call_args_list, [mock.call(ROOT)] * 2)
+            self.assertEqual(select.call_args_list, [mock.call(discover.return_value)] * 2)
+            self.assertEqual(run.call_args_list, [mock.call(select.return_value)] * 2)
 
     def test_initial_platform_mode_rejects_mixed_event_options_before_discovery(self):
         with (

@@ -14,6 +14,7 @@ if str(SCRIPTS_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_ROOT))
 
 from task_governance_tool import storage  # noqa: E402
+from task_governance_tool.review_effect_scope import task_effect  # noqa: E402
 from task_governance_tool.artifact_manifest import ArtifactObservation  # noqa: E402
 from task_governance_tool.backup import (  # noqa: E402
     publish_setup_backup,
@@ -100,7 +101,7 @@ class RunnerStorageTests(unittest.TestCase):
             target_value=commit_character * 40,
             target_base_revision="",
         )
-        with closing(storage.connect_initialized(target)) as connection:
+        with task_effect(target, task_id), closing(storage.connect_initialized(target)) as connection:
             with connection:
                 persist_prepared_review_target_capture(
                     connection,

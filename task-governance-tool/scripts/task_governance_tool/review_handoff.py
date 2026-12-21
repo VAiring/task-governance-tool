@@ -22,6 +22,7 @@ from .review_answer import AnswerError
 from .reviews import ReviewEvidenceError
 from .task_values import TaskValidationError
 from .session_identity import CallerIdentity
+from .sqlite_connection import StorageError
 from . import review_session_transport as session_transport
 from .review_wait_runtime.review_wait_repository import RepositoryError
 
@@ -42,44 +43,72 @@ def save(repo, packet_path, output, raw, approvals=()):
     packet = files.decode_packet(packet_raw)
     from task_governance_tool.review_preparation import save_admission
     caller = session_identity.capture_caller_identity()
-    admitted = False
-    try:
-        with save_admission(repo, packet_path, packet_raw, packet, output, caller):
-            if files.read_bounded(packet_file, files.PACKET_LIMIT) != packet_raw:
+
+    def observe_save():
+        def read():
+            current_packet = files.checked_path(repo, packet_path)
+            if files.read_bounded(current_packet, files.PACKET_LIMIT) != packet_raw:
                 files.fail("handoff_file_changed")
-            admitted = True
-            return _save_admitted(repo, packet_path, output, raw, approvals, caller, packet_file, packet_raw, packet)
-    except RepositoryError as exc:
-        # Admission exit can fail after both files were written. Never infer
-        # absence or safe replay from the repository diagnostic alone.
-        raise _SaveRepositoryFailure(exc, admitted=admitted) from None
+            return _prepare_save(repo, output, raw, approvals, caller, packet)
+
+        return files.observe_handoff_read(repo, read)
+
+    admitted = False
+    for attempt in range(2):
+        try:
+            with save_admission(repo, packet_path, packet_raw, packet, output, caller, observe=observe_save) as prepared:
+                if files.read_bounded(packet_file, files.PACKET_LIMIT) != packet_raw:
+                    files.fail("handoff_file_changed")
+                if prepared is None:
+                    prepared = _prepare_save(repo, output, raw, approvals, caller, packet)
+                admitted = True
+                result = _save_admitted(output, raw, approvals, packet_file, packet_raw, packet, prepared)
+        except files.HandoffCheckoutStorageChanged:
+            # A shared checkout store can change without changing which rules
+            # apply. Take a fresh observation once, after unwinding admission.
+            if attempt or admitted:
+                raise
+        except RepositoryError as exc:
+            # Admission exit can fail after both files were written. Never infer
+            # absence or safe replay from the repository diagnostic alone.
+            raise _SaveRepositoryFailure(exc, admitted=admitted) from None
+        else:
+            break
+    if (metadata := result.get("review_session")) is not None:
+        from task_governance_tool.usage_lifecycle import register_reviewer
+        register_reviewer(repo, CallerIdentity(metadata["session_id"]))
+    return result
 
 
-def _save_admitted(repo, packet_path, output, raw, approvals, caller, packet_file, packet_raw, packet):
+def _prepare_save(repo, output, raw, approvals, caller, packet):
     payload = files.validate_results(raw, packet, approvals, original=True)
-    binding_path, binding_raw = None, None
+    binding = None
     if "review_session_context" in packet:
         metadata = session_transport.metadata_for(packet, raw, caller)
         session_transport.validate_metadata(metadata, raw)
         binding_path = files.checked_path(repo, output + ".session.json")
         binding_raw = json.dumps(metadata, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        binding = binding_path, binding_raw, metadata
     destination = files.checked_path(repo, output)
+    return payload["receipts"][0], destination, binding
+
+
+def _save_admitted(output, raw, approvals, packet_file, packet_raw, packet, prepared):
+    entry, destination, binding = prepared
     files.write_exclusive(destination, raw)
-    if binding_path is not None:
+    if binding is not None:
+        binding_path, binding_raw, metadata = binding
         files.write_exclusive(binding_path, binding_raw)
     saved = files.read_bounded(destination, REVIEW_RESULTS_INPUT_LIMIT)
     files.validate_results(saved, packet, approvals, original=True)
     if saved != raw or files.read_bounded(packet_file, files.PACKET_LIMIT) != packet_raw:
         files.fail("handoff_file_changed")
-    if binding_path is not None and files.read_bounded(binding_path, files.PACKET_LIMIT) != binding_raw:
+    if binding is not None and files.read_bounded(binding_path, files.PACKET_LIMIT) != binding_raw:
         files.fail("handoff_file_changed")
-    entry = payload["receipts"][0]
     result = {"ok": True, "status": "saved", "path": output,
               "verdict": entry["verdict"], "finding_count": len(entry["findings"])}
-    if binding_raw is not None:
+    if binding is not None:
         result["review_session"] = metadata
-        from task_governance_tool.usage_lifecycle import register_reviewer
-        register_reviewer(repo, CallerIdentity(metadata["session_id"]))
     return result
 
 
@@ -92,6 +121,7 @@ def main(argv=None):
     raw_argv = tuple(argv if argv is not None else sys.argv[1:])
     registration_status = None
     diagnostics = None
+    ignore_unavailable = False
     try:
         from task_governance_tool.review_handoff_preparation import (
             add_parser, add_material_parser, prepare, read_for_reviewer, read_material,
@@ -114,11 +144,12 @@ def main(argv=None):
         location = workspace.add_mutually_exclusive_group(required=True)
         location.add_argument("--workspace-location", help="Retained generated physical-location binding; use unchanged")
         location.add_argument("--temp-root-sha256", help="Legacy generated temporary-parent digest; requires unchanged selection")
-        finalize = commands.add_parser("finalize", help="Run only the retained authorized finalization; preserve successful stages")
+        finalize = commands.add_parser("finalize", help="Read retained finalization stages and evidence without mutation")
         finalize.add_argument("--repo", required=True)
         finalize.add_argument("--task-id", required=True)
-        finalize.add_argument("--target-generation", type=int, help="Retained target generation for explicit recovery; never recaptures material")
-        finalize.add_argument("--check", action="store_true", help="Read retained stages and available evidence without any mutation")
+        finalize.add_argument("--target-generation", type=int, help="Retained target generation to inspect")
+        finalize.add_argument("--resume-id", help="Inspect this exact authenticated recovery attempt without replay")
+        finalize.add_argument("--check", action="store_true", help="Retained compatibility flag; inspection is always read-only")
         reader = commands.add_parser("read", help="Display the saved Packet for an explicitly assigned independent reviewer")
         reader.add_argument("--repo", required=True)
         reader.add_argument("--packet", required=True)
@@ -160,8 +191,7 @@ def main(argv=None):
         from .debug_log import operation_scope
         diagnostics = operation_scope(repo, entrypoint=Path(__file__).parent.parent / "review_handoff.py",
             operation="review_handoff", repo_explicit=True,
-            read_only=args.operation in {"read", "material", "wait-basis"}
-                      or args.operation == "finalize" and args.check)
+            read_only=args.operation in {"read", "material", "wait-basis", "finalize"})
         diagnostics.__enter__()
         if args.operation == "continue":
             from task_governance_tool.review_continuation import INPUT_LIMIT
@@ -179,9 +209,18 @@ def main(argv=None):
         if args.operation == "finalize":
             from task_governance_tool.review_finalization import Finalizer, _code
             try:
-                result = Finalizer(repo, args.task_id, session_identity.capture_caller_identity(), generation=args.target_generation).execute(check=args.check)
+                caller = session_identity.capture_caller_identity()
+                if args.resume_id is None:
+                    from .review_resume import mark_missing_maintenance
+                    finalizer = Finalizer(repo, args.task_id, caller, generation=args.target_generation)
+                    result = finalizer.execute(check=True)
+                    mark_missing_maintenance(result, finalizer)
+                else:
+                    from .review_resume import inspect_return
+                    result = inspect_return(repo, args.task_id, caller, args.target_generation, args.resume_id)
             except Exception as exc:
-                result = {"ok": False, "status": "unavailable", "code": _code(exc),
+                from .review_resume import unknown_attempt
+                result = unknown_attempt(args.resume_id) or {"ok": False, "status": "unavailable", "code": _code(exc),
                           "message": "Finalization unavailable; preserve existing state and do not replay unknown effects."}
             return (0 if result["ok"] else 1) if files.emit_json(result, utf8=True) else 1
         if args.operation == "read":
@@ -222,12 +261,13 @@ def main(argv=None):
         code, field, reason = exc.code, exc.field, exc.message
     except _SaveRepositoryFailure as exc:
         code, save_status = exc.code, exc.save_status
-    except RepositoryError:
+    except (RepositoryError, StorageError):
         # Shared read/submit admission can expose the same known repository
         # type. Do not forward arbitrary diagnostic strings or infer effects.
         code = "handoff_state_unavailable"
     except (files.HandoffError, ReviewEvidenceError, TaskValidationError) as exc:
         code = exc.code
+        ignore_unavailable = isinstance(exc, files.HandoffIgnoreUnavailable)
     except FileNotFoundError:
         code = "handoff_input_missing" if registration_status == "not_started" else "handoff_io_or_input_failed"
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
@@ -242,11 +282,27 @@ def main(argv=None):
                "message": "Material unavailable; preserve complete matching siblings and recover only the missing fixed-target material. Do not treat this as PASS."}, utf8=True)
         return 1
     message = "Review handoff failed; preserve originals and inspect the outcome before retry."
+    if code == "finalization_generation_out_of_range":
+        from .review_wait_runtime.review_wait_controller import MAX_BINDING_INTEGER
+        message = f"Finalization requires a target generation between 1 and {MAX_BINDING_INTEGER} inclusive."
     if registration_status == "not_started":
         message = "Registration was not started; preserve originals and recover the reported handoff input before submitting."
     elif registration_status == "unknown":
         message = "Registration outcome is unknown; preserve originals and inspect public recorded evidence before any retry."
     failure = {"ok": False, "code": code, "message": message}
+    if code == "handoff_ignore_required" and "args" in locals() and args.operation == "prepare-finalization":
+        failure["message"] = (
+            "Git ignore coverage could not be observed; preserve the offer and recheck Git availability before retrying."
+            if ignore_unavailable else
+            "Review output paths are not ignored by Git; restore their Git exclusion before presenting the offer again."
+        )
+    if code == files.RESERVED_DIRECTORY:
+        failure["message"] = files.RESERVED_DIRECTORY_ACTION
+    from .prior_notice_admission import HISTORICAL_ADMISSION_ACTIONS, MANUAL_COMPLETION_ACTION, RECONCILE_PRIOR_ACTION
+    if code in HISTORICAL_ADMISSION_ACTIONS:
+        failure.update(message=HISTORICAL_ADMISSION_ACTIONS[code], next_action=MANUAL_COMPLETION_ACTION)
+    if code == "reconciliation_required" and args.operation == "prepare-finalization":
+        failure["next_action"] = RECONCILE_PRIOR_ACTION
     if "field" in locals():
         suffix = message if registration_status is not None else "preserve originals and inspect the outcome before retry."
         failure.update(field=field, message=reason + "; " + suffix)

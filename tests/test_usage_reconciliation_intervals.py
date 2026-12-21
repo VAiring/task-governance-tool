@@ -74,19 +74,19 @@ class IntervalReplacementTests(unittest.TestCase):
             return {"transitions": [{"order": row["ordinal"], "value": asdict(Transition(**{field: row[field] for field in Transition.__dataclass_fields__}))}
                     for row in core.execute("SELECT rowid AS ordinal,* FROM task_owner_transitions ORDER BY rowid")], "reviews": [], "endpoints": []}
         with fixture.reader() as core, fixture.repository.connection(write=True) as connection:
-            changed = reconcile_intervals(fixture.repository, core, connection, A, profile(core))
+            changed = reconcile_intervals(fixture.repository, fixture.reader, connection, A, profile(core))
             self.assertEqual(len(changed), 1)
             saved = connection.execute("SELECT after_document FROM usage_reconcile_interval_work").fetchone()[0]
             connection.execute("DELETE FROM usage_reconcile_interval_work")
         with fixture.reader() as core, fixture.repository.connection(write=True) as connection:
-            self.assertEqual(reconcile_intervals(fixture.repository, core, connection, A, profile(core)), ())
+            self.assertEqual(reconcile_intervals(fixture.repository, fixture.reader, connection, A, profile(core)), ())
         # Losing the numerical pause binding must replace its closed endpoint,
         # retaining the previously admitted range for removal/reclassification.
         with fixture.repository.connection(write=True) as connection:
             connection.execute("DELETE FROM usage_operation_turns WHERE status='paused'")
         fixture.resolve((A,))
         with fixture.reader() as core, fixture.repository.connection(write=True) as connection:
-            reconcile_intervals(fixture.repository, core, connection, A, profile(core))
+            reconcile_intervals(fixture.repository, fixture.reader, connection, A, profile(core))
             row = connection.execute("SELECT before_document,after_document FROM usage_reconcile_interval_work").fetchone()
             self.assertEqual(row[0], saved)
             self.assertIsNone(json.loads(row[1])["interval"]["end_turn"])

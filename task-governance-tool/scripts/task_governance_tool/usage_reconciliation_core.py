@@ -8,6 +8,7 @@ only the structural inputs consumed by numerical attribution, not review prose.
 from dataclasses import asdict, dataclass
 import json
 import os
+from time import monotonic
 
 from .usage_evidence import digest, encode
 from .usage_values import UsageError
@@ -15,6 +16,7 @@ from .usage_values import UsageError
 
 CORE_INPUT_VERSION = 2
 PAGE = 128
+_TASK_CAPTURE_BATCH = 8
 TABLES = (
     """CREATE TABLE usage_reconcile_core_cursor (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL, digest TEXT NOT NULL)""",
@@ -101,31 +103,37 @@ def _save_cursor(connection, value):
                        "DO UPDATE SET document=excluded.document,digest=excluded.digest", (encode(value).decode(), digest(value)))
 
 
-def read_task_inputs(core, project_id, task_ids):
+def read_task_inputs(core, project_id, task_ids, *, page=None, core_basis=None):
     """Fresh admission of selected histories; no persistent verified flags."""
     from .task_ownership import validate_storage_rows
     from .usage_attribution import Transition
-    from .usage_evidence_repository import core_basis
-    from .review_answer_repository import _read_usage_review_inputs
+    from .usage_evidence_repository import execution_periods
+    from .review_answer_repository import _read_usage_review_inputs, read_reconciliation_reviews
     validate_storage_rows(core, project_id=project_id, task_ids=task_ids)
+    parameters = (project_id, json.dumps(sorted(task_ids)))
     transitions = tuple(core.execute("SELECT rowid AS source_order,* FROM task_owner_transitions "
                                     "WHERE project_id=? AND task_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
-                                    (project_id, json.dumps(sorted(task_ids)))))
-    _, periods = core_basis(core, project_id, task_ids=task_ids)
-    reviews = _read_usage_review_inputs(core, project_id=project_id, task_ids=task_ids)
+                                    parameters))
+    cycles = tuple(core.execute("SELECT completion_cycle_id,task_id,execution_id FROM task_execution_cycles "
+                                "WHERE project_id=? AND task_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                                parameters))
+    if page is None:
+        reviews = _read_usage_review_inputs(core, project_id=project_id, task_ids=task_ids)
+    else:
+        reviews = read_reconciliation_reviews(page, core_basis, project_id, task_ids)
     result = {task_id: {"transitions": [], "periods": [], "reviews": [], "endpoints": [], "participants": []} for task_id in task_ids}
     participants = {task_id: set() for task_id in task_ids}
-    for row in core.execute("SELECT task_id,actor_session_id FROM task_owner_transitions WHERE project_id=? "
-                            "AND task_id IN (SELECT value FROM json_each(?)) AND state='owned'",
-                            (project_id, json.dumps(sorted(task_ids)))):
-        participants[row["task_id"]].add(row["actor_session_id"])
+    ordered = []
     for transition in transitions:
         # Core append order across Tasks is required for same-response events,
         # ownership displacement and reversal fences. Task-local generation is
         # not a substitute for that order; the enclosing epoch fences restores.
         item = Transition(**{key: transition[key] for key in Transition.__dataclass_fields__})
+        ordered.append(item)
+        if transition["state"] == "owned":
+            participants[item.task_id].add(item.actor_session_id)
         result[item.task_id]["transitions"].append({"order": transition["source_order"], "value": asdict(item)})
-    for period in periods:
+    for period in execution_periods(ordered, cycles):
         result[period["task_id"]]["periods"].append({**period, "executions": sorted(period["executions"])})
     for identity, target, binding in reviews.reviews:
         result[target.task_id]["reviews"].append([identity, asdict(target), asdict(binding)])
@@ -140,18 +148,31 @@ def read_task_inputs(core, project_id, task_ids):
     return result
 
 
-def sync_page(repository, core, connection):
+def _captured_tasks(repository, page, basis, rows, stop):
+    for start in range(0, len(rows), _TASK_CAPTURE_BATCH):
+        if start and monotonic() >= stop:
+            break
+        batch = rows[start:start + _TASK_CAPTURE_BATCH]
+        selected = {row["task_id"] for row in batch}
+        values = read_task_inputs(page.read(), repository.basis[0], selected, page=page, core_basis=basis)
+        for row in batch:
+            yield row, values[row["task_id"]]
+
+
+def sync_page(repository, page, connection):
     """Commit at most one selected page with its exact captured frontier.
 
     Coalesced marks above the fence remain for the next window. The caller may
     stop after any committed page; a partial baseline is never publication-ready.
     """
     repository.check_budget()
+    started = monotonic()
+    core = page.read()
     current = revision(core, repository.basis[0])
+    basis = [current.identity(), current.generation]
     previous = cursor(connection)
     reset = previous is None or previous["identity"] != current.identity() or previous["through"] > current.generation
     if reset:
-        repository._reset_reconciliation(connection)
         state = {"identity": current.identity(), "through": current.generation,
                  "after_generation": -1, "after_task": "", "complete": False}
     elif previous["complete"] and previous["through"] == current.generation:
@@ -171,17 +192,20 @@ def sync_page(repository, core, connection):
     if any(row["parent_project"] != repository.basis[0] or type(row["source_generation"]) is not int
            or not 0 <= row["source_generation"] <= state["through"] for row in rows):
         raise UsageError("usage_schema_invalid")
-    selected = {row["task_id"]: row["source_generation"] for row in rows}
-    inputs = read_task_inputs(core, repository.basis[0], set(selected)) if selected else {}
+    page.release(basis)
+    if reset and not repository._reset_reconciliation(connection):
+        return {"complete": False, "reset": True, "selected": 0, "changed": (), "revision": current}
+    processed = 0
     changed = []
-    for task_id, value in inputs.items():
-        repository.check_budget()
+    stop = min(started + 0.250, repository.deadline - 0.050)
+    for row, value in _captured_tasks(repository, page, basis, rows, stop):
+        task_id = row["task_id"]
         old = _decode(connection.execute("SELECT document,digest FROM usage_reconcile_core_inputs WHERE task_id=?", (task_id,)).fetchone())
         # Even equal structural projections need selected operation/anchor
         # resolution: a newly committed event/manifest can satisfy a previously
         # unresolved numerical observation without changing a transition.
         connection.execute("INSERT INTO usage_reconcile_core_work VALUES (?,?) ON CONFLICT(task_id) "
-                           "DO UPDATE SET generation=excluded.generation", (task_id, selected[task_id]))
+                           "DO UPDATE SET generation=excluded.generation", (task_id, row["source_generation"]))
         if old != value:
             changed.append(task_id)
         if old is None or old["periods"] != value["periods"]:
@@ -206,13 +230,13 @@ def sync_page(repository, core, connection):
                                [(receipt, task_id, binding["session_id"]) for receipt, _, binding in value["reviews"]])
         connection.execute("INSERT INTO usage_reconcile_core_inputs VALUES (?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET "
                            "generation=excluded.generation,document=excluded.document,digest=excluded.digest",
-                           (task_id, selected[task_id], encode(value).decode(), digest(value)))
-    if rows:
-        state.update(after_generation=rows[-1]["source_generation"], after_task=rows[-1]["task_id"])
-    state["complete"] = len(rows) < PAGE
+                           (task_id, row["source_generation"], encode(value).decode(), digest(value)))
+        processed += 1
+        state.update(after_generation=row["source_generation"], after_task=task_id)
+    state["complete"] = processed == len(rows) and len(rows) < PAGE
     _save_cursor(connection, state)
     return {"complete": state["complete"] and state["through"] == current.generation,
-            "reset": reset, "selected": len(rows), "changed": tuple(changed), "revision": current}
+            "reset": reset, "selected": processed, "changed": tuple(changed), "revision": current}
 
 
 def participants(repository, core_reader):

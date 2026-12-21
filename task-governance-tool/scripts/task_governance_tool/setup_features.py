@@ -4,6 +4,7 @@ No Task mutation, process launch, host trust inference, or automatic retries.
 Existing feature readers own validity; Runner uses its existing publisher.
 """
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 from task_governance_tool import setup_feature_config as config
@@ -17,10 +18,17 @@ from task_governance_tool.verification_runner_plan import (
 from task_governance_tool.verification_runner_plan_publisher import (
     CONFIRM_RUNNER_PLAN_SOURCE, capture_runner_plan_authoring_source,
     publish_verification_runner_plan,
+    runner_plan_mutation_lock,
 )
 
 
 def _runner(root, skill, enabled, read_only):
+    mutate = enabled is not None and not read_only
+    with runner_plan_mutation_lock(root, skill) if mutate else nullcontext():
+        return _runner_locked(root, skill, enabled, read_only)
+
+
+def _runner_locked(root, skill, enabled, read_only):
     path = skill / "config/verification-runner.json"
     if not path_lexically_exists(path) and enabled is not True:
         config.read(path, skill)  # validate an existing parent without requiring Git
@@ -71,17 +79,27 @@ def _wait_policy(skill, enabled, read_only):
     return "review_wait" in choices, enabled if enabled is not None and not read_only else current, changed
 
 
-def _configuration(root, skill, name, enabled, read_only, answer_setup=None):
+def _configuration(root, skill, name, enabled, read_only, answer_setup=None, *, runner=None):
     if name == "verification_runner":
         return _runner(root, skill, enabled, read_only)
     if name == "review_wait":
         return _wait_policy(skill, enabled, read_only)
     if name in ("review_answer_collection", "review_answer_correction"):
-        return _answer_policy(root, skill, name, enabled, read_only, answer_setup)
+        return _answer_policy(root, skill, name, enabled, read_only, answer_setup, runner=runner)
+    if name == "automatic_finalization":
+        from .review_answer_hook_setup import setup_verification_entry_hook
+        _original, choices = config.read_choices(skill)
+        current = choices.get(name, True)
+        desired = current if enabled is None else enabled
+        definition, changed = setup_verification_entry_hook(root, enabled=desired, read_only=read_only,
+                                                             diagnostic=answer_setup)
+        if read_only and current != desired:
+            definition, _ = setup_verification_entry_hook(root, enabled=current, read_only=True)
+        return True, definition == "on", changed
     return _profile(skill, name, enabled, read_only)
 
 
-def _answer_policy(root, skill, name, enabled, read_only, answer_setup=None):
+def _answer_policy(root, skill, name, enabled, read_only, answer_setup=None, *, runner=None):
     from .review_answer_hook_setup import setup_answer_hook
     _original, choices = config.read_choices(skill)
     current = choices.get(name) is True
@@ -96,7 +114,8 @@ def _answer_policy(root, skill, name, enabled, read_only, answer_setup=None):
         changed = changed or definition_changed
         effective = effective and definition == "on"
     else:
-        effective = effective and config.answer_collection_allowed(skill)
+        effective = effective and (config.answer_collection_allowed(skill) if runner is None
+                                   else runner["effective"] == "on")
     return name in choices, effective, changed
 
 
@@ -120,12 +139,12 @@ def _viewer_publish(scope):
         raise ValueError("Viewer unavailable")
 
 
-def setup_features(inspection, core_result, *, selections, read_only):
+def setup_features(inspection, core_result, *, selections, read_only, runner_candidate=False):
     """Apply only supplied choices; reread effective configs rather than trust intent."""
     rows = {name: {"requested": selections.get(name), "selection": "undecided",
                    "selection_source": "none", "effective": "unknown",
                    "status": "not_attempted", "error": None}
-            for name in config.FEATURES}
+            for name in (config.CANDIDATE_FEATURES if runner_candidate else config.FEATURES)}
     result = {"features": rows, "offer": [], "viewer_default_interval_seconds": 30}
     hooks = {"status": "not_attempted", "planned_writes": [], "completed_writes": [],
              "trust": "unknown", "next_action": None, "error": None}
@@ -136,15 +155,22 @@ def setup_features(inspection, core_result, *, selections, read_only):
     try:
         _original, choices = config.read_choices(skill)
     except Exception:
-        for row in rows.values():
-            row.update(selection="unknown", selection_source="unknown", status="unavailable",
-                       error="feature_choices_unavailable")
-        return result, hooks
+        choices = None
 
     for name, row in rows.items():
+        if name == "runner":
+            from .setup_runner_choice import setup_runner_choice
+            setup_runner_choice(root, skill, result, read_only=read_only)
+            continue
+        if choices is None:
+            row.update(selection="unknown", selection_source="unknown", status="unavailable",
+                       error="feature_choices_unavailable")
+            continue
         requested = selections.get(name)
         if name in choices:
             row.update(selection="on" if choices[name] else "off", selection_source="saved")
+        elif name == "automatic_finalization":
+            row.update(selection="on", selection_source="default")
         try:
             if requested is not None and type(requested) is not bool:
                 raise ValueError("invalid choice")
@@ -168,13 +194,14 @@ def setup_features(inspection, core_result, *, selections, read_only):
             else:
                 answer_setup = None
                 if name == "review_answer_collection" and (requested is True or choices.get(name) is True):
-                    answer_setup = result["answer_collection_setup"] = dict(status="unavailable",
-                        planned_writes=[], completed_writes=[], connection="unknown", trust="unknown",
-                        error="review_answer_setup_unavailable")
-                present, effective_bool, changed = _configuration(root, skill, name, requested, read_only, answer_setup)
+                    answer_setup = result["answer_collection_setup"] = config.hook_diagnostic("review_answer")
+                if name == "automatic_finalization":
+                    answer_setup = result["verification_entry_setup"] = config.hook_diagnostic("verification_entry")
+                present, effective_bool, changed = _configuration(
+                    root, skill, name, requested, read_only, answer_setup, runner=rows.get("runner"))
                 effective = "on" if effective_bool else "off"
             row.update(effective=effective, status="observed")
-            if name not in choices and present and requested is None:
+            if row["selection"] == "undecided" and present and requested is None:
                 row.update(selection=effective, selection_source="existing")
             if requested is not None:
                 if read_only:
@@ -196,7 +223,8 @@ def setup_features(inspection, core_result, *, selections, read_only):
                 if name in saved_choices:
                     row.update(selection="on" if saved_choices[name] else "off", selection_source="saved")
                 if name != "usage_collection":
-                    _present, actual, _changed = _configuration(root, skill, name, None, True)
+                    _present, actual, _changed = _configuration(
+                        root, skill, name, None, True, runner=rows.get("runner"))
                     row["effective"] = "on" if actual else "off"
             except Exception:
                 row["effective"] = "unknown"
@@ -209,6 +237,13 @@ def feature_notice(result):
         lines.append(f"{name}: selection={row['selection']}, effective={row['effective']}, {row['status']}")
     if result["offer"]:
         lines.append("Optional choices (ON/OFF or defer): " + ", ".join(result["offer"]))
+    if "runner_guidance" in result:
+        lines.append(result["runner_guidance"])
+    if "runner" in result["features"] and "verification_entry_setup" in result:
+        entry = result["verification_entry_setup"]
+        lines.append("Verification entry setup: " + entry["status"] + ", connection=" +
+                     entry["connection"] + ", trust=" + entry["trust"] + ", planned=" +
+                     ",".join(entry["planned_writes"]) + ", completed=" + ",".join(entry["completed_writes"]))
     if result["features"].get("review_wait", {}).get("effective") == "on":
         lines.append("Review wait: local policy enabled; host MCP configuration, authorization and connection remain separate. See references/review_wait.md#setup-and-connection.")
     if result["features"].get("review_answer_collection", {}).get("effective") == "on":

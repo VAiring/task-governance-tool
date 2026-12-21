@@ -304,10 +304,12 @@ The product must not become:
 ## Target Project Safety
 
 - Inspect target projects read-only by default.
-- Taskgov-managed Runner Plan publication requires explicit
-  `task edit --runner-plan-action` and the exact [closed action/write boundary](docs/runner-plan-authoring-specification.md#closed-draft-and-actions).
-  It grants no other target/config, setup, Runner launch, Skill trigger, Git,
-  or external mutation. Other commands cannot authorize that publication.
+- Taskgov-managed Runner Plan publication uses either explicit
+  `task edit --runner-plan-action` under its [closed action/write boundary](docs/runner-plan-authoring-specification.md#closed-draft-and-actions)
+  or the authenticated [standard verification entry](docs/runner-execution-specification.md#delegated-integrated-verification)
+  for a missing Task entry with an approved, exact-basis procedure. The explicit
+  action grants only its bounded config publication; the standard entry keeps
+  the existing permissions for Runner launch, staging, reviews and completion.
   Separately approved direct local edits follow the general rules below.
   Explicit [Setup optional-feature selection](docs/setup-state-specification.md#optional-feature-selection)
   may save/apply approved choices, including global Runner trust and an empty
@@ -319,10 +321,12 @@ The product must not become:
   [setup identity/binding confirmation flow](docs/setup-state-specification.md#identity-binding-resolver-and-source-selection).
 - Installing the skill into a target project's `.agents/skills` directory is a
   target-project mutation and requires explicit user approval for that
-  destination. Ordinary writes use only the canonical generated database, and
-  setup or bounded post-commit maintenance may publish only the canonical
-  Viewer under the governed project's ignored `.taskgov/` directory. Inspection
-  alone never authorizes either write.
+  destination. Ordinary records use the canonical generated database. Only
+  authorized [Task registration](docs/task-operation-specification.md#registration-work-folders)
+  may additionally create the new Tasks' missing work directories under the
+  prepared root. Setup or bounded post-commit maintenance may publish only
+  the canonical Viewer under the governed project's ignored `.taskgov/`
+  directory. Inspection alone never authorizes these writes.
 - Explicit setup may prepare [project-local usage hook definitions](docs/setup-state-specification.md#optional-lifecycle-usage-collection).
   This never authorizes host trust, user-wide settings, hook execution, or
   config writes from ordinary Task work.
@@ -537,6 +541,7 @@ Use this structure for independent reviews:
 - Do not initialize a Git repository unless the user asks.
 - Do not revert user changes unless explicitly requested.
 - Keep commits scoped to one coherent, verified execution unit/task.
+- Write commit subjects for this repository in English.
 - Do not commit generated SQLite databases, caches, logs, virtual environments,
   local secrets, copied private reference material, or generated task artifacts
   by default.

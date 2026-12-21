@@ -18,7 +18,7 @@ from tests.test_m17_recovery_hardening import _setup_current
 from task_governance_tool import backup, backup_validation as validation, state_resolver
 from task_governance_tool import backup_metadata_repository as repository
 from task_governance_tool import setup, storage
-from task_governance_tool import schema_evidence_reference_index as current_schema
+from task_governance_tool import schema_collection_task_indexes as current_schema
 
 
 class BackupValidationReuseTests(unittest.TestCase):
@@ -177,6 +177,7 @@ finally:
                             script_path=install.entrypoint, read_only=read_only,
                             backup_interval_minutes=None, backup_generations=None)
                     self.assertTrue(result.ok, (result.error_code, result.data))
+                    self.assertEqual(result.data["task_folders"]["status"], "preview" if read_only else "ready")
                     self.assertEqual(path in audited, obsolete)
                     self.assertEqual(path.read_bytes(), original_bytes)
                     self.assertEqual(record_path.read_bytes(), record_bytes)
@@ -195,8 +196,7 @@ finally:
                 original = setup.inspect_backup_setup_state
                 calls = []
 
-                def inspect(planning_target, expected):
-                    calls.append(mode)
+                def inspect(planning_target, expected, *, preview_task_ids):
                     if mode == "replacement":
                         changed = path.with_name("replacement.sqlite")
                         shutil.copyfile(path, changed)
@@ -208,14 +208,23 @@ finally:
                     else:
                         planning_target = replace(planning_target,
                             binding_generation=planning_target.binding_generation + 1)
-                    return original(planning_target, expected)
+                    try:
+                        return original(planning_target, expected, preview_task_ids=preview_task_ids)
+                    except storage.StorageError as exc:
+                        calls.append((mode, preview_task_ids, exc.code))
+                        raise
 
                 with mock.patch.object(setup, "inspect_backup_setup_state", side_effect=inspect):
                     result = setup.run_setup(repo=str(install.project_root), repo_explicit=True,
                         script_path=install.entrypoint, read_only=True,
                         backup_interval_minutes=None, backup_generations=None)
-                self.assertEqual(calls, [mode])
+                # A different file can still pass content validation. Changed bytes
+                # or binding fail the validation of the selected snapshot itself.
+                code = "setup_restore_failed" if mode == "replacement" else "project_state_unreadable"
+                self.assertEqual(calls, [(mode, True, code)])
                 self.assertFalse(result.ok)
+                self.assertEqual(result.error_code, code)
+                self.assertEqual(result.data["task_folders"]["status"], "not_attempted")
                 self.assertEqual(result.data["completed_writes"], [])
                 self.assertFalse(target.db_path.exists())
 

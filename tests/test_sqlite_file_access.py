@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import weakref
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,7 +138,12 @@ class SQLiteFileAccessTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve()
+        # Preserve the explicit temporary-drive spelling for the operational
+        # repository's native SQLite URI; its existing UNC-URI limitation is
+        # separate from the file/cursor-lifetime behavior tested here. Every
+        # product physical-path check still runs against the same fixture.
+        temporary = Path(directory.name)
+        self.root = temporary.absolute() if os.name == 'nt' else temporary.resolve()
         self.path = self.root / 'state.sqlite'
         with closing(sqlite3.connect(self.path)) as c, c:
             c.executescript("CREATE TABLE probe(parent, child); INSERT INTO probe VALUES('original','original');")
@@ -157,6 +163,141 @@ class SQLiteFileAccessTests(unittest.TestCase):
     def values(self):
         with closing(sqlite3.connect(self.path)) as c:
             return c.execute('SELECT * FROM probe').fetchone()
+
+    def assert_exclusive_available(self):
+        with closing(sqlite3.connect(self.path, timeout=0)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            writer.rollback()
+
+    def test_explicit_close_releases_unconsumed_cursors_without_gc(self):
+        from task_governance_tool.sqlite_transaction_trace import connect_traced
+        openers = {
+            'create': lambda: connections.connect(self.path),
+            'existing': lambda: connections.connect_existing(self.path),
+            'readonly': lambda: connections.connect_readonly(self.path),
+            'ordinary': lambda: connect_traced(self.path, file_guard_path=self.path),
+        }
+        for name, opener in openers.items():
+            with self.subTest(opener=name):
+                holder = opener()
+                self.addCleanup(holder.close)
+                cursor = holder.execute('SELECT * FROM probe UNION ALL SELECT * FROM probe')
+                cursor.fetchone()
+                try:
+                    holder.close()
+                    # The still-referenced native cursor must no longer hold
+                    # the shared lock after its owner explicitly closed.
+                    self.assert_exclusive_available()
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        cursor.fetchone()
+                    holder.close()  # Preserve idempotent native close.
+                finally:
+                    del cursor
+                    gc.collect()
+
+    def test_observed_close_releases_unconsumed_cursor_without_gc(self):
+        from task_governance_tool.sqlite_diagnostics import Collector, bind_collector
+        collector = Collector(self.root, self.root, 'transactions', operation='task',
+                              marker=self.root / 'enabled', directory_identity=(0, 0))
+        with bind_collector(collector):
+            holder = connections.connect_existing(self.path)
+            self.addCleanup(holder.close)
+            cursor = holder.cursor()
+            cursor.execute('SELECT * FROM probe UNION ALL SELECT * FROM probe')
+            cursor.fetchone()
+            holder.close()
+            self.assert_exclusive_available()
+        self.assertEqual(collector._open, {})
+
+    def test_unhashable_custom_cursor_keeps_native_close_ownership(self):
+        class Cursor(sqlite3.Cursor):
+            __hash__ = None
+        holder = connections.connect_existing(self.path)
+        self.addCleanup(holder.close)
+        cursor = holder.cursor(factory=Cursor)
+        self.assertIs(type(cursor), Cursor)
+        cursor.execute('SELECT * FROM probe UNION ALL SELECT * FROM probe')
+        cursor.fetchone()
+        holder.close()
+        self.assert_exclusive_available()
+
+    def test_same_thread_collection_releases_native_connection(self):
+        holder = connections.connect_existing(self.path)
+        reference = weakref.ref(holder)
+        try:
+            holder.execute('BEGIN')
+            holder.execute('SELECT * FROM probe').fetchall()
+            del holder
+            gc.collect()
+            self.assertIsNone(reference())
+            self.assert_exclusive_available()
+        finally:
+            remaining = reference()
+            if remaining is not None:
+                remaining.close()
+
+    def test_collected_closed_observer_does_not_repeat_close(self):
+        from task_governance_tool.sqlite_diagnostics import Collector, bind_collector
+        collector = Collector(self.root, self.root, 'transactions', operation='task',
+                              marker=self.root / 'enabled', directory_identity=(0, 0))
+        with bind_collector(collector):
+            holder = connections.connect_existing(self.path)
+            reference = weakref.ref(holder)
+            try:
+                holder.execute('SELECT * FROM probe').fetchall()
+                holder.close()
+                del holder
+                gc.collect()
+                self.assertIsNone(reference())
+            finally:
+                remaining = reference()
+                if remaining is not None:
+                    remaining.close()
+        self.assertEqual(sum(record['phase'] == 'close' for record in collector.records), 1)
+
+    def test_wrong_thread_close_preserves_cursor_and_native_lock(self):
+        holder = connections.connect_existing(self.path)
+        self.addCleanup(holder.close)
+        cursor = holder.execute('SELECT * FROM probe UNION ALL SELECT * FROM probe')
+        cursor.fetchone()
+        errors = []
+        def close():
+            try:
+                holder.close()
+            except BaseException as error:
+                errors.append(error)
+        thread = threading.Thread(target=close)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], sqlite3.ProgrammingError)
+        with closing(sqlite3.connect(self.path, timeout=0)) as writer:
+            with self.assertRaises(sqlite3.OperationalError) as busy:
+                writer.execute('BEGIN EXCLUSIVE')
+            self.assertEqual(busy.exception.sqlite_errorcode & 255, sqlite3.SQLITE_BUSY)
+        self.assertIsNotNone(cursor.fetchone())
+        holder.close()
+        self.assert_exclusive_available()
+
+    def test_close_finalizes_returning_statement_with_native_transaction_results(self):
+        from task_governance_tool.sqlite_transaction_trace import connect_traced
+        for isolation in ('', None):
+            results = []
+            for native in (True, False):
+                path = self.root / f'returning-{isolation is None}-{native}.sqlite'
+                opener = sqlite3.connect if native else connect_traced
+                options = {} if native else {'file_guard_path': path}
+                holder = opener(path, isolation_level=isolation, **options)
+                holder.execute('CREATE TABLE items(value)')
+                cursor = holder.execute('INSERT INTO items VALUES (1),(2) RETURNING value')
+                cursor.fetchone()
+                holder.close()
+                del cursor, holder
+                gc.collect()
+                with closing(sqlite3.connect(path, timeout=0)) as reader:
+                    results.append(reader.execute('SELECT * FROM items ORDER BY value').fetchall())
+            self.assertEqual(results[0], results[1], isolation)
 
     def test_common_header_hint_hash_and_sqlite_reader_preserve_writer(self):
         usage = UsageRepository(self.path, 'p', 'a' * 64, 1)
